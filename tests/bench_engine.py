@@ -31,7 +31,7 @@ e.stroke_begin('MOVE', size=2000, strength=1, falloff='SPHERE'); e.stroke_sample
 k = [0]
 def st(): k[0] += .1; e.layer_strength(a, k[0]); e.update_draw(n)
 t('full layer strength + normals', st, 7)
-v, _ = e.chunk_sizes(); off = np.concatenate([[0], np.cumsum(v)]).astype(np.int64); buf = np.empty((off[-1], 4), np.float32); al = np.arange(n, dtype=np.int32)
+v = e.chunk_sizes(); off = np.concatenate([[0], np.cumsum(v)]).astype(np.int64); buf = np.empty((off[-1], 4), np.float32); al = np.arange(n, dtype=np.int32)
 t('fill all vertices', lambda: e.fill_verts(al, off, buf), 5)
 t('down with full layer', lambda: e.set_level(4))
 b = np.empty(e.serialized_size(), np.uint8); t('serialize', lambda: e.serialize(b)); print(len(b) / 1e6, 'MB')

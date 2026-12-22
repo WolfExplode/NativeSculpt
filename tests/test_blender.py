@@ -118,7 +118,7 @@ def test_not_drawn_twice_when_unhidden():
 
 def test_disable_addon_mid_session():
     o = fresh(12, 2); op('layer', op='ADD'); stroke(); want = pos()
-    if PKG != 'native_sculpt' : return
+
     for _ in range(2):
         bpy.ops.preferences.addon_disable(module=PKG); yield; redraw()
         assert o.visible_get(); close(coords(o), want)
@@ -146,7 +146,7 @@ def test_delete_object_then_recover():
 
 
 def test_disable_while_object_deleted():
-    if PKG != 'native_sculpt': return
+
     o = fresh(12, 1); stroke(); want = pos(); bpy.data.objects.remove(o)
     bpy.ops.preferences.addon_disable(module=PKG); yield
     o = bpy.context.scene.objects[0]; close(coords(o), want); bpy.ops.preferences.addon_enable(module=PKG); yield

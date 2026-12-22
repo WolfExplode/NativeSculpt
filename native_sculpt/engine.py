@@ -35,7 +35,7 @@ def lib():
             'ns_create': (vp, vp, i, vp, vp, i, vp, i, vp), 'ns_free': (None, vp),
             'ns_serialize': (i64, vp, vp), 'ns_deserialize': (vp, vp, i64),
             'ns_info': (None, vp, vp), 'ns_set_undo_limit': (None, vp, i64),
-            'ns_chunk_sizes': (None, vp, vp, vp), 'ns_chunk_tris': (None, vp, i, vp), 'ns_lods': (i, vp),
+            'ns_chunk_sizes': (None, vp, vp), 'ns_lod_build': (i, vp, i, vp), 'ns_lod_copy': (None, vp), 'ns_lods': (i, vp),
             'ns_gl_current_vbo': (C.c_uint, i), 'ns_gl_upload': (None, vp, vp, vp, i), 'ns_gl_release': (None,),
             'ns_update_draw': (i, vp, vp), 'ns_fill_verts': (None, vp, vp, i, vp, vp),
             'ns_visible': (i, vp, vp, vp, f, f, vp, vp), 'ns_bounds': (None, vp, vp),
@@ -124,17 +124,20 @@ class Engine:
 
     def chunk_sizes(self):
         n = self.info['chunks']
-        v, t = np.empty(n, np.int32), np.empty(n, np.int32)
-        lib().ns_chunk_sizes(self.h, v.ctypes.data, t.ctypes.data)
-        return v, t
+        v = np.empty(n, np.int32)
+        lib().ns_chunk_sizes(self.h, v.ctypes.data)
+        return v
 
     def lods(self):
         return lib().ns_lods(self.h)
 
-    def chunk_tris(self, total, lod=0):
-        a = np.empty((total, 3), np.int32)
-        lib().ns_chunk_tris(self.h, lod, a.ctypes.data)
-        return a
+    def chunk_tris(self, lod=0):
+        """Triangles of all chunks in chunk-local vertex indices, and the count per chunk."""
+        n = np.empty(self.info['chunks'], np.int32)
+        self._check(lib().ns_lod_build(self.h, lod, n.ctypes.data))
+        a = np.empty((int(n.sum()), 3), np.int32)
+        lib().ns_lod_copy(a.ctypes.data)
+        return a, n
 
     def update_draw(self, n):
         a = np.empty(n, np.int32)

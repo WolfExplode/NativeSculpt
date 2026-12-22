@@ -68,12 +68,11 @@ class LevelBuffers:
     """GPU data of one subdivision level: a vertex buffer per chunk, index buffers per detail."""
 
     def __init__(self, eng):
-        self.counts, nt = eng.chunk_sizes()
-        n = len(nt)
+        self.counts = eng.chunk_sizes()
+        n = len(self.counts)
         self.index = []
         for lod in range(eng.lods()):
-            k = nt // 4 ** lod
-            tris = eng.chunk_tris(int(k.sum()), lod)
+            tris, k = eng.chunk_tris(lod)
             off = np.concatenate([[0], np.cumsum(k)]).tolist()
             self.index.append([gpu.types.GPUIndexBuf(type='TRIS', seq=tris[off[i]:off[i + 1]]) for i in range(n)])
         self.batches = [[None] * n for _ in self.index]
@@ -103,7 +102,7 @@ class Renderer:
 
     def keep_warm(self):
         """Vulkan only. Blender's backend gives upload memory back to the driver when it is idle, and
-        getting it again costs 30-90 ms. Cycling one 5 MB buffer per redraw keeps it allocated."""
+        getting it again costs 30-120 ms. Cycling a 5 MB buffer per redraw makes that rare."""
         sh = shader()
         vbo = gpu.types.GPUVertBuf(_format, len(self.warm_data))
         vbo.attr_fill('data', self.warm_data)
@@ -111,7 +110,7 @@ class Renderer:
         with self.warm.bind():
             sh.bind()
             batch.draw(sh)
-        self.warm_ring = self.warm_ring[-2:] + [batch]
+        self.warm_ring = self.warm_ring[-11:] + [batch]
 
     def drop_level(self, level):
         """Forget cached topology, after levels were deleted or created again."""

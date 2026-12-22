@@ -1519,39 +1519,67 @@ API void ns_info(void *h, int64_t *o) {
   std::memcpy(o, v, sizeof v);
 }
 API void ns_set_undo_limit(void *h, int64_t b) { S(h).undoLimit = (size_t)b; }
-API void ns_chunk_sizes(void *h, int *nvert, int *ntri) {
+API void ns_chunk_sizes(void *h, int *nvert) {
   Level &B = S(h).L();
-  for (size_t i = 0; i < B.ch.size(); i++) {
-    nvert[i] = B.ch[i].v1 - B.ch[i].v0 + (int)B.ch[i].foreign.size();
-    ntri[i] = B.ch[i].ntri;
-  }
+  for (size_t i = 0; i < B.ch.size(); i++) nvert[i] = B.ch[i].v1 - B.ch[i].v0 + (int)B.ch[i].foreign.size();
 }
 API int ns_lods(void *h) { return S(h).L().lods; }
-// Index buffers of all chunks, concatenated in chunk order. Each lod step quarters the triangles
-// by drawing sibling faces as their parent quad, with the same vertex buffer.
-API void ns_chunk_tris(void *h, int lod, int *out) {
-  Session &s = S(h);
-  Level &B = s.L();
-  int d = 1 << (2 * lod);
-  std::vector<size_t> off(B.ch.size() + 1, 0);
-  for (size_t i = 0; i < B.ch.size(); i++) off[i + 1] = off[i] + (size_t)B.ch[i].ntri / d * 3;
-  pfor((int)B.ch.size(), 1, [&](int i) {
-    Chunk &c = B.ch[i];
-    int *o = out + off[i], own = c.v1 - c.v0;
-    auto loc = [&](int v) {
-      if (v >= c.v0) return v - c.v0;
-      return own + (int)(std::lower_bound(c.foreign.begin(), c.foreign.end(), v) - c.foreign.begin());
-    };
-    auto put = [&](int a, int b, int e) { *o++ = loc(a); *o++ = loc(b); *o++ = loc(e); };
-    if (!lod) for (int f = c.f0; f < c.f1; f++) Session::forTris(B, f, put);
-    else
-      for (int f = c.f0; f < c.f1; f += d) {
-        int q[4];
-        for (int k = 0; k < 4; k++) q[k] = B.fv[(size_t)(f + k * (d / 4)) * 4];
-        put(q[0], q[1], q[2]);
-        put(q[0], q[2], q[3]);
+// Index buffers of all chunks. Each lod step draws groups of 4 sibling faces as their parent quad,
+// using the same vertex buffer. Along chunk borders all fine vertices are kept, so neighbouring
+// chunks meet without pinholes whatever their lods are. ns_lod_build returns the triangle counts,
+// ns_lod_copy the triangles concatenated in chunk order.
+static std::vector<std::vector<int>> g_lod;
+API int ns_lod_build(void *h, int lod, int *counts) {
+  return guard([&] {
+    Level &B = S(h).L();
+    int nch = (int)B.ch.size();
+    std::vector<uint8_t> shared(B.nv, 0);
+    for (auto &c : B.ch) for (int v : c.foreign) shared[v] = 1;
+    g_lod.assign(nch, {});
+    pfor(nch, 1, [&](int i) {
+      Chunk &c = B.ch[i];
+      auto &o = g_lod[i];
+      o.reserve((size_t)c.ntri * 3 >> (2 * lod));
+      int own = c.v1 - c.v0;
+      auto loc = [&](int v) {
+        if (v >= c.v0) return v - c.v0;
+        return own + (int)(std::lower_bound(c.foreign.begin(), c.foreign.end(), v) - c.foreign.begin());
+      };
+      auto put = [&](int a, int b, int e) { o.push_back(loc(a)); o.push_back(loc(b)); o.push_back(loc(e)); };
+      if (!lod) for (int f = c.f0; f < c.f1; f++) Session::forTris(B, f, put);
+      else {
+        int d = 1 << (2 * lod), sub = d / 4;
+        for (int f = c.f0; f < c.f1; f += d) {
+          // First fine face at corner k: {corner, next fine vertex, inside, previous fine vertex}.
+          const int *q[5];
+          for (int k = 0; k < 5; k++) q[k] = B.fv.p + (size_t)(f + (k & 3) * sub) * 4;
+          int ring[16], n = 0;
+          bool border = false;
+          for (int k = 0; k < 4; k++) {
+            ring[n++] = q[k][0];
+            if (!shared[q[k][1]]) continue;
+            border = true;
+            ring[n++] = q[k][1];
+            if (lod == 2) {
+              ring[n++] = B.fv[(size_t)(f + k * sub + 1) * 4];  // middle of the side
+              ring[n++] = q[k + 1][3];
+            }
+          }
+          if (!border) { put(ring[0], ring[1], ring[2]); put(ring[0], ring[2], ring[3]); continue; }
+          int mid = lod == 1 ? q[0][2] : B.fv[(size_t)(f + 2) * 4];
+          for (int k = 0; k < n; k++) put(mid, ring[k], ring[(k + 1) % n]);
+        }
       }
-  });
+      counts[i] = (int)o.size() / 3;
+    });
+    return 1;
+  }, -1);
+}
+API void ns_lod_copy(int *out) {
+  std::vector<size_t> off(g_lod.size() + 1, 0);
+  for (size_t i = 0; i < g_lod.size(); i++) off[i + 1] = off[i] + g_lod[i].size();
+  pfor((int)g_lod.size(), 1, [&](int i) { std::copy(g_lod[i].begin(), g_lod[i].end(), out + off[i]); });
+  g_lod.clear();
 }
 API int ns_update_draw(void *h, int *out) { return S(h).updateDraw(out); }
 static inline float packAttr(V3 n, float m) {

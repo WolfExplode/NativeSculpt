@@ -9,3 +9,9 @@ license = ["SPDX:GPL-3.0-or-later"]
 blender_version_min = "5.2.0"
 platforms = ["windows-x64"]
 tags = ["Sculpt", "Mesh"]
+
+[permissions]
+files = "Sculpt data is saved inside the .blend file"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "Release/", "*.pyc"]

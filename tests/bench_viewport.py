@@ -33,8 +33,7 @@ def single(name, r, limit):
 def verts_in(eng, x, y, size):
     h = eng.raycast(x, y)
     if h is None: return 0
-    import native_sculpt.engine as E
-    r = E.lib().ns_radius_at(eng.h, *map(float, h[:3]), size)
+    r = sys.modules[enable().__name__ + '.engine'].lib().ns_radius_at(eng.h, *map(float, h[:3]), size)
     p = eng.positions(); return int(((p - h[:3]) ** 2).sum(1).__lt__(r * r).sum())
 
 
@@ -86,10 +85,15 @@ def main():
 
     sculpt_view(e, o); cx, cy = w / 2, h / 2
     big, small = size_for(e, cx, cy, 200000), size_for(e, cx, cy, 20000)
-    allf = []
+    dabs = {'200k': verts_in(e, cx, cy, big), '20k': verts_in(e, cx, cy, small)}
+    allf, T = [], {}
+    for nm in ('upload', 'draw'):
+        def timed(*a, _f=getattr(s.renderer, nm), _n=nm):
+            q = time.perf_counter(); x = _f(*a); T[_n] = (time.perf_counter() - q) * 1e3; return x
+        setattr(s.renderer, nm, timed)
     gc.collect()
     for label, size in (('200k', big), ('20k', small)):
-        print(f'-- dab {label}: radius {size:.0f} px, {verts_in(e, cx, cy, size)} vertices at centre', flush=True)
+        print(f'-- dab {label}: radius {size:.0f} px, {dabs[label]} vertices on the untouched surface', flush=True)
         for b in ('DRAW', 'CLAY', 'SMOOTH', 'MOVE', 'INFLATE', 'CREASE', 'MASK'):
             r, d = [], 0
             for st in range(3):
@@ -98,9 +102,11 @@ def main():
                 e.stroke_begin(b, size=size, strength=.1 if b != 'MOVE' else .4, sym_x=st == 1, spacing=2.5 / size)
                 y = cy - 120 + 120 * st
                 for k in range(80):
-                    t = k / 79; a = time.perf_counter()
+                    t = k / 79; T.clear(); a = time.perf_counter()
                     q = e.stroke_sample(cx - 220 + 440 * t, y + 40 * np.sin(6 * t)); d += q
-                    redraw(); q and r.append((time.perf_counter() - a) * 1e3)
+                    m = time.perf_counter(); redraw(); z = time.perf_counter(); q and r.append((z - a) * 1e3)
+                    if z - a > .02:
+                        print(f'   slow frame {b} {label} stroke {st} frame {k}: engine {(m - a) * 1e3:.1f}, our drawing {T.get("draw", 0):.1f} (upload {T.get("upload", 0):.1f}), rest of Blender {(z - m) * 1e3 - T.get("draw", 0):.1f} ms', flush=True)
                 e.stroke_end(); redraw(); yield
             stats(f'{b} {label} ({d} dabs)', r, 16, 33); allf += r
             if b == 'MASK': e.mask('CLEAR'); redraw()

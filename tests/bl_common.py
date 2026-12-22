@@ -13,7 +13,7 @@ ARGS = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
 
 def enable():
     for m in ('native_sculpt', 'bl_ext.user_default.native_sculpt'):
-        if m in bpy.context.preferences.addons:
+        if m in bpy.context.preferences.addons and m in sys.modules:
             return sys.modules[m]
     if os.environ.get('NS_INSTALLED'):
         raise RuntimeError('the installed extension is not enabled')

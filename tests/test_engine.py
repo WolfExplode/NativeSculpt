@@ -124,14 +124,14 @@ def test_ngon_tri_open():
     i = e.info
     assert i['faces'] == 12 * 4
     assert np.isfinite(e.positions()).all() and np.abs(e.positions()[:, 2][:-1]).max() < 10
-    v, t = e.chunk_sizes(); tr = e.chunk_tris(t.sum())
+    v = e.chunk_sizes(); tr, t = e.chunk_tris()
     assert t.sum() == i['faces'] * 2 and tr.max() < v.max()
 
 
 def test_draw_chunks_cover_mesh():
     e = fresh(5)  # several chunks
     n = e.info['chunks']; assert n > 8
-    v, t = e.chunk_sizes(); tr = e.chunk_tris(t.sum())
+    v = e.chunk_sizes(); tr, t = e.chunk_tris()
     off = np.concatenate([[0], np.cumsum(v)]).astype(np.int64)
     buf = np.empty((off[-1], 4), np.float32)
     e.fill_verts(np.arange(n, dtype=np.int32), off, buf)
@@ -147,10 +147,10 @@ def test_draw_chunks_cover_mesh():
 
 def test_lods_and_culling():
     e = fresh(5); n = e.info['chunks']; assert e.lods() == 3
-    v, t = e.chunk_sizes(); off = np.concatenate([[0], np.cumsum(v)]).astype(np.int64)
+    v = e.chunk_sizes(); off = np.concatenate([[0], np.cumsum(v)]).astype(np.int64)
     buf = np.empty((off[-1], 4), np.float32); e.fill_verts(np.arange(n, dtype=np.int32), off, buf)
     for lod in (1, 2):
-        k = t // 4 ** lod; tr = e.chunk_tris(k.sum(), lod); a = 0; to = np.concatenate([[0], np.cumsum(k)])
+        tr, k = e.chunk_tris(lod); a = 0; to = np.concatenate([[0], np.cumsum(k)])
         for c in range(n):
             p = buf[off[c]:off[c + 1], :3][tr[to[c]:to[c + 1]]].astype(float)
             x = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]); a += np.linalg.norm(x, axis=1).sum() / 2
@@ -159,11 +159,25 @@ def test_lods_and_culling():
     vis, _ = e.visible(MVP, (0, 0, 1, 0), 600, 600, n)
     own = [False] * n
     # Every chunk with a face towards the viewer must be kept.
-    i = e.info; tr = e.chunk_tris(t.sum()); to = np.concatenate([[0], np.cumsum(t)])
+    tr, t = e.chunk_tris(); to = np.concatenate([[0], np.cumsum(t)])
     for c in range(n):
         p = buf[off[c]:off[c + 1], :3][tr[to[c]:to[c + 1]]].astype(float)
         if (np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])[:, 2] > 0).any(): assert c in vis
     assert len(vis) < n * .75
+
+
+def test_lod_mix_is_watertight():
+    """Any mix of detail levels must leave every edge used once in each direction."""
+    for e in (fresh(5), fresh(4, 21)):
+        n = e.info['chunks']; v = e.chunk_sizes(); off = np.concatenate([[0], np.cumsum(v)]).astype(np.int64)
+        buf = np.empty((off[-1], 4), np.float32); e.fill_verts(np.arange(n, dtype=np.int32), off, buf)
+        _, ids = np.unique(buf[:, :3].copy().view('V12').ravel(), return_inverse=True)  # weld by exact position
+        L = [e.chunk_tris(l) for l in range(e.lods())]; O = [np.concatenate([[0], np.cumsum(k)]) for _, k in L]
+        for seed in range(4):
+            pick = np.random.default_rng(seed).integers(0, len(L), n)
+            t = np.concatenate([ids[L[l][0][O[l][c]:O[l][c + 1]] + off[c]] for c, l in enumerate(pick)]).astype(np.int64)
+            d = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]); a = d[:, 0] << 32 | d[:, 1]; b = d[:, 1] << 32 | d[:, 0]
+            assert len(np.unique(a)) == len(a) and np.array_equal(np.sort(a), np.sort(b))
 
 
 def test_every_brush_changes_and_undoes():
