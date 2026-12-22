@@ -1,0 +1,7 @@
+build/
+dist/
+__pycache__/
+*.pyc
+native_sculpt/*.dll
+.testprofile/
+tests/out/

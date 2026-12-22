@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""ctypes binding of the native engine. Works without bpy, so tests can use it directly."""
+import ctypes as C
+import os
+
+import numpy as np
+
+BRUSHES = ('DRAW', 'CLAY', 'SMOOTH', 'MOVE', 'INFLATE', 'CREASE', 'MASK')
+FALLOFFS = ('SMOOTH', 'SPHERE', 'SHARP', 'LINEAR')
+
+
+class EngineError(RuntimeError):
+    pass
+
+
+class BrushParams(C.Structure):
+    _fields_ = [
+        ('type', C.c_int), ('falloff', C.c_int), ('invert', C.c_int), ('sym_x', C.c_int),
+        ('size', C.c_float), ('strength', C.c_float), ('spacing', C.c_float),
+        ('pressure_size', C.c_float), ('pressure_strength', C.c_float),
+    ]
+
+
+_lib = None
+
+
+def lib():
+    global _lib
+    if _lib is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ns_engine.dll')
+        d = C.CDLL(path)
+        vp, i, f, i64 = C.c_void_p, C.c_int, C.c_float, C.c_int64
+        sigs = {
+            'ns_abi': (i,), 'ns_error': (C.c_char_p,), 'ns_init': (None,), 'ns_shutdown': (None,),
+            'ns_create': (vp, vp, i, vp, vp, i, vp, i, vp), 'ns_free': (None, vp),
+            'ns_serialize': (i64, vp, vp), 'ns_deserialize': (vp, vp, i64),
+            'ns_info': (None, vp, vp), 'ns_set_undo_limit': (None, vp, i64),
+            'ns_chunk_sizes': (None, vp, vp, vp), 'ns_chunk_tris': (None, vp, vp),
+            'ns_update_draw': (i, vp, vp), 'ns_fill_verts': (None, vp, vp, i, vp, vp),
+            'ns_visible': (i, vp, vp, vp), 'ns_bounds': (None, vp, vp),
+            'ns_view': (None, vp, vp, vp, f, f), 'ns_raycast': (i, vp, f, f, vp),
+            'ns_radius_at': (f, vp, f, f, f, f),
+            'ns_stroke_begin': (i, vp, vp), 'ns_stroke_sample': (i, vp, f, f, f), 'ns_stroke_end': (i, vp, i),
+            'ns_undo': (i, vp), 'ns_redo': (i, vp), 'ns_divide': (i, vp), 'ns_set_level': (i, vp, i),
+            'ns_delete_higher': (i, vp), 'ns_mask_op': (i, vp, i),
+            'ns_layer_add': (i, vp, C.c_char_p), 'ns_layer_op': (i, vp, i, i, f),
+            'ns_layer_rename': (i, vp, i, C.c_char_p), 'ns_layer_get': (i, vp, i, vp, vp, vp, i),
+            'ns_get_positions': (None, vp, vp), 'ns_sync_positions': (i64, vp, vp, f),
+            'ns_edge_count': (i64, vp), 'ns_get_topology': (None, vp, vp, vp, vp, vp),
+            'ns_corner_attr': (i, vp, vp, i, vp), 'ns_copy': (None, vp, vp, i64), 'ns_hash': (C.c_uint64, vp, i64),
+            'ns_ptr_positions': (vp, vp), 'ns_ptr_normals': (vp, vp), 'ns_ptr_mask': (vp, vp),
+        }
+        for name, (res, *args) in sigs.items():
+            fn = getattr(d, name)
+            fn.restype = res
+            fn.argtypes = args
+        if d.ns_abi() != 1:
+            raise EngineError('ns_engine.dll does not match this add-on version')
+        d.ns_init()
+        _lib = d
+    return _lib
+
+
+def unload():
+    """Stop worker threads and release the DLL file so the add-on can be updated or removed."""
+    global _lib
+    if _lib is None:
+        return
+    _lib.ns_shutdown()
+    handle = _lib._handle
+    _lib = None
+    C.windll.kernel32.FreeLibrary.argtypes = [C.c_void_p]
+    C.windll.kernel32.FreeLibrary(handle)
+
+
+def _p(a):
+    return a.ctypes.data if isinstance(a, np.ndarray) else a
+
+
+class Engine:
+    """One sculpt session. Array arguments may be numpy arrays or raw addresses."""
+
+    INFO = ('levels', 'level', 'verts', 'faces', 'chunks', 'undo', 'redo', 'layers', 'recording',
+            'active', 'version', 'memory', 'undo_memory', 'corners')
+
+    def __init__(self, handle):
+        if not handle:
+            raise EngineError(lib().ns_error().decode())
+        self.h = handle
+        self._info = np.zeros(16, np.int64)
+
+    @classmethod
+    def create(cls, co, nv, corner_vert, face_off, nf, tris=None, tri_face=None):
+        nt = 0 if tris is None else len(tri_face)
+        return cls(lib().ns_create(_p(co), nv, _p(corner_vert), _p(face_off), nf,
+                                   _p(tris) if nt else None, nt, _p(tri_face) if nt else None))
+
+    @classmethod
+    def deserialize(cls, address, nbytes):
+        return cls(lib().ns_deserialize(_p(address), nbytes))
+
+    def free(self):
+        if self.h:
+            lib().ns_free(self.h)
+            self.h = None
+
+    def _check(self, r):
+        if r < 0:
+            raise EngineError(lib().ns_error().decode())
+        return r
+
+    @property
+    def info(self):
+        lib().ns_info(self.h, self._info.ctypes.data)
+        return dict(zip(self.INFO, self._info.tolist()))
+
+    def serialized_size(self):
+        return self._check(lib().ns_serialize(self.h, None))
+
+    def serialize(self, address):
+        return self._check(lib().ns_serialize(self.h, _p(address)))
+
+    def chunk_sizes(self):
+        n = self.info['chunks']
+        v, t = np.empty(n, np.int32), np.empty(n, np.int32)
+        lib().ns_chunk_sizes(self.h, v.ctypes.data, t.ctypes.data)
+        return v, t
+
+    def chunk_tris(self, total):
+        a = np.empty((total, 3), np.int32)
+        lib().ns_chunk_tris(self.h, a.ctypes.data)
+        return a
+
+    def update_draw(self, n):
+        a = np.empty(n, np.int32)
+        return a[:lib().ns_update_draw(self.h, a.ctypes.data)]
+
+    def fill_verts(self, chunks, offsets, out):
+        lib().ns_fill_verts(self.h, chunks.ctypes.data, len(chunks), offsets.ctypes.data, out.ctypes.data)
+
+    def visible(self, mvp, n):
+        a = np.empty(n, np.int32)
+        return a[:lib().ns_visible(self.h, mvp.ctypes.data, a.ctypes.data)]
+
+    def bounds(self):
+        a = np.empty(6, np.float32)
+        lib().ns_bounds(self.h, a.ctypes.data)
+        return a
+
+    def set_view(self, mvp, width, height):
+        m = np.asarray(mvp, np.float64)
+        a, b = m.astype(np.float32).copy(), np.linalg.inv(m).astype(np.float32).copy()
+        lib().ns_view(self.h, a.ctypes.data, b.ctypes.data, width, height)
+
+    def raycast(self, x, y):
+        a = np.empty(6, np.float32)
+        return a if lib().ns_raycast(self.h, x, y, a.ctypes.data) else None
+
+    def stroke_begin(self, brush, size=50.0, strength=0.5, invert=False, sym_x=False, falloff='SMOOTH',
+                     spacing=0.1, pressure_size=0.0, pressure_strength=0.0):
+        p = BrushParams(BRUSHES.index(brush), FALLOFFS.index(falloff), invert, sym_x, size, strength,
+                        spacing, pressure_size, pressure_strength)
+        self._check(lib().ns_stroke_begin(self.h, C.addressof(p)))
+
+    def stroke_sample(self, x, y, pressure=1.0):
+        return self._check(lib().ns_stroke_sample(self.h, x, y, pressure))
+
+    def stroke_end(self, cancel=False):
+        return self._check(lib().ns_stroke_end(self.h, cancel))
+
+    def undo(self):
+        return bool(self._check(lib().ns_undo(self.h)))
+
+    def redo(self):
+        return bool(self._check(lib().ns_redo(self.h)))
+
+    def divide(self):
+        self._check(lib().ns_divide(self.h))
+
+    def set_level(self, level):
+        return self._check(lib().ns_set_level(self.h, level))
+
+    def delete_higher(self):
+        self._check(lib().ns_delete_higher(self.h))
+
+    def mask(self, op):
+        self._check(lib().ns_mask_op(self.h, ('CLEAR', 'INVERT', 'FILL').index(op)))
+
+    def layer_add(self, name):
+        return self._check(lib().ns_layer_add(self.h, name.encode()))
+
+    def _layer(self, uid, op, v=0.0):
+        return self._check(lib().ns_layer_op(self.h, uid, op, v))
+
+    def layer_strength(self, uid, v): self._layer(uid, 0, v)
+    def layer_visible(self, uid, v): self._layer(uid, 1, v)
+    def layer_record(self, uid, on): self._layer(uid, 2, on)
+    def layer_move(self, uid, direction): self._layer(uid, 3, direction)
+    def layer_delete(self, uid): self._layer(uid, 4)
+    def layer_merge_down(self, uid): self._layer(uid, 5)
+
+    def layer_rename(self, uid, name):
+        lib().ns_layer_rename(self.h, uid, name.encode())
+
+    def layers(self):
+        """Bottom to top: list of (uid, name, strength, visible)."""
+        out, s, v, buf = [], C.c_float(), C.c_int(), C.create_string_buffer(256)
+        i = 0
+        while True:
+            uid = lib().ns_layer_get(self.h, i, C.addressof(s), C.addressof(v), C.addressof(buf), 256)
+            if uid < 0:
+                return out
+            out.append((uid, buf.value.decode(errors='replace'), s.value, bool(v.value)))
+            i += 1
+
+    def get_positions(self, out):
+        lib().ns_get_positions(self.h, _p(out))
+
+    def sync_positions(self, co, eps):
+        return lib().ns_sync_positions(self.h, _p(co), eps)
+
+    def edge_count(self):
+        return self._check(lib().ns_edge_count(self.h))
+
+    def topology(self, corner_vert, corner_edge, edge_verts, orig_face):
+        lib().ns_get_topology(self.h, _p(corner_vert), _p(corner_edge), _p(edge_verts), _p(orig_face))
+
+    def corner_attr(self, src, dim, out):
+        self._check(lib().ns_corner_attr(self.h, _p(src), dim, _p(out)))
+
+    # Zero-copy views in engine order, valid until the next level or topology change.
+    def _view(self, fn, dim, ctype=C.c_float):
+        n = self.info['verts']
+        a = np.ctypeslib.as_array((ctype * (n * dim)).from_address(fn(self.h)))
+        return a.reshape(n, dim) if dim > 1 else a
+
+    def positions(self): return self._view(lib().ns_ptr_positions, 3)
+    def normals(self): return self._view(lib().ns_ptr_normals, 3)
+    def mask_values(self): return self._view(lib().ns_ptr_mask, 1)
+
+
+def copy(dst, src, nbytes):
+    lib().ns_copy(_p(dst), _p(src), nbytes)
+
+
+def hash_bytes(address, nbytes):
+    return lib().ns_hash(_p(address), nbytes)
