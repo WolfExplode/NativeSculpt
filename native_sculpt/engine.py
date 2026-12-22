@@ -46,6 +46,7 @@ def lib():
             'ns_layer_add': (i, vp, C.c_char_p), 'ns_layer_op': (i, vp, i, i, f),
             'ns_layer_rename': (i, vp, i, C.c_char_p), 'ns_layer_get': (i, vp, i, vp, vp, vp, i),
             'ns_get_positions': (None, vp, vp), 'ns_sync_positions': (i64, vp, vp, f),
+            'ns_get_base': (None, vp, vp, vp), 'ns_base_sizes': (None, vp, vp), 'ns_has_mask': (i, vp),
             'ns_edge_count': (i64, vp), 'ns_get_topology': (None, vp, vp, vp, vp, vp),
             'ns_corner_attr': (i, vp, vp, i, vp), 'ns_copy': (None, vp, vp, i64), 'ns_hash': (C.c_uint64, vp, i64),
             'ns_ptr_positions': (vp, vp), 'ns_ptr_normals': (vp, vp), 'ns_ptr_mask': (vp, vp),
@@ -218,6 +219,20 @@ class Engine:
 
     def sync_positions(self, co, eps):
         return lib().ns_sync_positions(self.h, _p(co), eps)
+
+    def base_sizes(self):
+        a = np.empty(3, np.int32)
+        lib().ns_base_sizes(self.h, a.ctypes.data)
+        return a.tolist()
+
+    def base_topology(self):
+        _, nf, nc = self.base_sizes()
+        cv, off = np.empty(nc, np.int32), np.empty(nf + 1, np.int32)
+        lib().ns_get_base(self.h, cv.ctypes.data, off.ctypes.data)
+        return cv, off
+
+    def has_mask(self):
+        return bool(lib().ns_has_mask(self.h))
 
     def edge_count(self):
         return self._check(lib().ns_edge_count(self.h))

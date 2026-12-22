@@ -1693,6 +1693,19 @@ API int64_t ns_sync_positions(void *h, const float *in, float eps) {
   }
   return t;
 }
+// Base mesh topology in Blender's original order.
+API void ns_get_base(void *h, int *cv, int *foff) {
+  Level &B = *S(h).lv[0];
+  for (int f = 0; f < B.nf; f++) foff[B.origF[f] + 1] = B.fend(f) - B.fbeg(f);
+  foff[0] = 0;
+  for (int f = 0; f < B.nf; f++) foff[f + 1] += foff[f];
+  for (int c = 0; c < B.nc; c++) cv[B.origC[c]] = B.origV[B.fv[c]];
+}
+API void ns_base_sizes(void *h, int *o) { o[0] = S(h).blV; o[1] = S(h).blF; o[2] = S(h).blC; }
+API int ns_has_mask(void *h) {
+  for (auto &l : S(h).lv) for (size_t i = 0; i < l->M.n; i++) if (l->M[i] != 0) return 1;
+  return 0;
+}
 API int64_t ns_edge_count(void *h) { return guard([&]() -> int64_t { S(h).L().buildEdges(); return (int64_t)S(h).L().e.size(); }, -1); }
 // Topology of a level > 0 (all quads): corner vertices, corner edges, edge vertices, base face per face.
 API void ns_get_topology(void *h, int *cv, int *ce, int *ev, int *of) {
