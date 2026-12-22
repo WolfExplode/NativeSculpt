@@ -5,7 +5,7 @@ forking Blender. On a 10.3M-vertex mesh its Draw brush takes about 3 ms per fram
 own takes 23-28 ms. At 100M vertices a typical sculpting frame takes about 5 ms on a Ryzen 9 7900X with 64 GB
 and an RTX 3090 ([BENCHMARKS.md](BENCHMARKS.md)).
 
-It has ZBrush-style subdivision levels, morph targets, sculpt layers, masks, polygroups, hiding, trimming and shortcuts,
+It has ZBrush-style subdivision levels, morph targets, sculpt layers, masks, polygroups, hiding, trimming, DynaMesh and shortcuts,
 and the controls of the BBrush add-on. What comes next is in [ROADMAP.md](ROADMAP.md). It is new and has only
 been tested by scripts, so keep backups of important files.
 
@@ -28,7 +28,7 @@ Select a mesh, press **N**, open the **NativeSculpt** tab and press **Start Scul
 | Shift + drag | The Shift brush: Smooth, unless you choose another |
 | Alt + drag | Invert the brush |
 | Ctrl + drag, Ctrl+Alt + drag | Paint mask, erase mask |
-| Ctrl + drag from empty space | Mask with a rectangle (Alt: unmask). Clears the mask when it misses the sculpt |
+| Ctrl + drag from empty space | Mask with a rectangle (Alt: unmask). Clears the mask when it misses the sculpt, or remeshes when DynaMesh is on and there is no mask |
 | Ctrl + click on empty space | Invert mask |
 | Ctrl + click on the sculpt, with Alt | Blur, sharpen mask |
 | Ctrl+W | New polygroup from the mask, or without a mask from what is visible |
@@ -93,6 +93,18 @@ Blender's Multires modifier is not used.
 - **Cage** recalculates a lower level so that dividing it leads back to the level above. It brings back the
   original base mesh when nothing was sculpted. After heavy sculpting the cage can get uneven.
 
+**DynaMesh:** rebuilds the sculpt from even quads, for building up a shape without caring about its faces.
+
+- **Resolution** is the number of faces along the longest side. The **DynaMesh** button remeshes, and turns on
+  **Remesh with Ctrl+Drag**: from then on Ctrl+drag beside the sculpt remeshes it, as in ZBrush. With a mask, the first
+  drag clears the mask. With subdivision levels, Ctrl+drag only clears the mask.
+- Parts that overlap become one, and holes are closed.
+- At the same resolution only the places sculpted since the last remesh are rebuilt. All other points stay exactly
+  where they are. After changing the resolution, or opening the file again, the whole sculpt is rebuilt once.
+- Subdivision levels, layers and the morph target become part of the new mesh; undo brings them back. Mask, polygroups,
+  materials, vertex groups and point colors are carried over, UVs are not. Sculpts with subdivision levels keep only
+  mask, polygroups and materials.
+
 **Dense sculpts:** set **Blender Level** (Subdivision panel) to a lower level from about 40M vertices up. Blender's
 mesh then stops at that level, while the full sculpt is stored in the .blend file and opens again with **Start
 Sculpting**. Without it Blender keeps and draws its own copy of the whole mesh, which at 100M vertices can use up
@@ -133,12 +145,15 @@ Sculpting**. Without it Blender keeps and draws its own copy of the whole mesh, 
   where it applies.
 - Meshes with shape keys, or with a Multires modifier, are refused. Apply the modifier first.
 - What is hidden is not saved: a sculpt opens with everything visible.
+- DynaMesh has no subtracting, Groups, Polish or Blur yet. Parts thinner than one face of the chosen resolution get
+  holes or disappear, and floating bits of a few faces are removed. Where the surface runs through itself in a
+  tight fold, a few faces can end up turned over.
 - After a cut the shading is smoothed over the sharp edge, along one row of faces.
 - After a cut at 41M vertices, the next write to Blender takes about 7 s once.
 - Cuts through the open border of a mesh stay open there.
 - Polygroup colors need the OpenGL backend. A closed cut gets the polygroup of one of its edges.
 - Polygroups are not turned into Blender's face sets.
-- Not included from ZBrush: ZRemesher, DynaMesh, painting, several sculpts at once, curves with several points, Project Morph and MorphDist, smooth UVs (Suv), Freeze Subdivision Levels, and
+- Not included from ZBrush: ZRemesher, painting, several sculpts at once, curves with several points, Project Morph and MorphDist, smooth UVs (Suv), Freeze Subdivision Levels, and
   dividing only the unmasked part. Divide always adds a level to the whole mesh.
 - UVs of divided levels are interpolated from level 1. After Reconstruct Subdiv, UVs that did not follow the
   coarser mesh evenly shift slightly.

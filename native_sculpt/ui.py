@@ -115,6 +115,20 @@ class NS_PT_levels(NeedsSession, bpy.types.Panel):
                 l.label(text='A lower Blender Level saves memory', icon='INFO')
 
 
+class NS_PT_remesh(NeedsSession, bpy.types.Panel):
+    bl_label = 'DynaMesh'
+
+    def draw(self, context):
+        l, st, i = self.layout, context.scene.native_sculpt, session.current.eng.info
+        l.prop(st, 'remesh_res')
+        l.operator('native_sculpt.remesh', icon='MOD_REMESH')
+        l.prop(st, 'remesh_drag')
+        if i['hidden']:
+            l.label(text='Show everything before remeshing', icon='INFO')
+        elif i['levels'] > 1:
+            l.label(text='Replaces the subdivision levels', icon='INFO')
+
+
 class NS_PT_cut(NeedsSession, bpy.types.Panel):
     bl_label = 'Hide and Cut (Ctrl+Shift)'
 
@@ -251,7 +265,7 @@ class NSPreferences(bpy.types.AddonPreferences):
         self.layout.prop(self, 'write_back_minutes')
 
 
-CLASSES = (NS_PT_main, NS_PT_brush, NS_PT_levels, NS_PT_cut, NS_PT_morph, NS_UL_layers, NS_PT_layers, NS_PT_mask, NS_PT_groups, NS_PT_silhouette, NSPreferences)
+CLASSES = (NS_PT_main, NS_PT_brush, NS_PT_levels, NS_PT_remesh, NS_PT_cut, NS_PT_morph, NS_UL_layers, NS_PT_layers, NS_PT_mask, NS_PT_groups, NS_PT_silhouette, NSPreferences)
 
 
 def register():

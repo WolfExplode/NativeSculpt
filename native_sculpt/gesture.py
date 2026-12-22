@@ -26,6 +26,41 @@ def why_not_cut(s):
     return None
 
 
+def remesh(op, context):
+    s, st = session.current, context.scene.native_sculpt
+    before = s.eng.info
+    context.window.cursor_set('WAIT')
+    try:
+        r = s.remesh(st.remesh_res)
+    except (EngineError, MemoryError) as x:
+        op.report({'WARNING'}, str(x) or 'Not enough memory')
+        return {'CANCELLED'}
+    finally:
+        context.window.cursor_set('DEFAULT')
+    if not r:
+        op.report({'INFO'}, 'Nothing changed since the last remesh at this resolution')
+        return {'CANCELLED'}
+    lost = [n for n, x in (('Levels', before['levels'] > 1), ('layers', before['layers'] > 0),
+                           ('the morph target', before['morph_level'] >= 0)) if x]
+    if lost:
+        text = ' and '.join(lost)
+        op.report({'INFO'}, f'{text[0].upper()}{text[1:]} became part of the new mesh. Undo brings them back')
+    done(s)
+    return {'FINISHED'}
+
+
+class NS_OT_remesh(NeedsSession, bpy.types.Operator):
+    bl_idname = 'native_sculpt.remesh'
+    bl_label = 'DynaMesh'
+    bl_description = ('Rebuild the sculpt from even faces. Overlapping parts become one and holes are closed. At the same '
+                      'resolution only the places sculpted since the last time are rebuilt. Subdivision levels are '
+                      'replaced by a single one')
+
+    def execute(self, context):
+        context.scene.native_sculpt.remesh_drag = True
+        return remesh(self, context)
+
+
 class NS_OT_gesture(NeedsSession, bpy.types.Operator):
     bl_idname = 'native_sculpt.gesture'
     bl_label = 'Hide or Cut'
@@ -117,6 +152,8 @@ class NS_OT_gesture(NeedsSession, bpy.types.Operator):
                     # On the sculpt a click blurs the mask, or sharpens it with Alt. Beside it, it inverts.
                     e.mask('INVERT' if e.raycast(*self.start) is None else 'SHARPEN' if self.alt else 'BLUR')
                 elif e.mask_shape(self.pts, not self.alt, sym) is None:
+                    if context.scene.native_sculpt.remesh_drag and e.info['levels'] == 1 and not e.has_mask():
+                        return remesh(self, context)
                     e.mask('CLEAR')
                 done(s)
                 return {'FINISHED'}
@@ -252,7 +289,7 @@ class NS_OT_cut_tool(NeedsSession, bpy.types.Operator):
         return {'FINISHED'}
 
 
-CLASSES = (NS_OT_gesture, NS_OT_hide, NS_OT_single_level, NS_OT_cut_tool)
+CLASSES = (NS_OT_gesture, NS_OT_remesh, NS_OT_hide, NS_OT_single_level, NS_OT_cut_tool)
 _keys = []
 
 

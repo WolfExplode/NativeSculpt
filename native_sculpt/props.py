@@ -75,6 +75,10 @@ class NSSettings(bpy.types.PropertyGroup):
                                     default=True)
     divide_smooth: BoolProperty(name='Smt', default=True,
                                 description='Smooth the surface when dividing. Off: divide without changing the shape')
+    remesh_res: IntProperty(name='Resolution', default=128, min=8, max=4096, soft_min=16, soft_max=1024,
+                            description='Number of faces along the longest side of the sculpt')
+    remesh_drag: BoolProperty(name='Remesh with Ctrl+Drag', description='Ctrl+drag beside the sculpt remeshes it, as in '
+                              'ZBrush. With a mask, the first drag clears the mask')
     cut_tool: EnumProperty(name='Ctrl+Shift', description='What Ctrl+Shift+drag does', items=CUT_ITEMS)
     symmetry_x: BoolProperty(name='X Symmetry', default=True)
     color: FloatVectorProperty(name='Color', description='Display color of the sculpt', subtype='COLOR_GAMMA',

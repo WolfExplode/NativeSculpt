@@ -2671,6 +2671,7 @@ static void reconstruct(Session &s) {
 }
 
 #include "cut.h"
+#include "remesh.h"
 
 // -------------------------------------------------------------------- serialization
 
@@ -2843,7 +2844,7 @@ template <class F> static auto guard(F &&f, decltype(f()) bad) -> decltype(f()) 
 }
 #define S(x) (*(Session *)(x))
 
-API int ns_abi() { return 5; }
+API int ns_abi() { return 6; }
 API const char *ns_error() { return g_err.c_str(); }
 API void ns_init() { if (!g_pool) g_pool = new Pool(); }
 API void ns_shutdown() { delete g_pool; g_pool = nullptr; }
@@ -2867,7 +2868,7 @@ API void *ns_deserialize(const uint8_t *p, int64_t n) {
 API void ns_info(void *h, int64_t *o) {
   Session &s = S(h);
   size_t mem = 0;
-  for (auto &l : s.lv) mem += l->bytes();
+  for (auto &l : s.lv) mem += l->bytes() + (l->dyn ? l->dyn->bytes() : 0);
   for (auto &y : s.ls.layers) mem += y.data->bytes();
   if (s.grp) mem += s.grp->F.bytes();
   size_t um = 0;
@@ -3312,6 +3313,8 @@ API int ns_cut(void *h, const float *pts, int n, int mode, int sym, int maps) {
     return cut(s, q, mode, sym != 0, maps != 0);
   }, -1);
 }
+// DynaMesh. res: lattice steps along the longest side. Returns 0: nothing to do, 1: all new, 2: only where it changed.
+API int ns_remesh(void *h, int res, int maps) { return guard([&] { return remesh(S(h), res, maps != 0); }, -1); }
 API int ns_delete_hidden(void *h, int maps) { return guard([&] { return (int)deleteHidden(S(h), maps != 0); }, -1); }
 // op: 0 store, 1 delete, 2 switch
 API int ns_morph(void *h, int op) {

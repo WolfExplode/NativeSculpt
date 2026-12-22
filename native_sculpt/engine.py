@@ -51,7 +51,7 @@ def lib():
             'ns_set_level': (i, vp, i),
             'ns_delete_higher': (i, vp), 'ns_mask_op': (i, vp, i),
             'ns_hide': (i, vp, i, vp, i, i), 'ns_hide_state': (i, vp, vp), 'ns_hide_tris': (i, vp, i, vp),
-            'ns_cut': (i, vp, vp, i, i, i, i), 'ns_delete_hidden': (i, vp, i), 'ns_cut_mix': (i, vp, i, vp),
+            'ns_cut': (i, vp, vp, i, i, i, i), 'ns_delete_hidden': (i, vp, i), 'ns_remesh': (i, vp, i, i), 'ns_cut_mix': (i, vp, i, vp),
             'ns_layer_add': (i, vp, C.c_char_p), 'ns_layer_op': (i, vp, i, i, f),
             'ns_layer_rename': (i, vp, i, C.c_char_p), 'ns_layer_get': (i, vp, i, vp, vp, vp, i),
             'ns_get_positions': (None, vp, vp), 'ns_sync_positions': (i64, vp, vp, f),
@@ -65,7 +65,7 @@ def lib():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 5:
+        if d.ns_abi() != 6:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d
@@ -311,6 +311,12 @@ class Engine:
 
     def delete_hidden(self, maps=False):
         return bool(self._check(lib().ns_delete_hidden(self.h, maps)))
+
+    def remesh(self, res, maps=False):
+        """DynaMesh: even quads around the whole volume, res of them along its longest side. All levels are
+        replaced by one. Returns 0 when nothing changed since the last remesh at this resolution, 1 when
+        all is new, 2 when only the sculpted places are."""
+        return self._check(lib().ns_remesh(self.h, res, maps))
 
     def cut_mix(self, kind):
         """For vertices (0) or corners (1) between old ones: new index, three old indices or -1, weights."""

@@ -232,7 +232,7 @@ class Session:
         self.shift_limit(1)
 
     def _cut(self, change):
-        """Run change(maps) in the engine. It replaces the only level by a part of it; maps tells whether
+        """Run change(maps) in the engine. It replaces all levels by a new one; maps tells whether
         to keep track of where everything came from, for a mesh with data to carry over."""
         me = self.obj.data
         d = me.native_sculpt
@@ -252,6 +252,9 @@ class Session:
 
     def delete_hidden(self):
         return self._cut(self.eng.delete_hidden)
+
+    def remesh(self, res):
+        return self._cut(lambda maps: self.eng.remesh(res, maps))
 
     def use_alpha(self, image):
         """Give the engine the image as an alpha, unless it has it already."""

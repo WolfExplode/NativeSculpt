@@ -19,7 +19,11 @@ is not slower than before.
 **0.6.1 Speed next to ZBrush** (built)
 - Small strokes, picking, whole-mesh strokes and distant drawing; the comparison is in BENCHMARKS.md
 
-**0.7 Whole-surface speed and memory**
+**0.7 DynaMesh** (built)
+- Remesh with even quads, only where the sculpt changed; Ctrl+drag; overlapping parts become one
+- Next: subtract a part, keep polygroups apart, polish
+
+**Later: whole-surface speed and memory**
 - Layer strength over a whole 94M mesh: 319 ms drawn, target 100 ms
 - Level down after a whole edit at 94M: 1.4 s the first time, target 0.5 s
 - Engine memory at 94M: 12 GB now, target 7 GB (derive connectivity, pack normals)
@@ -29,7 +33,7 @@ is not slower than before.
 - Saved brushes with their own settings, stroke types (drag rect, spray), symmetry on Y and Z, radial
 
 **0.9 New shapes**
-- Remesh (as DynaMesh), Project between two sculpts, several objects (as SubTools)
+- Project between two sculpts, several objects (as SubTools)
 
 **1.0 Finish**
 - Painting colors, matcaps, sharp shading on cut edges

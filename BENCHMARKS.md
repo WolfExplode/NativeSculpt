@@ -300,3 +300,18 @@ triangles drawn, whole sphere in view         9.4M         7.0M
 
 Undo steps and layers now keep their blocks in slabs that are used again: Windows took seconds to take back tens of
 thousands of blocks. Up to 2 GB of emptied slabs stay reserved until the session ends.
+
+## Version 0.7: DynaMesh
+
+`sh scripts/blender.sh tests/bench_remesh.py`: a sphere with fine waves, remeshed by Blender's Voxel Remesh (with
+Preserve Volume) and by DynaMesh. `kept` is how much of the height of the waves is left. Redraw comes on top.
+
+```
+faces before   after    Blender   DynaMesh   kept (both)   again after a stroke
+1.57M          0.2M     1203 ms     162 ms        99%              21 ms
+1.57M          0.9M     1800 ms     220 ms    99-100%         87 - 90 ms
+6.29M          2.1M     6545 ms     795 ms       100%       198 - 249 ms
+```
+
+In the engine alone, a sculpt remeshed to 4.4M faces took 0.87 s and to 9.5M 1.8 s; after a stroke 0.47 and 1.0 s. The
+time after a stroke hardly depends on its size: most of it goes into numbering all faces again. ZBrush was not timed.

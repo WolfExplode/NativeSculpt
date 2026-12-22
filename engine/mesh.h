@@ -34,6 +34,8 @@ struct Box {
   }
 };
 
+struct Dyna;
+
 struct Level {
   int nv = 0, nf = 0, nc = 0;
   bool quads = true;
@@ -73,6 +75,7 @@ struct Level {
   std::vector<uint8_t> moved;  // per chunk: P changed since the level above was last in step with it
   bool touched = false;    // P changed since it was last in sync with the level below
   bool maskStale = false, maskTouched = false;
+  std::shared_ptr<Dyna> dyn;  // made by a remesh: what the next one needs
 
   int fbeg(int f) const { return quads ? f * 4 : foff[f]; }
   int fend(int f) const { return quads ? f * 4 + 4 : foff[f + 1]; }

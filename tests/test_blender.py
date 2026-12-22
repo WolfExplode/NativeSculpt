@@ -489,6 +489,33 @@ def pixels(name):
     w, h = i.size; bpy.data.images.remove(i); return a.reshape(h, w, 4)[..., :3]
 
 
+def test_remesh():
+    o = fresh(12, 2); ui = UI(); st().remesh_res = 90; st().remesh_drag = False; me = o.data; e = cur().eng
+    front_view(6); redraw(); miss = [(12, 12), (30, 30), (60, 50)]
+    yield from ui.drag(miss, ctrl=True); assert e.info['levels'] == 3, 'off: only the mask is cleared'
+    assert op('remesh') == {'FINISHED'} and st().remesh_drag and e.info['levels'] == 1; n = e.info['undo']; assert op('remesh') == {'CANCELLED'} and e.info['undo'] == n
+    front_view(); stroke('HOOK', size=70, strength=1); front_view(6); redraw(); a = e.info['stack']; sculpt_view(e, o); e.mask_shape([(0, 0), (2000, 0), (2000, 2000), (0, 2000)]); assert e.has_mask()
+    yield from ui.drag(miss, ctrl=True); assert not e.has_mask() and e.info['stack'] == a, 'the first drag clears the mask'
+    yield from ui.drag(miss, ctrl=True); assert e.info['stack'] != a; shot('remesh'); cur().flush(); valid(o.data); assert closed(o.data) and len(o.data.vertices) == e.info['verts']; close(coords(o), pos(), 0)
+    ui.key('Z', ctrl=True); yield; yield; assert e.info['stack'] == a; ui.key('Z', ctrl=True, shift=True); yield; yield; assert e.info['stack'] != a
+    op('divide'); stroke('CLAY'); yield from ui.drag(miss, ctrl=True); assert e.info['levels'] == 2, 'dividing ends it'; p = pos(); S().end(); assert closed(o.data); op('start'); close(pos(), p); assert cur().eng.info['levels'] == 2
+
+
+def test_remesh_carries_data():
+    def obj():
+        o = cube_sphere(12); me = o.data
+        for name in ('a', 'b'): me.materials.append(bpy.data.materials.new(name))
+        x = np.array([p.center.x for p in me.polygons]); me.polygons.foreach_set('material_index', (x > 0).astype(np.int32))
+        c = me.color_attributes.new('Col', 'FLOAT_COLOR', 'POINT'); k = np.ones((len(me.vertices), 4), np.float32); k[:, 0] = coords(o)[:, 0] > 0; c.data.foreach_set('color', k.ravel())
+        g = o.vertex_groups.new(name='right'); g.add([v.index for v in me.vertices if v.co.x > 0], 1.0, 'REPLACE'); return o
+    for levels in (0, 2):
+        o = fresh(levels=levels, obj=obj); st().remesh_res = 70; op('remesh'); S().end(); me = o.data; valid(me); assert closed(me) and len(me.materials) == 2
+        x = np.array([p.center.x for p in me.polygons]); m = np.array([p.material_index for p in me.polygons]); assert (m[x > .2] == 1).all() and (m[x < -.2] == 0).all()
+        if levels: continue
+        k = np.empty(len(me.vertices) * 4, np.float32); me.color_attributes['Col'].data.foreach_get('color', k); k = k.reshape(-1, 4)[:, 0]; x = coords(o)[:, 0]; assert k[x > .2].min() > .99 and k[x < -.2].max() < .01
+        w = np.array([sum(g.weight for g in v.groups) for v in me.vertices]); assert w[x > .2].min() > .99 and w[x < -.2].max() < .01
+
+
 def test_mask_gestures():
     fresh(12, 3); front_view(5); ui = UI(); e = cur().eng; p = pos(); M = lambda: e.mask_values().copy()
     yield from ui.drag([(40, 40), *[(center()[0] * t, center()[1] * t) for t in (.3, .6, 1)]], ctrl=True); a = M(); assert 0 < a.sum() < len(a) and set(np.unique(a)) == {0, 1}, 'rectangle from empty space'
@@ -501,10 +528,10 @@ def test_mask_gestures():
 
 
 def test_polygroup_controls():
-    o = fresh(12, 3); front_view(5); ui = UI(); e = cur().eng; x, y = center(); n = e.info['faces']; plain = pixels('groups_none')
+    o = fresh(12, 3); front_view(5); ui = UI(); e = cur().eng; x, y = center(); n = e.info['faces']; ui.move(x, y); yield; yield; r = view3d()['region']; shown = lambda n: pixels(n)[r.y + int(y) - 200:r.y + int(y) + 200, r.x + int(x) - 200:r.x + int(x) + 200]; plain = shown('groups_none')  # without the panels; the pointer is in the picture
     yield from ui.drag([(x + 10, 20), (x + 100, y), (2 * x - 20, 2 * y - 20)], ctrl=True); ui.move(x, y); yield; ui.key('W', ctrl=True); yield; yield; assert e.info['grouped'] and not e.has_mask(); g = e.groups().copy(); assert set(np.unique(g)) == {0, 1}
-    colored = pixels('groups_shown')
-    if cur().renderer.native: assert np.abs(colored - plain).max() > .1; st().show_groups = False; redraw(); assert np.abs(pixels('groups_off') - plain).max() < .02; st().show_groups = True
+    colored = shown('groups_shown')
+    if cur().renderer.native: assert np.abs(colored - plain).max() > .1; st().show_groups = False; redraw(); assert np.abs(shown('groups_off') - plain).max() < .02; st().show_groups = True
     yield from ui.drag([(x + 60, y), (x + 60, y)], **HELD); assert e.info['hidden'] == (g == 0).sum(), 'isolates the polygroup'; shot('groups_isolated')
     yield from ui.drag([(20, 20), (20, 20)], **HELD); assert e.info['hidden'] == 0
     op('divide'); redraw(); assert (e.groups() == np.repeat(g, 4)).all(); S().end(); bpy.context.view_layer.objects.active = o; op('start'); assert (cur().eng.groups() == np.repeat(g, 4)).all(); redraw()

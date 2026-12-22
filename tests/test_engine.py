@@ -996,6 +996,89 @@ def centers_any(e):
     cv, off = e.base_topology(); o = np.empty((e.info['verts'], 3), np.float32); e.get_positions(o); return np.add.reduceat(o[cv], off[:-1]) / np.diff(off)[:, None]
 
 
+def solid(e):
+    """Checks a remeshed level: quads, closed, manifold, one way round. Returns quads, positions, volume."""
+    cv, off = e.base_topology(); assert (np.diff(off) == 4).all(); q = cv.reshape(-1, 4); n = e.info['verts']; assert (np.bincount(cv, minlength=n) > 2).all()
+    a, b = q.ravel().astype(np.int64), np.roll(q, -1, 1).ravel(); assert (a != b).all() and (q[:, 0] != q[:, 2]).all() and (q[:, 1] != q[:, 3]).all()
+    d = a * n + b; assert len(np.unique(d)) == len(d); assert (np.sort(d) == np.sort(b.astype(np.int64) * n + a)).all()
+    p = e.positions().astype(float).copy(); assert np.isfinite(p).all()
+    t = p[q]; v = ((t[:, 0] * np.cross(t[:, 1], t[:, 2])).sum() + (t[:, 0] * np.cross(t[:, 2], t[:, 3])).sum()) / 6
+    return q, p, v
+
+
+def parts(q, n):
+    r = np.arange(n)
+    while True:
+        m = r[q].min(1); x = r.copy(); np.minimum.at(x, q.ravel(), np.repeat(m, 4))
+        if (x == r).all(): return len(np.unique(r))
+        r = x
+
+
+CUBE = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], np.float32), [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]]
+
+
+def test_remesh_shapes():
+    S, Q = cube_sphere(16); ball = 4 / 3 * np.pi; two = np.concatenate([S, S * .8 + [.9, .3, 0]]).astype(np.float32), np.concatenate([Q, Q + len(S)])
+    e = make(*CUBE); assert e.remesh(64) == 1; q, p, v = solid(e); assert abs(v - 8) < .02 and np.abs(p).max() < 1.00001  # corners stay corners
+    e = make(S, Q); e.remesh(100); q, p, v = solid(e); assert abs(v - ball) < .05
+    n = np.linalg.norm(p[q] - np.roll(p[q], 1, 1), axis=2); assert n.max() / n.min() < 3 and n.max() < 2 * 2 / 100, 'even faces'
+    d = np.abs(p[:, None, :1]); assert (np.abs(np.linalg.norm(p, axis=1) - 1) < .004).all()
+    a = np.sort(np.round(p[p[:, 0] > .1][:, 1], 3)); b = np.sort(np.round(p[p[:, 0] < -.1][:, 1], 3)); assert len(a) == len(b) and np.abs(a - b).max() < .003, 'mirrored'
+    e = make(*two); e.remesh(120); q, p, v = solid(e); assert parts(q, len(p)) == 1, 'overlapping parts become one'
+    o = np.linalg.norm(p, axis=1), np.linalg.norm((p - [.9, .3, 0]) / .8, axis=1); assert min(o[0].min(), o[1].min()) > .95 and np.minimum(o[0], o[1]).max() < 1.02, 'nothing left inside'
+    e = make(np.concatenate([S, S * .5]).astype(np.float32), np.concatenate([Q, Q[:, ::-1] + len(S)])); e.remesh(80); q, p, v = solid(e); assert parts(q, len(p)) == 2 and abs(v - ball * 7 / 8) < .05, 'a hollow stays'
+    e = make(S, Q[:, ::-1]); e.remesh(60); assert solid(e)[2] > 4, 'inside out'
+    c = S[Q].mean(1); e = make(S, Q[c[:, 2] < .5]); e.remesh(100); q, p, v = solid(e); assert parts(q, len(p)) == 1 and 3 < v < 4, 'holes are closed'
+    f = Q.copy(); k = c[:, 2] > .8; f[k] = f[k][:, ::-1]; e = make(S, f); e.remesh(60); assert abs(solid(e)[2]) > 3, 'some faces the wrong way'
+    e = make(S, [t for a, b, c, d in Q.tolist() for t in ((a, b, c), (a, c, d))]); e.remesh(60); assert abs(solid(e)[2] - ball) < .1, 'triangles'
+
+
+def test_remesh_noise_is_manifold():
+    S, Q = cube_sphere(16); r = np.random.default_rng(3)
+    for res in (8, 21, 64, 200):
+        for k in range(4): e = make((S * (1 + .4 * r.random((len(S), 1))) + r.normal(0, .1, S.shape)).astype(np.float32), Q); assert e.remesh(res) == 1; solid(e)
+
+
+def test_remesh_keeps_detail():
+    e = fresh(6); d = snap(e).astype(float); d /= np.linalg.norm(d, axis=1)[:, None]; wave = lambda d: .01 * np.sin(40 * d).prod(1); e.sync_positions((d * (1 + wave(d))[:, None]).astype(np.float32), 0); e.update_draw(e.info['chunks'])
+    e.remesh(300); q, p, v = solid(e); r = np.linalg.norm(p, axis=1); w = wave(p / r[:, None]); assert ((r - 1) * w).sum() / (w * w).sum() > .98 and np.abs(r - 1 - w).max() < 5e-4
+
+
+def test_remesh_only_what_changed():
+    e = fresh(3); assert e.remesh(128) == 1; view(e); assert e.remesh(128) == 0; u = e.info['undo']; a = snap(e); stroke(e, 'DRAW', size=40, strength=1); b = snap(e); moved = b[(a != b).any(1)]; assert e.remesh(128) == 2 and e.info['undo'] == u + 2
+    q, p, v = solid(e); old = {tuple(x) for x in b.tolist()}; new = np.array([x for x in p.astype(np.float32).tolist() if tuple(x) not in old]); assert 50 < len(new) < len(p) / 5
+    lo, hi = moved.min(0) - .06, moved.max(0) + .06; assert ((new > lo) & (new < hi)).all(), 'points far from the stroke stay exactly'
+    x = snap(e); e.undo(); assert (snap(e) == b).all(); e.redo(); assert (snap(e) == x).all() and e.remesh(128) == 0; assert e.remesh(100) == 1; solid(e)
+    e.undo(); view(e); stroke(e, 'HOOK', ((300, 300), (560, 420)), size=50, strength=1); assert e.remesh(128) == 2; q, p, v = solid(e); assert p[:, 0].max() > 1.1
+    n = np.linalg.norm(p[q] - np.roll(p[q], 1, 1), axis=2); assert n.max() < 3 * 2 / 128, 'the stretched part gets new faces'
+
+
+def test_remesh_many_times():
+    r = np.random.default_rng(5); e = fresh(2); e.remesh(64); local = 0
+    for k in range(60):
+        a, b = r.uniform(0, 6.28, 2); A = np.array([[np.cos(a), 0, np.sin(a), 0], [0, 1, 0, 0], [-np.sin(a), 0, np.cos(a), 0], [0, 0, 0, 1]]); B = np.array([[1, 0, 0, 0], [0, np.cos(b), -np.sin(b), 0], [0, np.sin(b), np.cos(b), 0], [0, 0, 0, 1]])
+        view(e, np.diag([.4, .4, -.2, 1]) @ A @ B); c = r.uniform(200, 400, 2); d = r.normal(0, 60, 2); stroke(e, str(r.choice(['DRAW', 'HOOK', 'MOVE', 'PINCH', 'BUILDUP', 'SMOOTH'])), (c, c + d), size=float(r.uniform(10, 80)), strength=1, invert=bool(r.random() < .3))
+        b = snap(e); x = e.remesh(64); local += x == 2; solid(e)
+        if x and k % 9 == 0: y = snap(e); e.undo(); assert (snap(e) == b).all(); e.redo(); assert (snap(e) == y).all()
+    assert local > 40
+
+
+def test_remesh_carries_mask_groups_levels():
+    e = fresh(3); shape = [(300, 0), (600, 0), (600, 600), (300, 600)]; e.mask_shape(shape); e.group_new(); e.mask_shape(shape); top = snap(e); a = e.layer_add('A'); e.morph_store(); e.set_level(1); n = e.info['faces']; assert e.remesh(100) == 1
+    q, p, v = solid(e); m = e.mask_values(); g = e.groups(); c = p[q].mean(1)[:, 0]; i = e.info; assert i['levels'] == 1 and i['layers'] == 0 and i['morph_level'] < 0
+    for x, y in ((m[p[:, 0] > .1], 1), (m[p[:, 0] < -.1], 0), (g[c > .1], 1), (g[c < -.1], 0)): assert (x == y).all()
+    view(e); stroke(e, 'INFLATE', strength=1); e.mask('CLEAR'); g = e.groups(); assert e.remesh(100) == 2; c = solid(e)[1][solid(e)[0]].mean(1)[:, 0]; h = e.groups(); assert (h[c > .1] == 1).all() and (h[c < -.1] == 0).all()
+    f = E.Engine.deserialize(*(lambda b: (e.serialize(b), (b, len(b)))[1])(np.empty(e.serialized_size(), np.uint8))); close(snap(f), snap(e)); f.remesh(100); solid(f)
+    e.divide(); view(e); stroke(e, 'CLAY'); e.set_level(0); assert e.info['levels'] == 2
+    while e.info['levels'] != 4: assert e.undo()
+    assert e.info['level'] == 1 and e.info['faces'] == n; e.set_level(3); close(snap(e), top); assert e.info['layers'] == 1
+
+
+def test_remesh_refuses():
+    e = fresh(2); p = snap(e); view(e); e.hide_shape(RECT); assert fails(e.remesh, 64); e.show_all(); e.stroke_begin('DRAW'); assert fails(e.remesh, 64); e.stroke_end()
+    e = fresh(2); e.set_level(1); assert fails(e.remesh, 4096 * 4) or solid(e); f = make(np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], np.float32), [[0, 1, 2, 3]]); assert fails(f.remesh, 64) and f.info['faces'] == 1, 'a flat sheet has no volume'
+
+
 def main():
     names = [n for n in globals() if n.startswith('test_')]
     pick = sys.argv[1:]
