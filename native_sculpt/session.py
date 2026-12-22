@@ -292,6 +292,8 @@ def tick():
                     redraw()
                 if o.mode != 'OBJECT':
                     leave_for_mode(o)
+                elif o.visible_get():
+                    s.hide()  # shown from the outliner: it would be drawn twice
                 else:
                     now, p = time.monotonic(), prefs()
                     every = (p.write_back_minutes if p else 3) * 60

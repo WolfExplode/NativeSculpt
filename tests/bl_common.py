@@ -113,7 +113,11 @@ def run(gen, delay=1.0):
         sys.stdout.flush(); sys.stderr.flush()
         print('EXIT', code, flush=True)
         os._exit(code)
-    bpy.app.timers.register(step, first_interval=delay)
+    bpy.context.preferences.view.show_splash = False
+    def splash():  # the startup splash would swallow the first click
+        if not bpy.app.background: UI().key('ESC')
+    bpy.app.timers.register(splash, first_interval=delay / 2)
+    bpy.app.timers.register(step, first_interval=delay, persistent=True)
 
 
 def run_tests(tests):

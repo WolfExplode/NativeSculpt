@@ -294,7 +294,8 @@ def test_low_edit_keeps_detail():
 def test_delete_higher_and_undo():
     e = fresh(3); stroke(e, 'DRAW', strength=1); p = snap(e)
     e.set_level(1); e.delete_higher(); assert e.info['levels'] == 2
-    e.undo(); e.undo(); e.set_level(3); close(snap(e), p)
+    e.undo(); assert e.info['levels'] == 4 and e.info['level'] == 1; e.set_level(3); close(snap(e), p)
+    e.redo(); assert e.info['levels'] == 2; e.undo()
     e.undo(); e.undo(); assert e.info['levels'] == 3
     e.redo(); e.redo(); e.set_level(3); close(snap(e), p)
 

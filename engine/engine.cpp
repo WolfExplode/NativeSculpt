@@ -64,6 +64,8 @@ struct Undo {
   // LAYERS records that leave the surface unchanged (merges). `ld` is data moved into the base
   // detail; `baked` tells whether it currently is.
   bool pure = false, baked = false;
+  bool chain = false;  // undone and redone together with the record before it
+  int back = -1;       // LEVEL: level to return to when a deleted level comes back
   // LEVEL: `lvl` holds the level when it is not part of the stack.
   std::shared_ptr<Level> lvl;
   std::vector<std::pair<std::shared_ptr<LayerData>, ChunkData>> lvlLayers;
@@ -473,10 +475,14 @@ struct Session {
     setLevel(l);
   }
   void deleteHigher() {
+    bool chain = false;
     while (nl() - 1 > cur) {
       int keep = cur;
       Undo u;
       u.kind = Undo::LEVEL;
+      u.back = keep;
+      u.chain = chain;
+      chain = true;
       setLevel(nl() - 1);
       takeTopLevel(u);
       push(std::move(u));
@@ -525,22 +531,30 @@ struct Session {
         u.ls = std::move(now);
       }
     } else {
-      if (u.lvl) restoreTopLevel(u);
+      if (u.lvl) {
+        restoreTopLevel(u);
+        if (u.back >= 0) setLevel(u.back);
+      }
       else takeTopLevel(u);
     }
   }
   bool doUndo() {
     if (undo.empty() || active) return false;
-    swapUndo(undo.back());
-    redo.push_back(std::move(undo.back()));
-    undo.pop_back();
+    for (bool more = true; more && !undo.empty();) {
+      more = undo.back().chain;
+      swapUndo(undo.back());
+      redo.push_back(std::move(undo.back()));
+      undo.pop_back();
+    }
     return true;
   }
   bool doRedo() {
     if (redo.empty() || active) return false;
-    swapUndo(redo.back());
-    undo.push_back(std::move(redo.back()));
-    redo.pop_back();
+    do {
+      swapUndo(redo.back());
+      undo.push_back(std::move(redo.back()));
+      redo.pop_back();
+    } while (!redo.empty() && redo.back().chain);
     return true;
   }
   void maskChanged() {
@@ -1644,7 +1658,12 @@ API int ns_stroke_end(void *h, int cancel) { return guard([&] { return S(h).stro
 API int ns_undo(void *h) { return guard([&] { return (int)S(h).doUndo(); }, -1); }
 API int ns_redo(void *h) { return guard([&] { return (int)S(h).doRedo(); }, -1); }
 API int ns_divide(void *h) { return guard([&] { S(h).divide(); return 1; }, -1); }
-API int ns_set_level(void *h, int l) { return guard([&] { S(h).setLevel(l); return S(h).cur; }, -1); }
+API int ns_set_level(void *h, int l) { return guard([&] {
+    int was = S(h).cur;
+    S(h).setLevel(l);
+    if (S(h).cur != was) S(h).version++;
+    return S(h).cur;
+  }, -1); }
 API int ns_delete_higher(void *h) { return guard([&] { S(h).deleteHigher(); return 1; }, -1); }
 API int ns_mask_op(void *h, int op) { return guard([&] { S(h).maskOp(op); return 1; }, -1); }
 

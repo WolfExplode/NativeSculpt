@@ -1,7 +1,7 @@
 """Speed targets, measured with scripted strokes in the real viewport.
 
-Each frame applies one input sample through the engine, then makes Blender redraw and swap the
-whole window. VSync is off (it would round every frame up to the monitor interval).
+Each frame applies one input sample (at least one dab) through the engine, then makes Blender
+redraw and swap the whole window. Frames without a dab are left out. VSync is off (it would round every frame up to the monitor interval).
 """
 import gc, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -94,12 +94,13 @@ def main():
             r, d = [], 0
             for st in range(3):
                 sculpt_view(e, o); gc.collect()
-                e.stroke_begin(b, size=size, strength=.4, sym_x=st == 1)
+                # Spacing of 5 pixels: at least one dab in every frame.
+                e.stroke_begin(b, size=size, strength=.1 if b != 'MOVE' else .4, sym_x=st == 1, spacing=2.5 / size)
                 y = cy - 120 + 120 * st
                 for k in range(80):
                     t = k / 79; a = time.perf_counter()
-                    d += e.stroke_sample(cx - 220 + 440 * t, y + 40 * np.sin(6 * t))
-                    redraw(); r.append((time.perf_counter() - a) * 1e3)
+                    q = e.stroke_sample(cx - 220 + 440 * t, y + 40 * np.sin(6 * t)); d += q
+                    redraw(); q and r.append((time.perf_counter() - a) * 1e3)
                 e.stroke_end(); redraw(); yield
             stats(f'{b} {label} ({d} dabs)', r, 16, 33); allf += r
             if b == 'MASK': e.mask('CLEAR'); redraw()

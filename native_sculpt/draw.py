@@ -92,10 +92,26 @@ class Renderer:
         self.warm = None
         if gpu.platform.backend_type_get() == 'VULKAN':
             self.warm = gpu.types.GPUOffScreen(4, 4)
+            self.warm_data = np.zeros((300000, 4), np.float32)
+            self.warm_index = gpu.types.GPUIndexBuf(type='TRIS', seq=np.zeros((1, 3), np.int32))
+            self.warm_ring = []
 
     def free(self):
         self.levels = {}
         self.warm = None
+        self.warm_ring = []
+
+    def keep_warm(self):
+        """Vulkan only. Blender's backend gives upload memory back to the driver when it is idle, and
+        getting it again costs 30-90 ms. Cycling one 5 MB buffer per redraw keeps it allocated."""
+        sh = shader()
+        vbo = gpu.types.GPUVertBuf(_format, len(self.warm_data))
+        vbo.attr_fill('data', self.warm_data)
+        batch = gpu.types.GPUBatch(type='TRIS', buf=vbo, elem=self.warm_index)
+        with self.warm.bind():
+            sh.bind()
+            batch.draw(sh)
+        self.warm_ring = self.warm_ring[-2:] + [batch]
 
     def drop_level(self, level):
         """Forget cached topology, after levels were deleted or created again."""
@@ -155,6 +171,8 @@ class Renderer:
         """persp, view: Blender matrices of the region. world: object matrix. size: region pixels."""
         b = self.update()
         sh = shader()
+        if self.warm:
+            self.keep_warm()
         mvp = persp @ world
         nm = (view.to_3x3() @ world.to_3x3().inverted_safe().transposed())
         inv = (view @ world).inverted_safe()
