@@ -1,19 +1,21 @@
 // NativeSculpt - GPL-3.0-or-later
-// Optional in-place vertex uploads for Blender's OpenGL backend.
+// Drawing on Blender's OpenGL backend.
 //
-// Python's gpu module can only create vertex buffers, not update them. Buffers are still created
-// and drawn by the gpu module; here we ask OpenGL which buffer a just-drawn batch uses and later
-// copy new vertices into it from a persistently mapped ring, filled by all worker threads.
+// Python's gpu module can neither update vertex buffers nor draw several at once. The shader and all
+// drawing state still come from the gpu module; buffers, uploads and draw calls are made here, in
+// the context Blender has current. New data goes through a persistently mapped ring, filled by all
+// worker threads.
 #pragma once
 #include "common.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 
-struct GLUpload {
+struct GLDevice {
   using Sync = void *;
-  void(APIENTRY *getAttribiv)(unsigned, unsigned, int *) = nullptr;
-  void(APIENTRY *bufParam)(unsigned, unsigned, int *) = nullptr;
+  void(APIENTRY *getIntegerv)(unsigned, int *) = nullptr;
+  unsigned(APIENTRY *getError)() = nullptr;
+  HGLRC(WINAPI *context)() = nullptr;
   void(APIENTRY *createBuffers)(int, unsigned *) = nullptr;
   void(APIENTRY *deleteBuffers)(int, const unsigned *) = nullptr;
   void(APIENTRY *storage)(unsigned, intptr_t, const void *, unsigned) = nullptr;
@@ -22,7 +24,15 @@ struct GLUpload {
   Sync(APIENTRY *fence)(unsigned, unsigned) = nullptr;
   unsigned(APIENTRY *waitSync)(Sync, unsigned, uint64_t) = nullptr;
   void(APIENTRY *deleteSync)(Sync) = nullptr;
-  unsigned char(APIENTRY *isBuffer)(unsigned) = nullptr;
+  void(APIENTRY *createArrays)(int, unsigned *) = nullptr;
+  void(APIENTRY *deleteArrays)(int, const unsigned *) = nullptr;
+  void(APIENTRY *bindArray)(unsigned) = nullptr;
+  void(APIENTRY *enableAttrib)(unsigned, unsigned) = nullptr;
+  void(APIENTRY *attribFormat)(unsigned, unsigned, int, unsigned, unsigned char, unsigned) = nullptr;
+  void(APIENTRY *attribBinding)(unsigned, unsigned, unsigned) = nullptr;
+  void(APIENTRY *arrayVbo)(unsigned, unsigned, unsigned, intptr_t, int) = nullptr;
+  void(APIENTRY *arrayIbo)(unsigned, unsigned) = nullptr;
+  void(APIENTRY *multiDraw)(unsigned, const int *, unsigned, const void *const *, int, const int *) = nullptr;
 
   static constexpr int SEGS = 6;
   static constexpr size_t SEG = (size_t)32 << 20;
@@ -32,23 +42,33 @@ struct GLUpload {
   int seg = 0;
   size_t used = 0;
   bool ok = false;
+  std::vector<unsigned> dead;  // buffers to delete once a context is current
+  unsigned vao = 0;
+  int oldVao = 0;
 
   bool init() {
     if (ok) return true;
     HMODULE gl = GetModuleHandleA("opengl32.dll");
     if (!gl) return false;
     auto wgl = (PROC(WINAPI *)(LPCSTR))GetProcAddress(gl, "wglGetProcAddress");
-    auto ctx = (HGLRC(WINAPI *)())GetProcAddress(gl, "wglGetCurrentContext");
-    if (!wgl || !ctx || !ctx()) return false;
+    context = (HGLRC(WINAPI *)())GetProcAddress(gl, "wglGetCurrentContext");
+    if (!wgl || !context || !context()) return false;
+    getIntegerv = (void(APIENTRY *)(unsigned, int *))GetProcAddress(gl, "glGetIntegerv");
+    getError = (unsigned(APIENTRY *)())GetProcAddress(gl, "glGetError");
+    if (!getIntegerv || !getError) return false;
     auto get = [&](auto &f, const char *n) {
       f = (std::remove_reference_t<decltype(f)>)(void *)wgl(n);
       return f != nullptr;
     };
-    if (!(get(getAttribiv, "glGetVertexAttribiv") && get(bufParam, "glGetNamedBufferParameteriv") &&
-          get(createBuffers, "glCreateBuffers") && get(deleteBuffers, "glDeleteBuffers") &&
+    if (!(get(createBuffers, "glCreateBuffers") && get(deleteBuffers, "glDeleteBuffers") &&
           get(storage, "glNamedBufferStorage") && get(mapRange, "glMapNamedBufferRange") &&
           get(copySub, "glCopyNamedBufferSubData") && get(fence, "glFenceSync") && get(waitSync, "glClientWaitSync") &&
-          get(deleteSync, "glDeleteSync") && get(isBuffer, "glIsBuffer")))
+          get(deleteSync, "glDeleteSync") &&
+          get(createArrays, "glCreateVertexArrays") && get(deleteArrays, "glDeleteVertexArrays") &&
+          get(bindArray, "glBindVertexArray") && get(enableAttrib, "glEnableVertexArrayAttrib") &&
+          get(attribFormat, "glVertexArrayAttribFormat") && get(attribBinding, "glVertexArrayAttribBinding") &&
+          get(arrayVbo, "glVertexArrayVertexBuffer") && get(arrayIbo, "glVertexArrayElementBuffer") &&
+          get(multiDraw, "glMultiDrawElementsBaseVertex")))
       return false;
     unsigned flags = 0x0002 | 0x0040 | 0x0080;  // WRITE | PERSISTENT | COHERENT
     createBuffers(1, &ring);
@@ -57,14 +77,20 @@ struct GLUpload {
     ok = map != nullptr;
     return ok;
   }
-  // Buffer behind attribute 0 of the bound vertex array, if it has the expected size.
-  unsigned currentVbo(int bytes) {
-    if (!init()) return 0;
-    int id = 0, size = 0;
-    getAttribiv(0, 0x889F, &id);
-    if (id <= 0 || !isBuffer(id)) return 0;
-    bufParam(id, 0x8764, &size);
-    return size == bytes ? (unsigned)id : 0;
+  // New buffer of fixed size, or 0 when graphics memory runs out.
+  unsigned buffer(size_t bytes) {
+    unsigned id = 0;
+    while (getError()) {}
+    createBuffers(1, &id);
+    storage(id, (intptr_t)std::max<size_t>(bytes, 16), nullptr, 0);  // only written by copies: stays in graphics memory
+    if (!getError()) return id;
+    deleteBuffers(1, &id);
+    return 0;
+  }
+  void bury() {
+    if (!ok || dead.empty() || !context()) return;
+    deleteBuffers((int)dead.size(), dead.data());
+    dead.clear();
   }
   void advance() {
     fences[seg] = fence(0x9117, 0);
@@ -76,24 +102,54 @@ struct GLUpload {
       fences[seg] = nullptr;
     }
   }
-  // Uploads n pieces; fill(i, dst) writes piece i. Pieces must be smaller than a segment.
-  template <class F> void upload(int n, const unsigned *ids, const int *bytes, F &&fill) {
-    int a = 0;
-    std::vector<size_t> at(n);
-    while (a < n) {
+  // Uploads n pieces; fill(i, p) writes piece i, which goes to offset at[i] of buffer ids[i].
+  template <class F> void upload(int n, const unsigned *ids, const size_t *at, const size_t *bytes, F &&fill) {
+    std::vector<size_t> src(n);
+    for (int a = 0; a < n;) {
+      if (bytes[a] > SEG) {  // only possible for a pile of loose vertices
+        Buf<uint8_t> t(bytes[a]);
+        fill(a, (float *)t.p);
+        for (size_t o = 0; o < bytes[a]; o += SEG) {
+          size_t k = std::min(SEG, bytes[a] - o);
+          advance();
+          std::memcpy(map + seg * SEG, t.p + o, k);
+          copySub(ring, ids[a], (intptr_t)(seg * SEG), (intptr_t)(at[a] + o), (intptr_t)k);
+          used = SEG;
+        }
+        a++;
+        continue;
+      }
       if (used + bytes[a] > SEG) advance();
       int b = a;
       size_t u = used;
-      while (b < n && u + bytes[b] <= SEG) { at[b] = seg * SEG + u; u += bytes[b]; b++; }
-      pfor(b - a, 1, [&](int i) { fill(a + i, (float *)(map + at[a + i])); });
-      for (int i = a; i < b; i++) copySub(ring, ids[i], (intptr_t)at[i], 0, bytes[i]);
-      used = u;
+      while (b < n && u + bytes[b] <= SEG) { src[b] = seg * SEG + u; u += (bytes[b] + 15) & ~(size_t)15; b++; }
+      pfor(b - a, 1, [&](int i) { fill(a + i, (float *)(map + src[a + i])); });
+      for (int i = a; i < b; i++) copySub(ring, ids[i], (intptr_t)src[i], (intptr_t)at[i], (intptr_t)bytes[i]);
+      used = std::min(u, SEG);
       a = b;
     }
   }
+  // Vertex arrays are not shared between Blender's contexts, so one is made per redraw.
+  void beginDraw() {
+    getIntegerv(0x85B5, &oldVao);
+    createArrays(1, &vao);
+    enableAttrib(vao, 0);
+    attribFormat(vao, 0, 4, 0x1406, 0, 0);
+    attribBinding(vao, 0, 0);
+    bindArray(vao);
+  }
+  void draw(unsigned vbo, unsigned ibo, bool wide, int n, const int *count, const void *const *start, const int *base) {
+    arrayVbo(vao, 0, vbo, 0, 16);
+    arrayIbo(vao, ibo);
+    multiDraw(0x0004, count, wide ? 0x1405 : 0x1403, start, n, base);
+  }
+  void endDraw() {
+    bindArray((unsigned)oldVao);
+    deleteArrays(1, &vao);
+  }
   // Only valid with a current context; otherwise the driver frees it with the context.
   void release() {
-    if (ok && ring) deleteBuffers(1, &ring);
-    *this = GLUpload();
+    if (ok && ring && context()) deleteBuffers(1, &ring);
+    *this = GLDevice();
   }
 };

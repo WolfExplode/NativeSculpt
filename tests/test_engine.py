@@ -220,14 +220,102 @@ def test_smooth_decreases_with_strength_zero():
     stroke(e, 'SMOOTH', strength=0.0); assert (snap(e) == p).all()
 
 
+def test_edges_dropped_by_export_come_back():
+    e = fresh(3); stroke(e, 'CLAY'); top = snap(e); e.set_level(2); e.delete_higher()
+    i = e.info; n = e.edge_count(); cv, ce = np.empty((2, i['corners']), np.int32); ev = np.empty((n, 2), np.int32); of = np.empty(i['faces'], np.int32)
+    e.topology(cv, ce, ev, of); assert len(np.unique(ev, axis=0)) == n and (ev[:, 0] < ev[:, 1]).all()
+    q = cv.reshape(-1, 4); assert (np.sort(ev[ce].reshape(-1, 4, 2), 2) == np.sort(np.stack([q, np.roll(q, -1, 1)], 2), 2)).all()
+    assert (np.bincount(of) == 16).all()
+    e.undo(); assert e.info['levels'] == 4; e.set_level(3); assert np.abs(snap(e) - top).max() < 2e-6
+    e.set_level(0); e.set_level(3); assert np.abs(snap(e) - top).max() < 2e-6; e.free()
+
+
+def open_patch(n):
+    """Wavy sheet with a hole: rims, corners and strongly uneven quads."""
+    x, y = np.meshgrid(np.linspace(-1, 1, n + 1), np.linspace(-1, 1, n + 1), indexing='ij'); co = np.stack([x, y, .2 * np.sin(4 * x) * np.cos(3 * y)], -1).reshape(-1, 3).astype(np.float32)
+    f = [(i * (n + 1) + j, (i + 1) * (n + 1) + j, (i + 1) * (n + 1) + j + 1, i * (n + 1) + j + 1) for i in range(n) for j in range(n) if not (n // 3 < i < n // 2 and n // 3 < j < n // 2)]
+    used = np.unique(np.array(f)); m = np.full(len(co), -1); m[used] = np.arange(len(used)); return co[used], [tuple(int(m[v]) for v in q) for q in f]
+
+
+def mixed_patch(n):
+    """The same sheet with some quads cut into triangles."""
+    co, f = open_patch(n); return co, [t for k, q in enumerate(f) for t in ([q] if k % 5 else [(q[0], q[1], q[2]), (q[0], q[2], q[3])])]
+
+
+def local_levels(mesh, levels, seed, ops=45):
+    """The same random session twice: recalculating what changed, and recalculating everything."""
+    whole = E.lib().ns_test_whole; two = [make(*mesh), make(*mesh)]
+    def both(f):
+        r = []
+        for w, e in enumerate(two): whole(w); r.append(f(e))
+        whole(0); return r
+    def paint(e, b, pts, n, **k):  # stroke() would swallow the list of changed chunks
+        e.stroke_begin(b, **k); [e.stroke_sample(*(np.array(pts[0]) + (np.array(pts[1]) - pts[0]) * q)) for q in np.linspace(0, 1, n)]; e.stroke_end()
+    def drawn(e):  # what the graphics card would hold after uploading only the chunks reported as changed
+        n = e.info['chunks']; k = e.chunk_sizes(); off = np.concatenate([[0], np.cumsum(k)]).astype(np.int64); a = np.empty((off[-1], 4), np.float32)
+        e.fill_verts(np.arange(n, dtype=np.int32), off[:-1].copy(), a); return a, off
+    both(lambda e: [e.divide() for _ in range(levels)]); both(view); rng = np.random.default_rng(seed); size = float(np.abs(two[0].positions()).max()); kept = {}
+    def look(e):
+        c = e.update_draw(e.info['chunks']); a, off = drawn(e); key = e.info['level'], e.info['levels']
+        if key in kept:
+            b = kept[key]; same = np.ones(len(off) - 1, bool); d = (a.view(np.uint32) != b.view(np.uint32)).any(1); ch = np.searchsorted(off, np.nonzero(d)[0], 'right') - 1
+            miss = ~np.isin(ch, c)
+            if miss.any(): r = np.nonzero(d)[0][miss]; raise AssertionError(f'changed chunks not reported after {done[-3:]}: {len(r)} vertices, position off by {np.abs(a[r, :3] - b[r, :3]).max():.1e}')
+        kept[key] = a.copy()
+    done = []
+    def check():
+        i, j = two[0].info, two[1].info; assert i['level'] == j['level'] and i['levels'] == j['levels']
+        d = np.abs(two[0].positions() - two[1].positions()).max(); assert d < 2e-5 * size, d
+        both(lambda e: e.update_draw(e.info['chunks'])); d = np.abs(two[0].normals() - two[1].normals()).max(1); assert np.percentile(d, 99.9) < .02, np.percentile(d, 99.9)
+    def saved():  # the stored detail alone must give the same surface
+        def off(e):
+            b = np.empty(e.serialized_size(), np.uint8); e.serialize(b.ctypes.data); q = E.Engine.deserialize(b.ctypes.data, len(b)); d = np.abs(q.positions() - e.positions()).max(); q.free(); return d
+        a, b = both(off); assert a < max(2 * b, 1e-6 * size), (a, b, done[-3:])
+    for k in range(ops):
+        a = int(rng.integers(0, 12)); x, y = rng.uniform(170, 430, 2); v = float(rng.uniform(.2, 1)); b = ('DRAW', 'CLAY', 'SMOOTH', 'MOVE', 'INFLATE', 'CREASE')[int(rng.integers(0, 6))]; L = two[0].info
+        if a < 4: both(lambda e: paint(e, b, ((x, y), (x + 25, y + 15)), n=4, size=14 + 20 * v, strength=v))
+        elif a < 8: l = int(rng.integers(0, L['levels'])); both(lambda e: e.set_level(l))
+        elif a == 8: both(lambda e: e.undo())
+        elif a == 9: both(lambda e: e.redo())
+        elif a == 10:
+            if L['layers'] < 2: both(lambda e: e.layer_add('x'))
+            else: u = two[0].layers()[k % 2][0]; both(lambda e: e.layer_strength(u, v) if k % 3 else e.layer_record(u, k % 2 == 0))
+        else: both(lambda e: paint(e, 'MASK', ((x, y), (x + 20, y)), n=3, size=20, strength=1))
+        done.append((a, b)); assert two[0].info['undo'] == two[1].info['undo']; look(two[0]); check()
+        if k % 5 == 4: saved()
+    for l in (two[0].info['levels'] - 1, *range(two[0].info['levels'])): both(lambda e: e.set_level(l)); check(); saved()
+    both(lambda e: e.free())
+
+
+def test_local_levels_sphere(): local_levels(cube_sphere(8), 5, 1)
+def test_local_levels_sphere_2(): local_levels(cube_sphere(8), 5, 2)
+def test_local_levels_open(): local_levels(open_patch(20), 5, 3)
+def test_local_levels_open_2(): local_levels(open_patch(20), 5, 4)
+def test_local_levels_triangles(): local_levels(mixed_patch(20), 4, 5)
+def test_local_levels_triangles_2(): local_levels(mixed_patch(20), 4, 6)
+
+
+def test_morph_switch_and_slider_undo():
+    e = fresh(5); p0 = snap(e); e.morph_store(); stroke(e, 'CLAY'); p1 = snap(e); n = e.info['undo']
+    e.morph_switch(); assert (snap(e) == p0).all(); e.set_level(2); e.set_level(5); e.undo(); assert np.abs(snap(e) - p1).max() < 2e-6; e.redo(); assert np.abs(snap(e) - p0).max() < 2e-6; e.undo()
+    p1 = snap(e)
+    for t in (.3, .9, -.5, .5): e.morph_by(t, 5)
+    assert e.info['undo'] == n + 1 and np.abs(snap(e) - (p0 + p1) / 2).max() < 1e-6; e.morph_by(1, 5); q = snap(e); e.undo(); assert (snap(e) == p1).all(); e.redo(); assert (snap(e) == q).all(); e.undo()
+    e.set_level(3); e.set_level(5); assert np.abs(snap(e) - p1).max() < 2e-6; e.free()
+
+
 def test_symmetry():
+    first = None
     for b in ('DRAW', 'CLAY', 'MOVE', 'INFLATE', 'CREASE', 'SMOOTH', 'MASK'):
         for pts in (((350, 330), (420, 360)), ((300, 330), (310, 330)), ((280, 300), (330, 340))):
             e = fresh(2); p0 = snap(e)
             # Pair each vertex with its mirror through the undeformed sphere.
             a = np.arange(len(p0))
-            m = np.concatenate([((p0[i:i + 256, None] * [-1, 1, 1] - p0[None]) ** 2).sum(-1).argmin(1)
-                                for i in range(0, len(p0), 256)])
+            if first is None:
+                first = p0
+                m = np.concatenate([((p0[i:i + 256, None] * [-1, 1, 1] - p0[None]) ** 2).sum(-1).argmin(1)
+                                    for i in range(0, len(p0), 256)])
+            assert (p0 == first).all()
             assert np.abs(p0[a] - p0[m] * [-1, 1, 1]).max() < 1e-5
             stroke(e, b, pts, sym_x=True, strength=.8)
             if b == 'MASK':
@@ -397,12 +485,212 @@ def test_undo_limit():
     assert e.info['undo'] < 12 and e.info['undo_memory'] <= 3 << 20
 
 
+def restore(e, n=60, **k):
+    """Paint the morph brush over the front until it settles."""
+    k = {'size': 300, 'strength': 1, 'falloff': 'SPHERE', **k}
+    e.stroke_begin('MORPH', **k)
+    for _ in range(n): e.stroke_sample(300, 300); e.stroke_sample(300, 380)
+    e.stroke_end()
+
+
+def fails(f, *a):
+    try: f(*a)
+    except E.EngineError: return True
+    return False
+
+
+def test_morph_brush():
+    e = fresh(3); p0 = snap(e)
+    assert fails(e.stroke_begin, 'MORPH') and not e.info['active']
+    e.morph_store(); assert e.info['morph_level'] == 3
+    stroke(e, 'DRAW', strength=1); p1 = snap(e); d1 = np.linalg.norm(p1 - p0, axis=1); hit = d1 > 1e-4
+    stroke(e, 'MORPH', strength=.2); d = np.linalg.norm(snap(e) - p0, axis=1)
+    assert (d <= d1 + 1e-7).all() and d[hit].mean() < d1[hit].mean() * .9
+    e.undo(); assert (snap(e) == p1).all()
+    restore(e); assert (snap(e) == p0).all(), 'not an exact restore'
+    e.undo(); assert (snap(e) == p1).all(); e.redo(); assert (snap(e) == p0).all(); e.undo()
+    # Alt pushes away along the same line, and leaves unchanged points alone.
+    stroke(e, 'MORPH', strength=.5, invert=True); p2 = snap(e); d2 = np.linalg.norm(p2 - p0, axis=1)
+    assert (d2 >= d1 - 1e-7).all() and d2.max() > d1.max() * 1.05 and (p2[p1.tolist() == p0.tolist()] == p1[p1.tolist() == p0.tolist()]).all()
+    cosine = ((p2 - p0)[hit] * (p1 - p0)[hit]).sum(1) / d1[hit] / d2[hit]; assert cosine.min() > .999
+    e.undo()
+    e.mask('FILL'); restore(e); assert (snap(e) == p1).all(), 'mask ignored'
+    e.mask('CLEAR'); restore(e, sym_x=True); assert (snap(e) == p0).all()
+
+
+def test_morph_level_and_lifetime():
+    e = fresh(3); e.set_level(2); view(e); e.morph_store(); e.set_level(3)
+    assert fails(e.stroke_begin, 'MORPH') and fails(e.morph_switch) and fails(e.morph_by, .5) and fails(e.difference_mesh)
+    e.set_level(2); p = snap(e); stroke(e, 'CLAY', strength=1); restore(e); assert (snap(e) == p).all()
+    e.divide(); e.set_level(2); assert e.info['morph_level'] == 2
+    e.set_level(1); e.delete_higher(); assert e.info['morph_level'] == -1
+    e.undo(); assert e.info['morph_level'] == 2
+    e.morph_delete(); assert e.info['morph_level'] == -1; e.undo(); assert e.info['morph_level'] == 2
+    e.set_level(4); e.morph_store(); assert e.info['morph_level'] == 4; e.undo(); assert e.info['morph_level'] == 2
+
+
+def test_morph_switch_and_slider():
+    e = fresh(3); p0 = snap(e); e.morph_store(); stroke(e, 'DRAW', strength=1); p1 = snap(e); n = e.info['undo']
+    e.morph_switch(); assert (snap(e) == p0).all()
+    stroke(e, 'INFLATE', ((300, 200), (330, 200)), strength=1); q0 = snap(e)
+    e.morph_switch(); assert (snap(e) == p1).all(); e.morph_switch(); assert (snap(e) == q0).all()
+    for _ in range(4): e.undo()
+    assert e.info['undo'] == n and (snap(e) == p1).all()
+    e.morph_switch(); e.undo(); e.morph_switch(); assert (snap(e) == p0).all(); e.undo()
+    for t in (.1, .9, .25): e.morph_by(t, 7)
+    assert e.info['undo'] == n + 1; close(snap(e), p1 + (p0 - p1) * .25, 1e-6)
+    e.morph_by(-1, 7); close(snap(e), 2 * p1 - p0, 1e-6)
+    e.morph_by(1, 7); assert (snap(e) == p0).all(); e.morph_by(0, 7); assert (snap(e) == p1).all() and e.info['undo'] == n
+
+
+def test_morph_with_layers():
+    e = fresh(3); stroke(e, 'DRAW', strength=1); base = snap(e); e.morph_store()
+    a = e.layer_add('A'); stroke(e, 'CLAY', strength=1, size=90); on = snap(e)
+    restore(e); assert (snap(e) == base).all()
+    e.layer_visible(a, False); close(snap(e), base, 4e-6); e.layer_visible(a, True); close(snap(e), base, 4e-6)
+    for _ in range(3): e.undo()
+    close(snap(e), on, 4e-6); e.layer_record(a, False)
+    e.morph_switch(); e.layer_visible(a, False); assert np.abs(snap(e) - base).max() > 1e-3; e.undo(); e.undo(); close(snap(e), on, 4e-6)
+    e.set_level(0); e.set_level(3); e.layer_visible(a, False); close(snap(e), base, 1e-5)
+
+
+def test_difference_mesh():
+    e = fresh(3); e.morph_store(); stroke(e, 'DRAW', strength=1); co, cv, n = e.difference_mesh()
+    off = np.concatenate([[0], np.cumsum(n)]); d = {}
+    vol = 0
+    for i in range(len(n)):
+        f = cv[off[i]:off[i + 1]]
+        for a, b in zip(f, np.roll(f, -1)): d[a, b] = d.get((a, b), 0) + 1
+        for k in range(1, len(f) - 1): vol += np.dot(co[f[0]], np.cross(co[f[k]], co[f[k + 1]])) / 6
+    assert all(d.get((b, a), 0) == c for (a, b), c in d.items()), 'shell is open'
+    assert vol > 1e-4 and np.isfinite(co).all()
+    # A piece of an open sheet needs side walls.
+    g = make(*grid(6)); g.divide(); g.morph_store(); p = g.positions(); p[:, 2] += .1
+    co, cv, n = g.difference_mesh(); assert np.minimum(np.abs(co[:, 2]), np.abs(co[:, 2] - .1)).max() < 1e-6 and np.ptp(co[:, 2]) > .09
+    off = np.concatenate([[0], np.cumsum(n)]); ed = np.concatenate([np.stack([cv[off[i]:off[i + 1]], np.roll(cv[off[i]:off[i + 1]], -1)], 1) for i in range(len(n))])
+    u = {tuple(x) for x in ed.tolist()}; assert len(u) == len(ed) and all((b, a) in u for a, b in u)
+
+
+def grid(n):
+    co = np.array([[x / n * 2 - 1, y / n * 2 - 1, 0] for y in range(n + 1) for x in range(n + 1)], np.float32)
+    f = [[y * (n + 1) + x, y * (n + 1) + x + 1, (y + 1) * (n + 1) + x + 1, (y + 1) * (n + 1) + x] for y in range(n) for x in range(n)]
+    return co, np.array(f, np.int32)
+
+
+def blender_co(e):
+    a = np.empty((e.info['verts'], 3), np.float32); e.get_positions(a); return a
+
+
+def test_divide_like_zbrush():
+    co, f = cube_sphere(6); e = make(co, f); cage0 = blender_co(e); e.divide(); e.divide(); top = snap(e)
+    pts = {tuple(x) for x in np.round(top, 5).tolist()}
+    for l in (1, 0):  # lower levels lie on the smoothed surface
+        e.set_level(l); assert all(tuple(x) in pts for x in np.round(snap(e), 5).tolist())
+    assert np.abs(blender_co(e) - cage0).max() > .002
+    e.cage(); close(blender_co(e), cage0, 5e-6); e.set_level(2); close(snap(e), top, 4e-6)
+    e.set_level(0); e.undo(); e.set_level(2); close(snap(e), top, 4e-6)
+    assert e.info['undo'] == 2; e.undo(); e.undo(); assert e.info['levels'] == 1; close(blender_co(e), cage0, 5e-7)
+    e.redo(); e.redo(); e.set_level(2); close(snap(e), top, 4e-6)
+    # Smoothing off: the shape stays faceted.
+    g = make(co, f); g.divide(smooth=False); p = blender_co(g); g.set_level(0); assert (blender_co(g) == cage0).all()
+    q = co[f]; want = np.concatenate([co, q.mean(1), (q + np.roll(q, -1, 1)).reshape(-1, 3) / 2])
+    assert max(np.abs(want - x).max(1).min() for x in p) < 1e-6
+    g.set_level(1); assert (blender_co(g) == p).all()
+
+
+def test_low_edit_after_divide_is_smooth():
+    """Reshaping a low level must not leave facets or ripples on the high one."""
+    def bend(e):
+        e.set_level(1); view(e); e.stroke_begin('MOVE', size=400, strength=1, falloff='SPHERE')
+        e.stroke_sample(300, 330); e.stroke_sample(300, 430); e.stroke_end(); e.set_level(4)
+        n = e.normals().copy(); ne = e.edge_count(); i = e.info
+        cv, ce, ev, of = (np.empty(s, np.int32) for s in (i['corners'], i['corners'], 2 * ne, i['faces']))
+        e.topology(cv, ce, ev, of); ev = ev.reshape(-1, 2); return np.degrees(np.arccos(np.clip((n[ev[:, 0]] * n[ev[:, 1]]).sum(1), -1, 1)))
+    a = fresh(4); b = fresh(4); b.set_level(0); b.cage()
+    x, y = bend(a), bend(b); assert np.percentile(x, 99) < np.percentile(y, 99) * 1.5 and x.max() < y.max() * 2, (np.percentile(x, 99), np.percentile(y, 99), x.max(), y.max())
+
+
+def test_delete_lower():
+    e = fresh(4); a = e.layer_add('A'); stroke(e, 'DRAW', strength=1)
+    e.set_level(1); view(e); stroke(e, 'MOVE', ((300, 300), (300, 350)), size=150, strength=1)
+    e.set_level(3); b = e.layer_add('B'); view(e); stroke(e, 'CLAY', ((200, 250), (260, 250)), strength=1); e.layer_strength(b, .5)
+    e.morph_store(); m3 = snap(e); e.set_level(4); top = snap(e)
+    e.layer_visible(a, False); off = snap(e); e.undo(); e.set_level(2); p2 = snap(e); sid = e.info['stack']
+    e.delete_lower(); i = e.info; assert i['levels'] == 3 and i['level'] == 0 and i['morph_level'] == 1 and i['stack'] != sid
+    close(snap(e), p2, 4e-6); close(blender_co(e), snap(e), 0); e.set_level(2); close(snap(e), top, 6e-6)
+    e.layer_visible(a, False); close(snap(e), off, 2e-3); e.undo(); close(snap(e), top, 6e-6)
+    e.set_level(1); restore(e); assert np.abs(snap(e)[:, 2] - m3[:, 2]).max() < .2
+    e.divide(); stroke(e, 'DRAW', strength=.5)
+    buf = np.empty(e.serialized_size(), np.uint8); p = snap(e); e.serialize(buf); f = E.Engine.deserialize(buf, len(buf)); close(snap(f), p, 4e-6)
+    for _ in range(3): e.undo()
+    assert e.info['stack'] != sid; e.undo(); assert e.info['stack'] == sid and e.info['levels'] == 5 and e.info['level'] == 2
+    e.set_level(4); close(snap(e), top, 8e-6); e.redo(); assert e.info['levels'] == 3; e.undo(); e.set_level(4)
+    close(snap(e), top, 8e-6); e.layer_visible(a, False); close(snap(e), off, 1e-5)
+    while e.undo(): pass
+    assert e.info['levels'] == 1
+
+
+def shuffled(e, seed=0):
+    """The current level as a new flat mesh with random vertex order, face order and first corners."""
+    r = np.random.default_rng(seed); i = e.info; ne = e.edge_count()
+    cv, ce, ev, of = (np.empty(s, np.int32) for s in (i['corners'], i['corners'], 2 * ne, i['faces']))
+    e.topology(cv, ce, ev, of); m = r.permutation(i['verts']); co = np.empty_like(e.positions()); co[m] = e.positions()
+    q = m[cv.reshape(-1, 4)]; q = np.stack([np.roll(x, r.integers(4)) for x in q])[r.permutation(len(q))]
+    return co, q.astype(np.int32)
+
+
+def test_reconstruct():
+    ngon = (np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [2, .5, 0], [0, 2, 0], [1, 2, 0], [.5, 2.5, 0]], np.float32), [[0, 1, 2, 3], [1, 4, 2], [3, 2, 6, 7, 5]])
+    for (co, f), n in ((cube_sphere(3), 3), (grid(3), 2), (ngon, 2)):
+        src = make(co, f)
+        for _ in range(n): src.divide()
+        co1, q1 = shuffled(src); e = make(co1, q1); assert (blender_co(e) == co1).all()
+        for k in range(n):
+            e.reconstruct(); i = e.info; assert i['levels'] == k + 2 and i['level'] == k + 1
+            v, c, g = e.reconstruct_map(); cv, off = e.base_topology(); assert (np.diff(off) >= 3).all()
+            e.set_level(0); b = blender_co(e); e.set_level(k + 1); got = snap(e)
+            if k == 0: close(b, co1[v], 0); assert (q1.ravel()[c] == v[cv]).all() and (q1[g] == v[cv[off[:-1]]][:, None]).any(1).all()
+            assert sorted(np.round(got, 5).tolist()) == sorted(np.round(co1, 5).tolist())
+        assert e.info['faces'] == len(q1); e.set_level(0); assert e.info['faces'] == len(f) and e.info['verts'] == len(co)
+        assert fails(e.reconstruct) or len(f) != 9
+        e.cage(); x = blender_co(e); assert max(np.abs(co - y).max(1).min() for y in x) < 1e-4, 'original cage not recovered'
+        while e.undo(): pass
+        assert e.info['levels'] == 1 and (blender_co(e) == co1).all()
+        while e.redo(): pass
+        assert e.info['levels'] == n + 1
+    e = make(*cube_sphere(5)); assert fails(e.reconstruct) and e.info['levels'] == 1 and e.info['undo'] == 0
+    e = make(*ngon); assert fails(e.reconstruct)
+
+
+def test_reconstruct_keeps_layers_mask_morph():
+    src = fresh(1); co, q = shuffled(src); e = make(co, q); e.divide(); view(e)
+    a = e.layer_add('A'); stroke(e, 'DRAW', strength=1); e.morph_store(); stroke(e, 'CLAY', ((250, 250), (300, 260)), strength=1); stroke(e, 'MASK', strength=1)
+    e.set_level(0); view(e); stroke(e, 'INFLATE', size=90, strength=1); e.set_level(1)
+    key = lambda p, m: np.array(sorted(np.round(np.c_[p, m], 4).tolist()))
+    p, m = snap(e), e.mask_values().copy(); e.layer_visible(a, False); off = snap(e); e.undo()
+    e.reconstruct(); assert e.info['levels'] == 3 and e.info['level'] == 2 and e.info['morph_level'] == 2
+    close(key(snap(e), e.mask_values()), key(p, m), 3e-4); p2 = snap(e)
+    m = np.concatenate([((p2[i:i + 256, None] - p[None]) ** 2).sum(-1).argmin(1) for i in range(0, len(p2), 256)])
+    # Detail hangs on other edges of the new base, so a layer over several levels differs slightly.
+    e.layer_visible(a, False); d = np.linalg.norm(snap(e) - off[m], axis=1); size = np.linalg.norm(p - off, axis=1); assert d.max() < .1 * size.max() and d.mean() < .01 * size.mean(), (d.max(), d.mean(), size.max(), size.mean())
+    e.undo(); close(snap(e), p2, 6e-6)
+    stroke(e, 'DRAW', strength=.6); e.undo(); e.undo(); close(snap(e), p, 8e-6)
+
+
+def test_format_1_files():
+    e = fresh(2); stroke(e, 'CLAY'); p = snap(e); buf = np.empty(e.serialized_size(), np.uint8); e.serialize(buf)
+    old = buf[:-4].copy(); old[4] = 1; old[8:16] = np.array([len(old)], np.uint64).view(np.uint8)
+    f = E.Engine.deserialize(old, len(old)); close(snap(f), p); assert f.info['morph_level'] == -1
+    e.morph_store(); stroke(e, 'DRAW'); buf = np.empty(e.serialized_size(), np.uint8); e.serialize(buf)
+    f = E.Engine.deserialize(buf, len(buf)); view(f); assert f.info['morph_level'] == 2; restore(f); close(snap(f), p, 1e-6)
+
+
 def test_random_soak():
     """Random operations; undoing everything returns to the start, redoing returns to the end."""
-    for seed in range(6):
+    for seed in range(16):
         r = np.random.default_rng(seed); e = fresh(2); start = snap(e); base_undo = e.info['undo']
         for _ in range(60):
-            view(e); o = r.integers(0, 12); L = e.layers()
+            view(e); o = r.integers(0, 17); L = e.layers()
             if o < 5:
                 b = r.choice(['DRAW', 'CLAY', 'MOVE', 'INFLATE', 'CREASE', 'SMOOTH', 'MASK'])
                 stroke(e, b, r.uniform(200, 400, (2, 2)), n=4, strength=r.uniform(.1, .6), sym_x=bool(r.integers(2)))
@@ -413,13 +701,174 @@ def test_random_soak():
             elif o == 9 and L: e.layer_visible(L[r.integers(len(L))][0], bool(r.integers(2)))
             elif o == 10 and L: getattr(e, r.choice(['layer_delete', 'layer_merge_down']))(L[r.integers(len(L))][0])
             elif o == 11 and r.random() < .3: e.delete_higher()
+            elif o == 12: e.morph_store() if r.random() < .8 else e.morph_delete()
+            elif o == 13 and e.info['morph_level'] == e.info['level']:
+                r.choice([e.morph_switch, lambda: e.morph_by(float(r.uniform(-.5, 1))), lambda: stroke(e, 'MORPH', r.uniform(200, 400, (2, 2)), n=4)])()
+            elif o == 14 and r.random() < .3: e.cage()
+            elif o == 15 and r.random() < .4: e.delete_lower()
+            elif o == 16 and r.random() < .5:
+                try: e.reconstruct()
+                except E.EngineError: pass
             assert np.isfinite(e.positions()).all()
-        e.set_level(e.info['levels'] - 1); end = snap(e)
+        e.set_level(e.info['levels'] - 1); end = snap(e); st = e.info['stack']
         while e.undo(): 
             if e.info['undo'] == base_undo: break
         e.set_level(e.info['levels'] - 1); close(snap(e), start, 2e-5)
         while e.redo(): pass
-        e.set_level(e.info['levels'] - 1); close(snap(e), end, 2e-5)
+        e.set_level(e.info['levels'] - 1); assert e.info['stack'] == st; close(snap(e), end, 2e-5)
+
+
+# ---------------------------------------------------------------- hiding and cutting
+
+RECT = [(250.2, 210), (421, 210), (421, 380.5), (250.2, 380.5)]
+
+
+def shown(e): return e.info['faces'] - e.info['hidden']
+
+
+def volume(e, strict=True):
+    """Volume of the current base mesh, after checking that it is closed. Not strict: parts may touch."""
+    cv, off = e.base_topology(); P = np.empty((e.info['verts'], 3), np.float32); e.get_positions(P); P = P.astype(float); n = np.diff(off)
+    nx = np.arange(len(cv)) + 1; nx[off[1:] - 1] = off[:-1]; a, b = cv, cv[nx]; assert n.min() > 2 and (a != b).all()
+    k, r = a.astype(np.int64) * len(P) + b, b.astype(np.int64) * len(P) + a
+    if strict: assert len(np.unique(k)) == len(k) and np.isin(r, k).all(), 'not closed'
+    else: assert (np.unique(np.minimum(k, r), return_counts=True)[1] > 1).all(), 'not closed'
+    s = off[:-1][np.repeat(np.arange(len(n)), n)]
+    return (P[cv[s]] * np.cross(P[a], P[b])).sum() / 6
+
+
+def single(level=3, n=8): e = fresh(level, n); e.delete_lower(); return e
+
+
+def test_hide_shapes():
+    e = fresh(3); n = e.info['faces']; assert e.hide_shape(RECT); k = shown(e); assert 0 < k < n and e.info['undo'] == 4
+    p = e.positions(); hid, _ = e.hide_state(e.info['chunks']); assert hid
+    assert e.hide_shape([(300, 250), (350, 250), (350, 300), (300, 300)], keep=False) and 0 < shown(e) < k; e.undo(); assert shown(e) == k
+    assert e.hide_invert() and shown(e) == n - k; assert e.hide_shape(RECT) is None and shown(e) == n - k  # only hidden parts there
+    assert e.show_all() and e.info['hidden'] == 0 and not e.show_all() and not e.hide_invert()
+    assert e.hide_shape([(5, 5), (20, 5), (20, 20)]) is None and e.info['hidden'] == 0
+    assert not e.hide_shape([(0, 0), (600, 0), (600, 600), (0, 600)], keep=False), 'never hides everything'
+    # Symmetry: the mirrored half stays as well.
+    r = [(400, 200), (560, 200), (560, 400), (400, 400)]; e.hide_shape(r); one = shown(e); e.show_all(); e.hide_shape(r, sym=True); assert shown(e) == 2 * one
+    # A rectangle within one large face.
+    c = make(*cube_sphere(1)); view(c); assert c.hide_shape([(290, 290), (310, 290), (310, 310), (290, 310)]) and 0 < shown(c) < 6
+
+
+def test_hide_across_levels():
+    e = fresh(4); e.set_level(2); e.hide_shape(RECT); k = shown(e)
+    e.set_level(4); assert shown(e) == k * 16; e.set_level(0); assert shown(e) >= k / 16; e.set_level(3); assert shown(e) == k * 4
+    e.set_level(4); e.show_all(); e.hide_shape(RECT); k = shown(e); e.set_level(1); assert shown(e) * 64 >= k; e.set_level(4); assert shown(e) == k
+    e.divide(); assert shown(e) == 4 * k; e.set_level(3); e.delete_higher(); c = shown(e); assert 0 < c < e.info['faces']; e.set_level(2); d = shown(e)
+    e.delete_lower(); assert shown(e) == d; e.set_level(1); assert shown(e) == c
+    while e.undo(): assert 0 <= e.info['hidden'] < e.info['faces']
+    # The same on a mesh with ngons below.
+    co = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [2, .5, 0], [0, 2, 0], [1, 2, 0], [.5, 2.5, 0]], np.float32)
+    g = make(co, [[0, 1, 2, 3], [1, 4, 2], [3, 2, 6, 7, 5]]); view(g); g.divide(); g.divide(); g.set_level(0)
+    assert g.hide_shape([(320, 320), (400, 320), (400, 400), (320, 400)]) and shown(g) == 1; g.set_level(2); assert shown(g) == 16; g.set_level(1); assert shown(g) == 4
+
+
+def test_hidden_parts_are_protected():
+    e = fresh(3); view(e); e.hide_shape(RECT); hid = lambda: e.hide_state(e.info['chunks'])
+    for b in ('DRAW', 'CLAY', 'SMOOTH', 'MOVE', 'INFLATE', 'CREASE', 'MASK'):
+        p, m = snap(e), e.mask_values().copy(); stroke(e, b, ((300, 300), (430, 300)), strength=1, size=90); d = np.abs(snap(e) - p).max(1) + np.abs(e.mask_values() - m) > 0
+        x = 300 + 200 * p[d]; assert d.any() and x[:, 0].min() > 225 and x[:, 0].max() < 445, b
+    e.mask('CLEAR'); e.mask('FILL'); m = e.mask_values(); assert 0 < m.sum() < len(m)
+    assert e.raycast(150, 300) is None and e.raycast(300, 300) is not None; back = e.raycast(300, 300)[2]; e.hide_invert(); far = e.raycast(300, 300); assert far is None and back > 0
+
+
+def test_hide_click_uses_connected_parts():
+    a, f = cube_sphere(6); b = a * .5 + np.float32([1.2, 0, 0]); a = a * .5 - np.float32([.3, 0, 0]); e = make(np.concatenate([a, b]), np.concatenate([f, f + len(a)]))
+    e.divide(); e.divide(); view(e); n = e.info['faces']; x = (240, 300), (520, 300)
+    assert e.hide_click(5, 5) is None and e.hide_click(*x[0]) and shown(e) == n // 2 and e.raycast(*x[0]) is not None and e.raycast(*x[1]) is None
+    assert e.hide_click(*x[0]) and shown(e) == n // 2 and e.raycast(*x[0]) is None   # the last visible part: change places
+    e.show_all(); one = fresh(2); assert not one.hide_click(300, 300)
+
+
+def test_visible_triangles():
+    e = fresh(4); e.hide_shape(RECT); s, st = e.hide_state(e.info['chunks']); full = e.chunk_tris()[1]
+    k = sum(len(e.visible_tris(c)) if v == 1 else full[c] if v == 0 else 0 for c, v in enumerate(st)); assert k == 2 * shown(e) and (st == 1).any()
+    vis, lod = e.visible(MVP, (0, 0, 1, 0), 30, 30, len(st)); assert (st[vis] < 2).all() and (lod[st[vis] == 1] == 0).all()
+
+
+def test_cuts_are_closed_and_exact():
+    c, s = np.cos(.7), np.sin(.7); turn = np.array([[c, 0, s, 0], [0, 1, 0, 0], [-s, 0, c, 0], [0, 0, 0, 1.]]); side = np.array([[0, 0, -1., 0], [0, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 1]])
+    persp = np.array([[2., 0, 0, 0], [0, 2., 0, 0], [0, 0, -1.02, 3.9], [0, 0, -1, 4]]); t = np.linspace(0, 2 * np.pi, 60, endpoint=False)
+    shapes = dict(line=[(100, 320), (500, 350)], rect=RECT, beyond=[(-50, 310), (900, 310), (900, 900), (-50, 900)],
+                  star=np.stack([330 + (90 + 37 * np.sin(5 * t)) * np.cos(t), 300 + (60 + 25 * np.sin(5 * t)) * np.sin(t)], 1),
+                  eight=np.stack([300 + 100 * np.sin(t), 300 + 70 * np.sin(2 * t)], 1), knot=np.stack([300 + 150 * np.sin(3 * t + 1), 300 + 140 * np.sin(4 * t)], 1))
+    e = single(2); whole = volume(e)
+    for m in (MVP, MVP @ turn, persp, persp @ side):
+        view(e, m)
+        for name, p in shapes.items():
+            for sym in (False, True):
+                v = []
+                for mode in ('KEEP', 'REMOVE', 'SLICE'): assert e.cut(p, mode, sym) == 1; v.append(volume(e)); e.undo()
+                assert min(v) > .05 and abs(v[0] + v[1] - whole) < 3e-3 and abs(v[2] - whole) < 3e-3, (name, sym, v, whole)
+                assert volume(e) == whole
+
+
+def test_cut_follows_the_outline():
+    e = single(3); assert e.cut(RECT, 'KEEP') == 1; p = snap(e) * 200 + 300; lo, hi = np.array(RECT).min(0), np.array(RECT).max(0)
+    assert np.abs(p[:, :2].min(0) - lo).max() < .01 and np.abs(p[:, :2].max(0) - hi).max() < .01
+    # The caps are dense enough to sculpt on: as many points per area as the sphere.
+    cap = np.abs(p[:, 0] - hi[0]) < .01; i = e.info; assert cap.sum() > 150, cap.sum()
+    e.undo(); assert e.cut([(5, 5), (30, 5), (30, 30)], 'REMOVE') == 0 and e.info['undo'] == 4
+    for p, w in (([(5, 5), (30, 5), (30, 30)], 'KEEP'), ([(0, 0), (600, 0), (600, 600), (0, 600)], 'REMOVE')):
+        k = volume(e); assert fails(e.cut, p, w) and volume(e) == k
+    assert fails(e.cut, [(5, 5), (5, 5)]) and fails(e.cut, [(5, 5), (6, 5), (6, 6)])
+    e.divide(); assert fails(e.cut, RECT); e.undo(); e.hide_shape(RECT); assert fails(e.cut, RECT)
+
+
+def test_cut_twice_in_the_same_place():
+    e = single(3); l = [(100, 320), (500, 350)]; e.cut(l, 'KEEP'); v = volume(e); r = e.cut(l, 'KEEP'); assert abs(volume(e) - v) < 1e-5
+    e.cut([(330, 100), (330, 500)], 'KEEP'); volume(e); e.cut([(100, 320.001), (500, 350.001)], 'KEEP'); volume(e)
+
+
+def test_cut_keeps_layers_mask_morph():
+    e = single(3); a = e.layer_add('A'); stroke(e, 'DRAW', strength=1); on = snap(e); e.layer_record(a, False); stroke(e, 'MASK', ((200, 250), (420, 250)), strength=1)
+    e.layer_visible(a, False); off = snap(e); e.morph_store(); e.layer_visible(a, True); line = [(100, 300), (500, 301)]; assert e.cut(line, 'KEEP') == 1
+    p, m = snap(e), e.mask_values().copy(); old = {tuple(q): i for i, q in enumerate(on.tolist())}; e.layer_visible(a, False); q = snap(e)
+    hit = [(i, old[tuple(x)]) for i, x in enumerate(p.tolist()) if tuple(x) in old]; assert len(hit) > len(on) / 3; i, j = np.array(hit).T; close(q[i], off[j], 2e-6)
+    e.layer_visible(a, True); close(snap(e), p, 2e-6); assert e.info['morph_level'] == 0; e.layer_visible(a, False); e.morph_switch(); close(snap(e)[i], off[j], 2e-6)
+    f = E.Engine.deserialize(*(lambda b: (e.serialize(b), (b, len(b)))[1])(np.empty(e.serialized_size(), np.uint8))); close(snap(f), snap(e)); volume(f)
+    e.divide(); view(e); stroke(e, 'CLAY'); e.set_level(0)
+    while e.info['levels'] > 1 or len(snap(e)) != len(on): assert e.undo()
+    close(snap(e), on, 4e-6)
+
+
+def test_delete_hidden():
+    e = single(3); e.hide_shape(RECT); k = shown(e); assert e.delete_hidden(); assert e.info['faces'] == k and e.info['hidden'] == 0 and not e.delete_hidden()
+    e.divide(); assert fails(e.delete_hidden); e.undo(); e.undo(); assert shown(e) == k and e.info['faces'] > k
+
+
+def test_cut_maps():
+    """Where new points and corners come from: their old values must blend to their new positions."""
+    e = single(2); co, _ = np.empty((e.info['verts'], 3), np.float32), 0; e.get_positions(co); cv, off = e.base_topology(); view(e)
+    for mode in ('KEEP', 'SLICE'):
+        assert e.cut(RECT, mode, maps=True) == 1; new = np.empty((e.info['verts'], 3), np.float32); e.get_positions(new); nc, no = e.base_topology(); v, c, f = e.reconstruct_map()
+        assert len(v) == len(new) and len(c) == len(nc) and len(f) == len(no) - 1 and f.min() >= 0
+        for pick, src, kind, want in ((v, co, 0, new), (c, co[cv], 1, new[nc])):
+            got = src[pick]; to, ids, w = e.cut_mix(kind); got[to] = sum(src[ids[:, k]] * np.where(ids[:, k] < 0, 0, w[:, k])[:, None] for k in range(3)); known = pick >= 0
+            assert known.mean() > .2 and np.abs(got - want)[known].max() < 1e-5, kind
+        e.undo()
+
+
+def test_cut_difficult_meshes():
+    """Sculpts that run through themselves, coarse cubes and open sheets, with random outlines."""
+    co = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], np.float32) * .8; cube = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]]
+    for seed in range(120):
+        r = np.random.default_rng(seed); kind = seed % 3
+        if kind == 0:
+            e = fresh(2)
+            for _ in range(5): stroke(e, 'MOVE', r.uniform(150, 450, (2, 2)), size=float(r.uniform(40, 140)), strength=1); stroke(e, 'INFLATE', r.uniform(200, 400, (2, 2)), size=60, strength=1)
+            e.delete_lower()
+        else: e = make(co, cube) if kind == 1 else make(*grid(20))
+        a = r.uniform(0, 6) * (kind < 2); view(e, MVP @ np.array([[np.cos(a), 0, np.sin(a), 0], [0, 1, 0, 0], [-np.sin(a), 0, np.cos(a), 0], [0, 0, 0, 1.]]))
+        x, y = r.uniform(180, 420, 2); w, h = r.uniform(20, 200, 2); p = ([(x, y), (x + w, y + h)], [(x, y), (x + w, y), (x + w, y + h), (x, y + h)], r.uniform(150, 450, (9, 2)))[r.integers(3)]
+        try: done = e.cut(p, ('KEEP', 'REMOVE', 'SLICE')[r.integers(3)], bool(r.integers(2)))
+        except E.EngineError as x: assert 'whole mesh' in str(x), x; continue
+        if kind < 2: volume(e, strict=False)
+        assert np.isfinite(e.positions()).all(); e.divide(); assert np.isfinite(e.positions()).all()
 
 
 def main():

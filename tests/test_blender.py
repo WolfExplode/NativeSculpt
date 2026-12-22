@@ -304,10 +304,182 @@ def test_layer_panel():
     cur().eng.set_level(1); op('delete_higher'); op('undo'); redraw(); assert cur().eng.info['level'] == 1; cur().eng.set_level(3); close(pos(), two, 4e-6)
 
 
+def test_morph_panel_and_brush():
+    o = fresh(12, 2); front_view(); ui = UI(); e = cur().eng; W = bpy.context.window_manager; p0 = pos(); st().brush = 'MORPH'
+    yield from ui.drag(line()); assert (pos() == p0).all() and not cur().stroking  # nothing stored: a warning, no stroke
+    op('morph', op='STORE'); st().brush = 'DRAW'; yield from ui.drag(line()); p1 = pos(); hit = np.abs(p1 - p0).max(1) > 0; assert hit.any()
+    ui.key('EIGHT'); yield; yield; assert st().brush == 'MORPH'; st().strength = 1; st().size = 120
+    yield from ui.drag(line(), alt=True); assert np.linalg.norm(pos() - p0, axis=1).max() > np.linalg.norm(p1 - p0, axis=1).max(), 'alt'; op('undo')
+    for _ in range(4): yield from ui.drag(line(-20, 0, 14))
+    assert np.abs(pos() - p0).max() < np.abs(p1 - p0).max() * .02; [op('undo') for _ in range(4)]; assert (pos() == p1).all()
+    op('morph', op='SWITCH'); assert (pos() == p0).all(); op('morph', op='SWITCH'); assert (pos() == p1).all()
+    n = e.info['undo']; assert W.native_sculpt_morph == 0
+    for v in (10, 60, 50): W.native_sculpt_morph = v
+    assert W.native_sculpt_morph == 50 and e.info['undo'] == n + 1; close(pos(), (p0 + p1) / 2, 1e-6)
+    stroke(dy=90); assert W.native_sculpt_morph == 0; op('undo'); op('undo'); assert (pos() == p1).all()
+    k = len(bpy.data.objects); op('morph', op='DIFF'); assert len(bpy.data.objects) == k + 1
+    x = next(q for q in bpy.data.objects if q != o); valid(x.data); assert not x.visible_get() and len(x.data.polygons) > 10
+    assert cur() and cur().obj == o; shot('morph_panel')
+    S().end(); bpy.context.view_layer.objects.active = o; op('start'); assert cur().morph_here(); op('morph', op='SWITCH'); close(pos(), p0, 4e-6)
+    op('morph', op='DELETE'); assert cur().eng.info['morph_level'] == -1; redraw()
+
+
+def test_subdivision_panel():
+    o = fresh(12, 0); W = bpy.context.window_manager; st().divide_smooth = False; op('divide'); st().divide_smooth = True; op('divide'); op('divide')
+    assert W.native_sculpt_level == 4; W.native_sculpt_level = 2; redraw(); assert cur().eng.info['level'] == 1
+    W.native_sculpt_level = 9; assert W.native_sculpt_level == 4; top = pos(); W.native_sculpt_level = 1; low = pos(); op('cage'); assert (pos() != low).any(); redraw()
+    W.native_sculpt_level = 4; close(pos(), top, 6e-6); assert not bpy.ops.native_sculpt.cage.poll(); shot('levels_panel')
+
+
+def textured(n=6):
+    clear(); o = cube_sphere(n); me = o.data; uv = me.uv_layers.new(name='UVMap'); r = np.random.default_rng(3)
+    uv.uv.foreach_set('vector', r.random(len(me.loops) * 2).astype(np.float32))
+    for i in range(2): me.materials.append(bpy.data.materials.new(f'M{i}'))
+    me.polygons.foreach_set('material_index', (np.arange(len(me.polygons)) % 2).astype(np.int32))
+    g = o.vertex_groups.new(name='G'); g.add(list(range(0, len(me.vertices), 2)), .5, 'REPLACE'); return o
+
+
+def uvs(me): a = np.empty(len(me.loops) * 2, np.float32); me.uv_layers[0].uv.foreach_get('vector', a); return a
+def mats(me): a = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('material_index', a); return a
+
+
+def test_delete_lower_keeps_mesh_data():
+    o = fresh(obj=textured, levels=3); orig = len(o.data.vertices); cur().eng.set_level(2); stroke(); cur().flush(); u, m = uvs(o.data), mats(o.data)
+    cur().eng.set_level(3); stroke(dy=40); top = pos(); cur().eng.set_level(2); op('delete_lower'); i = cur().eng.info; assert i['levels'] == 2 and i['level'] == 0
+    cur().flush(); valid(o.data); assert (uvs(o.data) == u).all() and (mats(o.data) == m).all() and o.data.native_sculpt.level == 0; close(coords(o), pos(), 0)
+    op('level', delta=1); redraw(); close(pos(), top, 6e-6); cur().flush(); valid(o.data); assert len(o.data.materials) == 2 and o.data.uv_layers
+    bpy.ops.wm.save_as_mainfile(filepath=BLEND); op('undo'); cur().flush(); valid(o.data); assert cur().eng.info['levels'] == 4
+    cur().eng.set_level(0); cur().flush(); assert len(o.data.vertices) < orig or orig == len(o.data.vertices); assert o.vertex_groups[0].weight(0) == .5 and len(o.data.polygons) == 216
+    op('redo'); redraw(); cur().flush(); close(coords(o), cur().eng.positions()[:] if cur().eng.info['level'] else pos(), 0); valid(o.data)
+    bpy.ops.wm.open_mainfile(filepath=BLEND); yield; o = bpy.data.objects['Sphere']; close(coords(o), top, 6e-6); bpy.context.view_layer.objects.active = o
+    op('start'); assert cur().eng.info['levels'] == 2; op('level', delta=-1); S().end(); assert (uvs(o.data) == u).all(); valid(o.data)
+
+
+def test_reconstruct_keeps_mesh_data():
+    def flat():
+        o = textured(); op('start'); op('divide'); op('divide'); S().end(); d = o.data.native_sculpt; d.blob = d.base = None; d.level = 0
+        g = o.vertex_groups.new(name='W'); g.add(list(range(len(o.data.vertices))), .25, 'REPLACE'); return o
+    o = fresh(obj=flat, levels=0); want = coords(o); n = len(want); u = uvs(o.data)
+    op('reconstruct'); op('reconstruct'); assert cur().eng.info['levels'] == 3
+    try: r = op('reconstruct')
+    except RuntimeError: r = {'CANCELLED'}
+    assert r == {'CANCELLED'} or cur().eng.info['levels'] == 4
+    while cur().eng.info['levels'] > 3: op('undo')
+    stroke(); full = pos(); cur().flush(); valid(o.data); assert len(o.data.vertices) == n and len(o.data.materials) == 2; close(coords(o), full, 0)
+    cur().eng.set_level(0); S().end(); me = o.data; valid(me); assert len(me.polygons) == 216 and o.vertex_groups['W'].weight(5) == .25
+    assert np.isin(np.round(uvs(me), 5), np.round(u, 5)).all() and np.bincount(mats(me)).tolist() == [108, 108]
+    op('start'); cur().eng.set_level(2); close(pos(), full, 6e-6); S().end(); valid(o.data)
+    # Undoing it all gives back the flat mesh with its own data.
+    o = fresh(obj=flat, levels=0); u = uvs(o.data); want = coords(o); op('reconstruct'); stroke(); cur().flush(); op('undo'); op('undo'); assert cur().eng.info['levels'] == 1
+    S().end(); valid(o.data); close(coords(o), want, 0); assert (uvs(o.data) == u).all() and o.vertex_groups['W'].weight(5) == .25
+
+
+def test_blender_undo_across_reconstruct():
+    def flat():
+        clear(); o = cube_sphere(6); op('start'); op('divide'); S().end(); d = o.data.native_sculpt; d.blob = d.base = None; d.level = 0; return o
+    o = fresh(obj=flat, levels=0); bpy.ops.ed.undo_push(message='a'); op('reconstruct'); stroke(); cur().flush(); bpy.ops.ed.undo_push(message='b'); want = pos()
+    bpy.ops.ed.undo(); yield; close(pos(), want); cur().flush(); o = cur().obj; valid(o.data); close(coords(o), want, 0)
+    op('level', delta=-1); op('delete_higher'); cur().flush(); valid(o.data); S().end(); assert len(o.data.polygons) == 216
+
+
+def test_blender_level_limit():
+    o = fresh(obj=textured, levels=3); o.native_sculpt_write_level = 2; stroke('CLAY'); full = pos(); n = cur().eng.info['undo']; cur().flush()
+    assert cur().eng.info['level'] == 3 and (pos() == full).all() and cur().eng.info['undo'] == n
+    valid(o.data); assert len(o.data.polygons) == 216 * 4 and len(o.data.materials) == 2 and np.bincount(mats(o.data)).tolist() == [432, 432]
+    v = cur().eng.info['version']; assert not cur().flush() and cur().eng.info['version'] == v  # nothing left to write
+    W = bpy.context.window_manager; op('morph', op='STORE'); stroke(dy=60); W.native_sculpt_morph = 40; cur().flush(); assert W.native_sculpt_morph == 40
+    W.native_sculpt_morph = 0; op('undo'); full = pos()
+    bpy.ops.wm.save_as_mainfile(filepath=BLEND); bpy.ops.wm.open_mainfile(filepath=BLEND); yield
+    o = bpy.data.objects['Sphere']; bpy.context.view_layer.objects.active = o; assert len(o.data.polygons) == 216 * 4
+    # The sculpt opens on its own level; a move of the written mesh carries the detail along.
+    op('start'); assert cur().eng.info['level'] == 3; close(pos(), full, 6e-6); S().end()
+    for x in o.data.vertices: x.co.z += .5
+    o.data.update(); op('start'); assert not cur().note and cur().eng.info['level'] == 3; d = pos() - full; assert abs(d[:, 2] - .5).max() < 2e-3 and abs(d[:, :2]).max() < 2e-3
+    # Levels are renumbered: level 2 becomes level 1 when level 1 goes, and back.
+    op('level', delta=-1); op('level', delta=-1); op('delete_lower'); assert o.native_sculpt_write_level == 1; op('level', delta=1); cur().flush(); valid(o.data)
+    assert len(o.data.polygons) == 216 * 4 and cur().eng.info['level'] == 1; op('level', delta=-1); op('reconstruct'); assert o.native_sculpt_write_level == 2
+    o.native_sculpt_write_level = 0; cur().eng.set_level(3); S().end(); assert len(o.data.polygons) == 216 * 64; valid(o.data)
+    # Limit 1 writes the original mesh.
+    o = fresh(12, 2); n = len(o.data.vertices); o.native_sculpt_write_level = 1; stroke(); S().end(); assert o.data.native_sculpt.level == 0 and len(o.data.polygons) == 864; valid(o.data)
+
+
+def test_engine_drawing_matches_python_drawing():
+    def image():
+        redraw(2); p = shot('draw_cmp'); i = bpy.data.images.load(p, check_existing=False); a = np.empty(len(i.pixels), np.float32); i.pixels.foreach_get(a); bpy.data.images.remove(i); return a
+    fresh(24, 4); stroke('CLAY'); stroke('MASK', dy=70); r = cur().renderer
+    if not r.native: return
+    for dist in (1.6, 4, 14):  # near, whole object, coarse index buffers
+        front_view(dist); redraw(); a = image(); assert r.native; r.native = False; redraw(); b = image(); r.native = True
+        assert a.std() > .01 and np.abs(a - b).max() < .02, dist
+        yield
+    # Undo, level changes and new levels all reach the buffers.
+    for f in (lambda: op('undo'), lambda: op('level', delta=-1), lambda: op('delete_higher'), lambda: op('divide'), lambda: stroke()):
+        f(); front_view(2.6); redraw(); a = image(); r.native = False; r.levels = {}; b = image(); r.native = True; assert np.abs(a - b).max() < .02
+        yield
+
+
 def test_draws_in_every_shading_and_ortho():
     fresh(12, 3); stroke(); v = view3d()
     for sh in ('WIREFRAME', 'SOLID', 'MATERIAL', 'SOLID'): v['space_data'].shading.type = sh; redraw(3); yield
     front_view(ortho=True); yield from UI().drag(line(dy=40)); redraw(); assert cur().eng.info['undo'] == 5; shot('ortho')
+
+
+# ---------------------------------------------------------------- hiding and cutting
+
+HELD = dict(ctrl=True, shift=True)
+def box(w, h, dx=0, dy=0): x, y = center(); x += dx; y += dy; return [(x - w, y - h), (x - w / 2, y), (x + w, y + h)]
+
+
+def closed(me):
+    e = np.zeros(len(me.edges), int); a = np.empty(len(me.loops), np.int32); me.loops.foreach_get('edge_index', a); np.add.at(e, a, 1); return (e == 2).all()
+
+
+def test_hide_gestures():
+    fresh(12, 3); front_view(5); ui = UI(); e = cur().eng; n = e.info['faces']; st().cut_tool = 'SELECT_RECT'; p = pos(); far = [(40, 40), (60, 60), (90, 90)]
+    yield from ui.drag(box(60, 60), **HELD); k = e.info['hidden']; assert 0 < k < n and not cur().stroking and (pos() == p).all(), k; shot('hide_rect')
+    yield from ui.drag(far, **HELD); assert e.info['hidden'] == n - k, 'drag on empty space inverts'
+    yield from ui.drag([(40, 40), (41, 40)], **HELD); assert e.info['hidden'] == 0, 'click on empty space shows all'
+    yield from ui.drag(box(60, 60), alt=True, **HELD); a = e.info['hidden']; assert 0 < a < n - k + 1, 'alt hides'; shot('hide_alt')
+    ui.key('Z', ctrl=True); yield; yield; assert e.info['hidden'] == 0
+    st().cut_tool = 'SELECT_LASSO'; x, y = center(); yield from ui.drag([(x + 70 * np.cos(t), y + 70 * np.sin(t)) for t in np.linspace(0, 6, 25)], **HELD); assert 0 < e.info['hidden'] < n; shot('hide_lasso')
+    ui.key('I', **HELD); yield; yield; ui.key('A', **HELD); yield; yield; assert e.info['hidden'] == 0
+    # Esc, and Space to move the shape.
+    ui.move(x - 50, y - 50, **HELD); yield; ui.ev('LEFTMOUSE', 'PRESS', **HELD); yield; ui.move(x, y, **HELD); yield; shot('gesture'); ui.key('ESC'); yield; ui.ev('LEFTMOUSE', 'RELEASE'); yield
+    assert e.info['hidden'] == 0 and not cur().stroking and not cur().gesture
+    # Everything drawn the same way by both paths, also partly hidden chunks.
+    st().cut_tool = 'SELECT_RECT'; yield from ui.drag(box(80, 50), **HELD); r = cur().renderer
+    if r.native:
+        def image(): q = shot('hide_cmp'); i = bpy.data.images.load(q, check_existing=False); a = np.empty(len(i.pixels), np.float32); i.pixels.foreach_get(a); bpy.data.images.remove(i); return a
+        a = image(); r.native = False; b = image(); r.native = True; assert np.abs(a - b).max() < .02; e.show_all(); c = image(); assert np.abs(a - c).max() > .1
+    bpy.context.scene.native_sculpt.brush = 'DRAW'; S().end(); assert len(bpy.context.active_object.data.polygons) == n
+
+
+def test_trim_gestures():
+    o = fresh(12, 3); ui = UI(); e = cur().eng; n = e.info['faces']; st().cut_tool = 'TRIM_LINE'; x, y = center(); line_ = [(x - 200, y), (x, y + 5), (x + 200, y + 10)]
+    yield from ui.drag(line_, **HELD); assert e.info['faces'] == n and e.info['levels'] == 4 and not cur().stroking, 'refused with levels'
+    op('single_level'); assert e.info['levels'] == 1; ui.move(*line_[0], **HELD); yield; ui.ev('LEFTMOUSE', 'PRESS', **HELD); yield; ui.move(*line_[2], **HELD); yield; shot('trim_line'); ui.ev('LEFTMOUSE', 'RELEASE', **HELD); yield
+    z = pos()[:, 2]; assert e.info['faces'] != n and z.min() > -.2 and z.max() > .9, (z.min(), z.max()); shot('trimmed'); cur().flush(); valid(o.data); assert closed(o.data); close(coords(o), pos(), 0)
+    stroke('CLAY', dy=60); op('undo'); ui.key('Z', ctrl=True); yield; yield; assert e.info['faces'] == n; yield from ui.drag(line_, alt=True, **HELD); z = pos()[:, 2]; assert z.max() < .2 and z.min() < -.9
+    op('undo'); st().cut_tool = 'TRIM_RECT'; yield from ui.drag(box(70, 50), **HELD); assert np.abs(pos()[:, [0, 2]]).max() < .7; cur().flush(); valid(o.data); assert closed(o.data)
+    op('divide'); stroke('CLAY', size=30); S().end(); valid(o.data); assert closed(o.data); op('start'); assert cur().eng.info['levels'] == 2
+    fresh(12, 2); op('single_level'); e = cur().eng; st().cut_tool = 'SLICE_LINE'; yield from ui.drag(line_, **HELD); m = e.info['faces']; assert e.info['hidden'] == 0
+    yield from ui.drag([(x, y + 60), (x, y + 60)], **HELD); assert 0 < e.info['hidden'] < m, 'a click isolates one part'; shot('sliced')
+    op('hide', op='DELETE'); cur().flush(); valid(cur().obj.data); assert closed(cur().obj.data) and pos()[:, 2].min() > -.2
+    bpy.ops.wm.save_as_mainfile(filepath=BLEND); op('undo'); op('undo'); op('undo'); cur().flush(); valid(cur().obj.data); assert e.info['levels'] == 1
+    bpy.ops.wm.open_mainfile(filepath=BLEND); yield; o = bpy.data.objects['Sphere']; assert closed(o.data); bpy.context.view_layer.objects.active = o; op('start'); assert len(pos()) == len(o.data.vertices)
+
+
+def test_cut_keeps_mesh_data():
+    def smooth_uv():
+        o = textured(); a = np.empty(len(o.data.loops), np.int32); o.data.loops.foreach_get('vertex_index', a); o.data.uv_layers[0].uv.foreach_set('vector', (coords(o)[a][:, [0, 2]] * .4 + .5).ravel()); return o
+    o = fresh(obj=smooth_uv, levels=2); op('single_level'); cur().flush(); ui = UI(); x, y = center(); st().cut_tool = 'TRIM_LINE'
+    yield from ui.drag([(x - 200, y), (x, y), (x + 200, y + 10)], **HELD); yield from ui.drag([(x + 20, y + 200), (x + 20, y), (x + 20, y - 200)], alt=True, **HELD); cur().flush(); me = o.data; valid(me)
+    assert closed(me) and len(me.materials) == 2 and me.uv_layers and set(np.unique(mats(me))) == {0, 1}
+    a = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', a); u = uvs(me).reshape(-1, 2); has = (u != 0).any(1)  # caps have none
+    d = np.abs(u - (coords(o)[a][:, [0, 2]] * .4 + .5)).max(1)[has]; assert has.mean() > .3 and d.max() < .05, (has.mean(), d.max())
+    op('undo'); op('undo'); cur().flush(); valid(o.data); assert (mats(o.data) >= 0).all() and o.data.uv_layers; op('redo'); cur().flush(); valid(o.data); assert closed(o.data) and len(o.data.materials) == 2
+    # Without anything to carry over, the materials still stay.
+    o = fresh(12, 1); o.data.materials.append(bpy.data.materials.new('One')); cur().flush(force=True); op('single_level'); yield from ui.drag([(x - 200, y), (x, y), (x + 200, y + 10)], **HELD); S().end(); valid(o.data); assert closed(o.data) and len(o.data.materials) == 1
 
 
 run(run_tests([v for k, v in list(globals().items()) if k.startswith('test_') and callable(v)]))

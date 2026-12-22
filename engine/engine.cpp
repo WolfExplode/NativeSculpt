@@ -1,16 +1,19 @@
 // NativeSculpt - GPL-3.0-or-later
 // Sculpt session: levels, strokes, layers, undo, serialization and the C ABI.
 #include "mesh.h"
+#include "shape.h"
 #include "gl.h"
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <unordered_map>
 
 #define API extern "C" __declspec(dllexport)
 Pool *g_pool = nullptr;
 static thread_local std::string g_err;
+static bool g_whole = false;  // tests: recalculate whole levels, never only what changed
 
-enum BrushType { B_DRAW, B_CLAY, B_SMOOTH, B_MOVE, B_INFLATE, B_CREASE, B_MASK, B_COUNT };
+enum BrushType { B_DRAW, B_CLAY, B_SMOOTH, B_MOVE, B_INFLATE, B_CREASE, B_MASK, B_MORPH, B_COUNT };
 enum Falloff { F_SMOOTH, F_SPHERE, F_SHARP, F_LINEAR };
 
 using ChunkData = std::vector<Buf<V3>>;  // per chunk, empty when untouched
@@ -46,6 +49,12 @@ struct LayerState {
   int recUid = 0;
 };
 
+// The one stored shape per object, in object space, tied to the level it was stored on.
+struct MorphTarget {
+  int level = 0;
+  Buf<V3> P;
+};
+
 struct UChunk {
   int c = 0;
   Buf<V3> P;
@@ -53,8 +62,35 @@ struct UChunk {
   Buf<V3> L;
   bool hasL = false;
 };
+// Faces the user has hidden, per face of the level they were hidden on. Never changed once made.
+struct Hide {
+  int level = 0;
+  Buf<uint8_t> F;
+};
+// What that means for one level.
+struct HideView {
+  std::shared_ptr<Hide> src;
+  std::shared_ptr<Level> lv;
+  Buf<uint8_t> F, V;           // hidden faces, and vertices that only hidden faces use
+  std::vector<uint8_t> fs, vs; // the same per chunk. 0: none, 1: some, 2: all
+  int64_t faces = 0;           // number of hidden faces
+  int serial = 0;
+};
+// Everything that changes when the lowest level is replaced (Delete Lower, Reconstruct, Trim).
+struct Stack {
+  std::vector<std::shared_ptr<Level>> lv;
+  int cur = 0;
+  int blV = 0, blF = 0, blC = 0;
+  LayerState ls;
+  std::shared_ptr<MorphTarget> mt;
+  std::shared_ptr<Hide> hide;  // empty when everything is visible
+  int id = 1;  // tells the add-on which base mesh belongs to these levels
+};
 struct Undo {
-  enum Kind { STROKE, LAYERS, LEVEL } kind = STROKE;
+  // FIT: positions of a coarse level that changed without changing the level above it.
+  // SWITCH: surface and morph target traded places; doing it again reverts it.
+  // STACK: `stack` holds the other set of levels. Records on the far side of one use its numbering.
+  enum Kind { STROKE, LAYERS, LEVEL, FIT, STACK, SWITCH, HIDE } kind = STROKE;
   int level = 0;
   std::vector<UChunk> uc;
   std::vector<int> redraw;
@@ -69,11 +105,19 @@ struct Undo {
   // LEVEL: `lvl` holds the level when it is not part of the stack.
   std::shared_ptr<Level> lvl;
   std::vector<std::pair<std::shared_ptr<LayerData>, ChunkData>> lvlLayers;
+  std::shared_ptr<MorphTarget> mt;  // the other morph target, when hasMt
+  bool hasMt = false;
+  Buf<V3> fit;
+  std::shared_ptr<Stack> stack;
+  std::shared_ptr<Hide> hide;  // HIDE: the other state
   size_t bytes() const {
     size_t s = 0;
     for (auto &u : uc) s += u.P.bytes() + u.M.bytes() + u.L.bytes();
     if (lvl) s += lvl->bytes();
-    return s;
+    if (stack) for (auto &l : stack->lv) s += l->bytes();
+    if (mt) s += mt->P.bytes();
+    if (hide) s += hide->F.bytes();
+    return s + fit.bytes();
   }
 };
 
@@ -115,12 +159,8 @@ struct Dab {
   V3 aux;  // clay plane point / move delta
 };
 
-struct Session {
-  std::vector<std::shared_ptr<Level>> lv;
-  int cur = 0;
-  int blV = 0, blF = 0, blC = 0;
-  LayerState ls;
-  int nextUid = 1;
+struct Session : Stack {
+  int nextUid = 1, nextStack = 2;
   std::deque<Undo> undo, redo;
   size_t undoLimit = (size_t)2 << 30;
   uint64_t version = 1;  // bumped on each change
@@ -193,10 +233,13 @@ struct Session {
   }
   void decode(int l) {
     Level &B = *lv[l];
+    std::vector<int> part;
+    bool some = l && !g_whole && B.stale == Level::PART && changedChildren(l, part);
     auto al = activeLayers(l);
     Buf<V3> FC;
-    if (l) FC = centers(*lv[l - 1]);
-    pfor((int)B.ch.size(), 1, [&](int c) {
+    if (l && !some) FC = centers(*lv[l - 1]);
+    pfor(some ? (int)part.size() : (int)B.ch.size(), 1, [&](int i) {
+      int c = some ? part[i] : i;
       Chunk &k = B.ch[c];
       thread_local std::vector<V3> tmp;
       tmp.assign(B.D.p + k.v0, B.D.p + k.v1);
@@ -216,12 +259,89 @@ struct Session {
       }
     });
     B.measureEdge();
-    B.allNormals();
-    std::fill(B.draw.begin(), B.draw.end(), 1);
-    if (l) snapshotInj(l);
-    B.stale = false;
+    if (some) {
+      std::vector<uint8_t> hit(B.ch.size(), 0);
+      for (int c : part) hit[c] = B.moved[c] = 1;
+      B.surfaceChanged(hit, true);
+      pfor((int)part.size(), 1, [&](int i) {
+        for (int v = B.ch[part[i]].v0; v < B.ch[part[i]].v1; v++) if (B.src[v] >> 30 == 0) B.inj[B.src[v]] = B.P[v];
+      });
+    } else {
+      B.allNormals();
+      std::fill(B.draw.begin(), B.draw.end(), 2);
+      if (l) snapshotInj(l);
+    }
+    if (l) std::fill(lv[l - 1]->moved.begin(), lv[l - 1]->moved.end(), 0);
+    B.stale = Level::FRESH;
     B.touched = false;
-    if (l + 1 < nl()) lv[l + 1]->stale = true;
+    outdate(l + 1, some ? Level::PART : Level::ALL);
+  }
+  void outdate(int l, int how) {
+    if (l < nl() && lv[l]->stale != Level::ALL) lv[l]->stale = how;
+  }
+
+  // Chunks of level l whose detail is relative to moved vertices of the level below (mv), directly or
+  // through the normals around them. Brings those normals up to date.
+  std::vector<int> dependents(int l, const Buf<uint8_t> &mv) {
+    Level &A = *lv[l - 1], &B = *lv[l];
+    Buf<uint8_t> turned, face;  // vertices with new normals; faces around those
+    turned.zalloc(A.nv);
+    face.zalloc(A.nf);
+    std::vector<uint8_t> am(A.ch.size(), 0), bm(B.ch.size(), 0);
+    auto faceChunk = [](const Level &X, int f, int c) {
+      if (f >= X.ch[c].f0 && f < X.ch[c].f1) return c;
+      int a = 0, b = (int)X.ch.size() - 1;
+      while (a < b) { int m = (a + b + 1) / 2; if (X.ch[m].f0 <= f) a = m; else b = m - 1; }
+      return a;
+    };
+    pblocks(A.nv, 32768, [&](int64_t a, int64_t b) {
+      int fc = 0;
+      for (int v = (int)a; v < b; v++) {
+        if (!mv[v]) continue;
+        if (A.vfo[v] == A.vfo[v + 1]) { am[A.chunkOf(v)] = 1; bm[B.chunkOf(B.cV[v])] = 1; }  // loose
+        for (int k = A.vfo[v]; k < A.vfo[v + 1]; k++) {
+          int f = A.vf[k];
+          am[fc = faceChunk(A, f, fc)] = 1;
+          for (int c = A.fbeg(f); c < A.fend(f); c++) turned[A.fv[c]] = 1;
+        }
+      }
+    });
+    pfor((int)A.ch.size(), 1, [&](int c) {
+      for (int v = A.ch[c].v0; v < A.ch[c].v1; v++) {
+        if (!turned[v]) continue;
+        am[c] = 1;
+        for (int k = A.vfo[v]; k < A.vfo[v + 1]; k++) face[A.vf[k]] = 1;
+      }
+    });
+    pfor((int)A.ch.size(), 1, [&](int c) { if (am[c]) A.chunkNormals(c); });
+    auto users = A.withUsers(am);
+    for (size_t c = 0; c < am.size(); c++) if (am[c] || (users[c] && !A.draw[c])) A.draw[c] = 2;
+    pblocks(A.nf, 32768, [&](int64_t a, int64_t b) {
+      int c = 0;
+      for (int f = (int)a; f < b; f++) {
+        if (!face[f]) continue;
+        for (int g = A.fbeg(f); g < A.fend(f); g++) {  // one child face per corner, same numbering
+          c = faceChunk(B, g, c);
+          const int *q = B.fv.p + (size_t)g * 4;
+          for (int j = 0; j < 4; j++) bm[q[j] >= B.ch[c].v0 ? c : B.chunkOf(q[j])] = 1;
+        }
+      }
+    });
+    std::vector<int> r;
+    for (int c = 0; c < (int)bm.size(); c++) if (bm[c]) r.push_back(c);
+    return r;
+  }
+  // Same for the chunks marked in `moved`. False when it is so much that doing all is faster.
+  bool changedChildren(int l, std::vector<int> &out) {
+    Level &A = *lv[l - 1];
+    size_t n = 0;
+    for (uint8_t m : A.moved) n += m;
+    if (n * 3 > A.ch.size()) return false;
+    Buf<uint8_t> mv;
+    mv.zalloc(A.nv);
+    for (size_t c = 0; c < A.ch.size(); c++) if (A.moved[c]) std::memset(mv.p + A.ch[c].v0, 1, A.ch[c].v1 - A.ch[c].v0);
+    out = dependents(l, mv);
+    return true;
   }
   void snapshotInj(int l) {
     Level &A = *lv[l - 1], &B = *lv[l];
@@ -229,9 +349,10 @@ struct Session {
     pblocks(A.nv, 32768, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) B.inj[v] = B.P[B.cV[v]]; });
   }
 
+  // Positions changed in the chunks marked in `moved`.
   void changedAt(int l) {
     lv[l]->touched = true;
-    if (l + 1 < nl()) lv[l + 1]->stale = true;
+    outdate(l + 1, Level::PART);
     version++;
   }
 
@@ -245,7 +366,9 @@ struct Session {
     };
     for (auto &y : ls.layers) add(y.data);
     for (auto *st : {&undo, &redo})
-      for (auto &u : *st) {
+      for (auto it = st->rbegin(); it != st->rend(); ++it) {
+        Undo &u = *it;
+        if (u.kind == Undo::STACK) break;  // older records belong to other levels
         add(u.ld);
         for (auto &y : u.ls.layers) add(y.data);
         if (u.kind == Undo::STROKE && u.level == l)
@@ -267,6 +390,103 @@ struct Session {
     for (int c : cs) B.draw[c] = 2;
   }
 
+  // The surface of level l-1 was replaced (oldP, oldN: before). Express level l relative to the new
+  // one, so that its own shape stays as it is.
+  // mv: only these vertices moved (null: any).
+  void reencode(int l, const Buf<V3> &oldP, const Buf<V3> &oldN, const std::vector<std::vector<V3 *>> &rot, const Buf<uint8_t> *mv = nullptr) {
+    Level &B = *lv[l], &A = *lv[l - 1];
+    std::vector<int> part;
+    Buf<V3> FC;
+    if (mv) {
+      part = dependents(l, *mv);
+      pfor((int)A.ch.size(), 1, [&](int c) {
+        if (std::memchr(mv->p + A.ch[c].v0, 1, A.ch[c].v1 - A.ch[c].v0)) A.dirtyD[c] = 1;
+      });
+    } else {
+      A.allNormals();
+      std::fill(A.draw.begin(), A.draw.end(), 2);
+      std::fill(A.dirtyD.begin(), A.dirtyD.end(), 1);
+      FC = centers(A);
+    }
+    A.touched = true;
+    auto al = activeLayers(l);
+    pfor(mv ? (int)part.size() : (int)B.ch.size(), 1, [&](int i) {
+      int c = mv ? part[i] : i;
+      Chunk &k = B.ch[c];
+      if (!rot[c].empty())
+        for (int v = k.v0; v < k.v1; v++) {
+          bool any = false;
+          for (V3 *q : rot[c]) { V3 x = q[v - k.v0]; any |= x.x != 0 || x.y != 0 || x.z != 0; }
+          if (!any) continue;
+          Frame fo = evalFrame(A, oldP.p, oldN.p, B.src[v]), fn = evalFrame(A, A.P.p, A.N.p, B.src[v]);
+          for (V3 *q : rot[c]) q[v - k.v0] = fn.toLocal(fo.toWorld(q[v - k.v0]));
+        }
+      encodeChunk(l, c, FC.p, al);
+    });
+  }
+  // Swap the positions of level l with `p` without changing the level above. Leaves cur at l.
+  void swapFit(int l, Buf<V3> &p) {
+    setLevel(l + 1);
+    down();
+    Level &A = L();
+    Buf<V3> oldP(A.nv), oldN(A.nv);
+    pcopy(oldP.p, A.P.p, A.P.bytes());
+    pcopy(oldN.p, A.N.p, A.N.bytes());
+    pcopy(A.P.p, p.p, p.bytes());
+    reencode(l + 1, oldP, oldN, layerBuffers(l + 1));
+    A.measureEdge();
+    p = std::move(oldP);
+  }
+  void pushFit(int l, Buf<V3> &&p, bool chain) {
+    Undo u;
+    u.kind = Undo::FIT;
+    u.level = l;
+    u.fit = std::move(p);
+    u.chain = chain;
+    swapFit(l, u.fit);
+    push(std::move(u));
+  }
+  // Recalculate the levels below the top so that plain subdivision comes as close as possible to
+  // the surface above. Undoes the shrinking of lower levels that smooth dividing causes.
+  void cage() {
+    if (active || cur >= nl() - 1) return;
+    int home = cur;
+    bool chain = false;
+    for (int l = nl() - 2; l >= home; l--) {
+      setLevel(l + 1);
+      down();
+      Level &A = L(), &B = *lv[l + 1];
+      Buf<V3> x(A.nv), y(A.nv);
+      pcopy(x.p, A.P.p, A.P.bytes());
+      V3 lo = A.ch[0].lo, hi = A.ch[0].hi;
+      for (auto &c : A.ch) {
+        lo = {std::min(lo.x, c.lo.x), std::min(lo.y, c.lo.y), std::min(lo.z, c.lo.z)};
+        hi = {std::max(hi.x, c.hi.x), std::max(hi.y, c.hi.y), std::max(hi.z, c.hi.z)};
+      }
+      float eps = len(hi - lo) * 1e-7f;
+      int nb = (A.nv + 16383) / 16384;
+      std::vector<float> worst(nb);
+      for (int it = 0; it < 120; it++) {
+        std::fill(worst.begin(), worst.end(), 0.0f);
+        pblocks(A.nv, 16384, [&](int64_t a, int64_t b) {
+          float m = 0;
+          for (int64_t v = a; v < b; v++) {
+            V3 d = B.P[B.cV[v]] - evalS(A, x.p, nullptr, (uint32_t)v);
+            m = std::max(m, len2(d));
+            y[v] = x[v] + d;
+          }
+          worst[a / 16384] = m;
+        });
+        std::swap(x, y);
+        if (*std::max_element(worst.begin(), worst.end()) < eps * eps) break;
+      }
+      pushFit(l, std::move(x), chain);
+      chain = true;
+    }
+    setLevel(home);
+    version++;
+  }
+
   void down() {
     freshen();
     Level &B = *lv[cur], &A = *lv[cur - 1];
@@ -275,45 +495,38 @@ struct Session {
       pblocks(A.nv, 32768, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) A.M[v] = B.M[B.cV[v]]; });
       B.maskTouched = false;
       A.maskTouched = true;
-      std::fill(A.draw.begin(), A.draw.end(), 1);
+      A.redrawAll();
     }
     if (B.touched) {
       // Move coarse vertices by what their fine counterparts moved, then re-express the detail
       // (and layer deltas) relative to the new coarse surface. P at this level is unchanged.
-      std::atomic<bool> moved{false};
-      Buf<V3> oldP(A.nv), oldN(A.nv);
+      Buf<uint8_t> mv;
+      mv.zalloc(A.nv);
+      std::atomic<int64_t> moved{0};
       pblocks(A.nv, 32768, [&](int64_t a, int64_t b) {
-        bool m = false;
-        std::memcpy(oldP.p + a, A.P.p + a, (b - a) * sizeof(V3));
-        std::memcpy(oldN.p + a, A.N.p + a, (b - a) * sizeof(V3));
+        int64_t n = 0;
         for (int64_t v = a; v < b; v++) {
-          V3 p = B.P[B.cV[v]], d = p - B.inj[v];
-          if (d.x != 0 || d.y != 0 || d.z != 0) { A.P[v] += d; m = true; }
-          B.inj[v] = p;
+          V3 p = B.P[B.cV[v]], q = B.inj[v];
+          if (p.x != q.x || p.y != q.y || p.z != q.z) { mv[v] = 1; n++; }
         }
-        if (m) moved = true;
+        if (n) moved += n;
       });
       if (moved) {
-        A.allNormals();
-        std::fill(A.draw.begin(), A.draw.end(), 1);
-        std::fill(A.dirtyD.begin(), A.dirtyD.end(), 1);
-        A.touched = true;
-        Buf<V3> FC = centers(A);
-        auto al = activeLayers(l);
         auto rot = layerBuffers(l);
-        pfor((int)B.ch.size(), 1, [&](int c) {
-          Chunk &k = B.ch[c];
-          if (!rot[c].empty())
-            for (int v = k.v0; v < k.v1; v++) {
-              bool any = false;
-              for (V3 *q : rot[c]) { V3 x = q[v - k.v0]; any |= x.x != 0 || x.y != 0 || x.z != 0; }
-              if (!any) continue;
-              Frame fo = evalFrame(A, oldP.p, oldN.p, B.src[v]), fn = evalFrame(A, A.P.p, A.N.p, B.src[v]);
-              for (V3 *q : rot[c]) q[v - k.v0] = fn.toLocal(fo.toWorld(q[v - k.v0]));
-            }
-          encodeChunk(l, c, FC.p, al);
+        Buf<V3> oldP, oldN;  // only needed to turn layer deltas
+        if (std::any_of(rot.begin(), rot.end(), [](auto &r) { return !r.empty(); })) {
+          oldP.alloc(A.nv);
+          oldN.alloc(A.nv);
+          pcopy(oldP.p, A.P.p, A.P.bytes());
+          pcopy(oldN.p, A.N.p, A.N.bytes());
+        }
+        pblocks(A.nv, 32768, [&](int64_t a, int64_t b) {
+          for (int64_t v = a; v < b; v++)
+            if (mv[v]) { V3 p = B.P[B.cV[v]]; A.P[v] += p - B.inj[v]; B.inj[v] = p; }
         });
-      } else encodeDirty(l);
+        reencode(l, oldP, oldN, rot, g_whole || moved > A.nv / 4 ? nullptr : &mv);
+      }
+      encodeDirty(l);
       B.touched = false;
     } else encodeDirty(l);
     cur--;
@@ -344,7 +557,7 @@ struct Session {
         B.M[v] = m;
       }
     });
-    std::fill(B.draw.begin(), B.draw.end(), 1);
+    B.redrawAll();
     if (l + 1 < nl()) lv[l + 1]->maskStale = true;
   }
   void setLevel(int l) {
@@ -376,7 +589,7 @@ struct Session {
     B.nf = (int)nf;
     B.nc = (int)nf * 4;
     B.fv.alloc(B.nc);
-    B.origF.alloc(B.nf);
+    if (childLevel == 1) B.origF.alloc(B.nf);
     int e0 = A.nv, f0 = A.nv + (int)A.e.size();
     pblocks(A.nf, 16384, [&](int64_t a, int64_t b) {
       for (int f = (int)a; f < b; f++) {
@@ -388,7 +601,7 @@ struct Session {
           q[1] = e0 + A.findEdge(v, nx);
           q[2] = f0 + f;
           q[3] = e0 + A.findEdge(pv, v);
-          B.origF[s + i] = A.origF[f];
+          if (childLevel == 1) B.origF[s + i] = A.origF[f];
         }
       }
     });
@@ -403,7 +616,7 @@ struct Session {
       }
     });
     B.buildVertexFaces();
-    B.buildNeighbours();
+    B.buildVertexKinds();
     std::vector<int> bounds{0};
     // Quads multiply by 4 per level; the first level of an ngon base only by its corner count,
     // so chunk from that level's own faces there.
@@ -429,24 +642,46 @@ struct Session {
     for (int i = 0; i < level; i++) mul *= 4;
     splitRange(0, nf, mul, out);
   }
-  void pushLevel(std::shared_ptr<Level> b) {
+  void pushLevel(std::shared_ptr<Level> b, bool smooth) {
     lv.push_back(b);
     int l = nl() - 1;
-    b->stale = true;
+    b->stale = Level::ALL;
     b->maskStale = false;
     interpMask(l);
     encodeDirty(l - 1);
     decode(l);
     cur = l;
+    if (smooth) return;
+    // Flat division: every new point stays on the old faces.
+    Level &A = *lv[l - 1], &B = *b;
+    pblocks(B.nv, 32768, [&](int64_t x, int64_t y) {
+      for (int64_t v = x; v < y; v++) {
+        int i = (int)(B.src[v] & 0x3fffffffu), t = (int)(B.src[v] >> 30);
+        B.P[v] = t == 0 ? A.P[i] : t == 1 ? (A.P[A.e[i].v0] + A.P[A.e[i].v1]) * 0.5f : faceCenter(A, A.P.p, i);
+      }
+    });
+    B.allNormals();
+    snapshotInj(l);
+    std::fill(B.dirtyD.begin(), B.dirtyD.end(), 1);
+    encodeDirty(l);
   }
-  void divide() {
+  void divide(bool smooth) {
+    if (active) return;
     setLevel(nl() - 1);
     freshen();
     auto b = makeChild(L(), nl());
-    pushLevel(b);
+    pushLevel(b, smooth);
     Undo u;
     u.kind = Undo::LEVEL;
     push(std::move(u));
+    if (smooth) {
+      // Like ZBrush, the points of a lower level lie on the smoothed surface above it.
+      Level &A = *lv[cur - 1];
+      Buf<V3> p(A.nv);
+      pblocks(A.nv, 32768, [&](int64_t x, int64_t y) { for (int64_t v = x; v < y; v++) p[v] = b->P[b->cV[v]]; });
+      pushFit(cur - 1, std::move(p), true);
+      setLevel(nl() - 1);
+    }
     version++;
   }
   void takeTopLevel(Undo &u) {
@@ -458,11 +693,15 @@ struct Session {
         u.lvlLayers.push_back({y.data, std::move(y.data->lv[l])});
         y.data->lv.resize(l);
       }
+    if (mt && mt->level == l) { u.mt = std::move(mt); u.hasMt = true; mt.reset(); }
+    if (hide && hide->level >= l) hide = hideAt(l - 1);
     u.lvl = lv[l];
     lv.pop_back();
   }
   void restoreTopLevel(Undo &u) {
     setLevel(nl() - 1);
+    L().buildEdges();  // dropped if this was the top level when it was written to Blender
+    L().buildBoundary();
     lv.push_back(u.lvl);
     int l = nl() - 1;
     for (auto &p : u.lvlLayers) {
@@ -471,10 +710,12 @@ struct Session {
     }
     u.lvlLayers.clear();
     u.lvl.reset();
-    lv[l]->stale = true;
+    if (u.hasMt) { std::swap(mt, u.mt); u.hasMt = false; }
+    lv[l]->stale = Level::ALL;
     setLevel(l);
   }
   void deleteHigher() {
+    if (active) return;
     bool chain = false;
     while (nl() - 1 > cur) {
       int keep = cur;
@@ -495,9 +736,17 @@ struct Session {
   void push(Undo &&u) {
     redo.clear();
     undo.push_back(std::move(u));
-    size_t s = 0;
-    for (auto &x : undo) s += x.bytes();
-    while (s > undoLimit && undo.size() > 1) { s -= undo.front().bytes(); undo.pop_front(); }
+    // Whole meshes have a limit of their own: on a dense one a single stroke would push out a trim.
+    size_t s = 0, big = 0;
+    auto count = [&](Undo &x, int k) { (x.stack ? big : s) += k * x.bytes(); };
+    for (auto &x : undo) count(x, 1);
+    while ((s > undoLimit || big > undoLimit * 4) && undo.size() > 1) { count(undo.front(), -1); undo.pop_front(); }
+    while (undo.size() > 1 && undo.front().chain) undo.pop_front();  // never keep half a step
+  }
+  static int steps(const std::deque<Undo> &d) {
+    int n = 0;
+    for (auto &u : d) n += !u.chain;
+    return n;
   }
   void swapUndo(Undo &u) {
     version++;
@@ -514,10 +763,29 @@ struct Session {
         if (!k.M.empty()) std::swap_ranges(k.M.p, k.M.p + k.M.n, B.M.p + c.v0);
         if (k.hasL) std::swap(k.L, u.ld->lv[cur][k.c]);
         else if (!k.P.empty()) B.dirtyD[k.c] = 1;
+        if (!k.P.empty()) B.moved[k.c] = 1;
       });
-      for (int c : u.redraw) B.draw[c] = 1;
-      if (pos) changedAt(cur);
-      else maskChanged();
+      for (int c : u.redraw) if (pos) B.draw[c] = 1; else if (!B.draw[c]) B.draw[c] = 2;
+      if (pos) {
+        std::vector<uint8_t> hit(B.ch.size(), 0);
+        for (auto &k : u.uc) if (!k.P.empty()) hit[k.c] = 1;
+        B.surfaceChanged(hit, false);
+        changedAt(cur);
+      }
+      else if (!u.uc.empty()) maskChanged();
+      if (u.hasMt) std::swap(mt, u.mt);
+    } else if (u.kind == Undo::FIT) {
+      int home = std::min(cur, nl() - 1);
+      swapFit(u.level, u.fit);
+      setLevel(home);
+    } else if (u.kind == Undo::SWITCH) {
+      setLevel(u.level);
+      tradeMorph();
+    } else if (u.kind == Undo::HIDE) {
+      std::swap(hide, u.hide);
+      if (hide && hide->level >= nl()) hide = hideAt(nl() - 1);
+    } else if (u.kind == Undo::STACK) {
+      std::swap(static_cast<Stack &>(*this), *u.stack);
     } else if (u.kind == Undo::LAYERS) {
       // Same level as the original change, so coarse levels follow it back the same way.
       setLevel(std::min(u.level, nl() - 1));
@@ -591,18 +859,8 @@ struct Session {
         }
       }
     });
-    for (size_t c = 0; c < hit.size(); c++)
-      if (hit[c]) B.draw[c] = 1;
-    // A chunk also redraws when a chunk owning its border vertices moved.
-    pfor((int)B.ch.size(), 1, [&](int c) {
-      if (hit[c]) return;
-      int prev = -1, pc = -1;
-      for (int v : B.ch[c].foreign) {
-        if (pc < 0 || v >= B.ch[pc].v1 || v < B.ch[pc].v0) pc = B.chunkOf(v);
-        if (pc != prev && hit[pc]) { B.draw[c] = 1; return; }
-        prev = pc;
-      }
-    });
+    for (size_t c = 0; c < hit.size(); c++) if (hit[c]) B.moved[c] = 1;
+    B.surfaceChanged(hit, false);
     changedAt(cur);
   }
   void applyState(const LayerState &to) {
@@ -618,7 +876,7 @@ struct Session {
     if (lo > home) {
       for (int l = home; l < nl(); l++) encodeDirty(l);
       ls = to;
-      if (lo < nl()) lv[lo]->stale = true;
+      if (lo < nl()) lv[lo]->stale = Level::ALL;
       version++;
       return;
     }
@@ -629,13 +887,13 @@ struct Session {
     }
     ls = to;
     for (int l = home + 1; l < nl(); l++)
-      for (auto &p : ds) if (p.first->has(l)) lv[l]->stale = true;
+      for (auto &p : ds) if (p.first->has(l)) lv[l]->stale = Level::ALL;
     version++;
   }
   void upWithDelta(int l, const LayerState &to) {
     // D is already clean here (down() encoded it), so decoding with the new state is exact.
     ls = to;
-    lv[l]->stale = true;
+    lv[l]->stale = Level::ALL;
     up();
   }
   void layerOp(int tag, const std::function<void(LayerState &)> &f) {
@@ -706,10 +964,12 @@ struct Session {
   // ---------------------------------------------------------------- raycast
   Hit raycast(V3 o, V3 d) {
     Level &B = L();
+    const HideView *H = hidden();
     V3 inv{1 / d.x, 1 / d.y, 1 / d.z};
     std::vector<std::pair<float, int>> cand;
     for (int i = 0; i < (int)B.ch.size(); i++) {
       auto &c = B.ch[i];
+      if (H && H->fs[i] == 2) continue;
       float x0 = (c.lo.x - o.x) * inv.x, x1 = (c.hi.x - o.x) * inv.x;
       float y0 = (c.lo.y - o.y) * inv.y, y1 = (c.hi.y - o.y) * inv.y;
       float z0 = (c.lo.z - o.z) * inv.z, z1 = (c.hi.z - o.z) * inv.z;
@@ -743,7 +1003,8 @@ struct Session {
           h.n = B.N[i0] * (1 - u - v) + B.N[i1] * u + B.N[i2] * v;
         }
       };
-      for (int f = c.f0; f < c.f1; f++) forTris(B, f, [&](int a, int b, int e) { test(f, a, b, e); });
+      const uint8_t *hf = H && H->fs[cand[q].second] ? H->F.p : nullptr;
+      for (int f = c.f0; f < c.f1; f++) if (!hf || !hf[f]) forTris(B, f, [&](int a, int b, int e) { test(f, a, b, e); });
       if (h.ok) {
         float cu = best.load();
         while (h.t < cu && !best.compare_exchange_weak(cu, h.t)) {}
@@ -790,9 +1051,11 @@ struct Session {
   }
   std::vector<int> chunksIn(const Dab *d, int nd) {
     Level &B = L();
+    const HideView *H = hidden();
     std::vector<int> r;
     for (int i = 0; i < (int)B.ch.size(); i++) {
       auto &c = B.ch[i];
+      if (H && H->vs[i] == 2) continue;
       for (int k = 0; k < nd; k++) {
         float q = d[k].r + 2 * B.edgeLen;
         float dx = std::max({c.lo.x - d[k].c.x, 0.0f, d[k].c.x - c.hi.x});
@@ -828,7 +1091,11 @@ struct Session {
   }
   void markDraw(const std::vector<int> &cs) {
     Level &B = L();
-    for (int c : cs) { B.draw[c] = 1; strokeDraw[c] = 1; }
+    for (int c : cs) {
+      strokeDraw[c] = 1;
+      if (bp.type != B_MASK) B.draw[c] = 1;
+      else if (!B.draw[c]) B.draw[c] = 2;  // the mask does not change normals
+    }
     // Later dabs of the same frame need current normals and bounds. 2: only the upload is left.
     if (bp.type != B_MOVE && bp.type != B_MASK) {
       refresh(cs);
@@ -836,6 +1103,8 @@ struct Session {
     }
   }
 
+  // Flags of hidden vertices for a chunk that has some. Brushes leave those alone.
+  const uint8_t *hiddenIn(int c) const { return hide && hv.vs[c] ? hv.V.p : nullptr; }
   void areaSample(const std::vector<int> &cs, const Dab &d, V3 &c, V3 &n) {
     Level &B = L();
     float r = d.r * 0.5f, r2 = r * r;
@@ -845,7 +1114,9 @@ struct Session {
       Chunk &k = B.ch[cs[i]];
       V3 p{0, 0, 0}, q{0, 0, 0};
       int m = 0;
+      const uint8_t *hd = hiddenIn(cs[i]);
       for (int v = k.v0; v < k.v1; v++) {
+        if (hd && hd[v]) continue;
         V3 e = B.P[v] - d.c;
         if (len2(e) < r2 && dot(B.N[v], d.n) > 0) { p += e; q += B.N[v]; m++; }
       }
@@ -883,11 +1154,15 @@ struct Session {
     int fo = bp.falloff;
     if (type == B_SMOOTH) { smooth(cs, d, nd); return; }
     float amp = str * r * 0.1f;
+    const Buf<V3> *morph = type == B_MORPH ? &mt->P : nullptr;
+    float snap2 = B.edgeLen * B.edgeLen * 1e-8f;  // close enough: restore the stored point exactly
     pfor((int)cs.size(), 1, [&](int i) {
       int ci = cs[i];
       Chunk &k = B.ch[ci];
       bool saved = false;
+      const uint8_t *hd = hiddenIn(ci);
       for (int v = k.v0; v < k.v1; v++) {
+        if (hd && hd[v]) continue;
         V3 p = B.P[v], sum{0, 0, 0}, first{0, 0, 0};
         float wt = 0, wm = 0;
         for (int q = 0; q < nd; q++) {
@@ -914,13 +1189,22 @@ struct Session {
               o = side * (-0.25f * str * w1 * w1) + dn * (-sgn * amp * w1 * w1);
               break;
             }
-            default: break;
+            default: break;  // mask, morph: only the weight
           }
           if (q == 0) first = o; else sum = o;
           wt += w1;
           wm = std::max(wm, w1);
         }
         if (wt <= 0) continue;
+        V3 to{0, 0, 0};
+        if (type == B_MORPH) {
+          float f = wm * str * (1 - B.M[v]);
+          to = (*morph)[v];
+          V3 g = to - p;
+          if (f <= 0 || (g.x == 0 && g.y == 0 && g.z == 0)) continue;
+          if (sgn < 0) to = p - g * (f * 0.1f);
+          else if (f < 1 && len2(g) > snap2) to = p + g * f;
+        }
         if (!saved) {
           if (type == B_MASK) saveM(ci); else saveP(ci);
           saved = true;
@@ -929,6 +1213,7 @@ struct Session {
           B.M[v] = std::clamp(B.M[v] + sgn * wm * str, 0.0f, 1.0f);
           continue;
         }
+        if (type == B_MORPH) { B.P[v] = to; continue; }
         B.P[v] = p + (first + sum) * ((wm / wt) * (1 - B.M[v]));
       }
     });
@@ -947,22 +1232,23 @@ struct Session {
         auto &tmp = smoothTmp[i];
         if ((int)tmp.n < k.v1 - k.v0) tmp.alloc(k.v1 - k.v0);
         int m = 0;
+        const uint8_t *hd = hiddenIn(cs[i]);
         for (int v = k.v0; v < k.v1; v++) {
+          if (hd && hd[v]) continue;
           V3 p = B.P[v];
           float l2 = len2(p - d[0].c);
           if (nd > 1) l2 = std::min(l2, len2(p - d[1].c));
           if (l2 >= r2) continue;
           float w1 = fall(bp.falloff, 1 - std::sqrt(l2) * ir) * str * (1 - B.M[v]);
           if (w1 <= 0) continue;
-          int a = B.vno[v], b = B.vno[v + 1], cnt = 0;
-          bool bnd = B.vfo[v + 1] - B.vfo[v] != b - a;
+          int cnt = 0;
+          bool bnd = B.rim(v);
           V3 s{0, 0, 0};
-          for (int q = a; q < b; q++) {
-            int u = B.vn[q];
-            if (bnd && B.vfo[u + 1] - B.vfo[u] == B.vno[u + 1] - B.vno[u]) continue;
+          B.eachNb(v, [&](int u) {
+            if (bnd && !B.rim(u)) return;
             s += B.P[u];
             cnt++;
-          }
+          });
           if (!cnt) continue;
           tmp[m++] = {v, p + (s * (1.0f / cnt) - p) * w1};
         }
@@ -993,9 +1279,10 @@ struct Session {
       int n = k.v1 - k.v0;
       Buf<float> wb((size_t)n * 2);
       bool any = false;
+      const uint8_t *hd = hiddenIn(grabChunks[i]);
       for (int j = 0; j < n; j++) {
         float a[2] = {0, 0};
-        for (int q = 0; q < nd; q++) {
+        for (int q = 0; q < nd && !(hd && hd[k.v0 + j]); q++) {
           float l2 = len2(B.P[k.v0 + j] - d[q].c);
           if (l2 < r2) a[q] = fall(bp.falloff, 1 - std::sqrt(l2) / grabR);
         }
@@ -1034,6 +1321,7 @@ struct Session {
     if (active) strokeEnd(false);
     bp = b;
     bp.type = std::clamp(bp.type, 0, (int)B_COUNT - 1);
+    if (bp.type == B_MORPH && !morphHere()) throw std::runtime_error("no morph target on this level");
     bp.size = std::max(1.0f, bp.size);
     active = true;
     haveLast = false;
@@ -1127,6 +1415,20 @@ struct Session {
     }
     if (bp.type == B_MASK) maskChanged();
     else {
+      commit(y);
+      // On stretched faces the stroke can turn normals further out than the brush margin.
+      std::vector<uint8_t> hit(B.ch.size(), 0);
+      for (auto &u : rec.uc) hit[u.c] = 1;
+      B.surfaceChanged(hit, false);
+    }
+    int n = (int)rec.uc.size();
+    push(std::move(rec));
+    rec = Undo();
+    return n;
+  }
+  // Book the changes in rec: into the recorded layer y, or into the detail of the level.
+  void commit(Layer *y) {
+      Level &B = L();
       if (y) {
         rec.ld = y->data;
         auto &cd = y->data->at(cur, B.ch.size());
@@ -1151,12 +1453,167 @@ struct Session {
         });
       } else
         for (auto &u : rec.uc) B.dirtyD[u.c] = 1;
+      for (auto &u : rec.uc) B.moved[u.c] = 1;
       changedAt(cur);
+  }
+
+  // ---------------------------------------------------------------- morph target
+  bool morphHere() { return mt && mt->level == cur && mt->P.n == (size_t)L().nv; }
+  void morphSet(bool store) {
+    if (active || (!store && !mt)) return;
+    Undo u;
+    u.level = cur;
+    u.hasMt = true;
+    u.mt = std::move(mt);
+    mt.reset();
+    if (store) {
+      mt = std::make_shared<MorphTarget>();
+      mt->level = cur;
+      mt->P.alloc(L().nv);
+      pcopy(mt->P.p, L().P.p, mt->P.bytes());
     }
-    int n = (int)rec.uc.size();
+    push(std::move(u));
+    version++;
+  }
+  void tradeMorph() {
+    if (!morphHere()) return;
+    Level &B = L();
+    std::vector<uint8_t> hit(B.ch.size(), 0);
+    pfor((int)B.ch.size(), 1, [&](int c) {
+      Chunk &k = B.ch[c];
+      V3 *q = mt->P.p + k.v0, *p = B.P.p + k.v0;
+      if (k.v0 == k.v1 || !std::memcmp(q, p, (size_t)(k.v1 - k.v0) * sizeof(V3))) return;
+      std::swap_ranges(p, p + (k.v1 - k.v0), q);
+      hit[c] = B.dirtyD[c] = B.moved[c] = 1;
+    });
+    B.surfaceChanged(hit, false);
+    changedAt(cur);
+  }
+  // Move the whole surface by t towards the target (1: onto it, negative: away from it).
+  void morphBy(float t, bool swap, int tag) {
+    if (active) return;
+    if (!morphHere()) throw std::runtime_error("no morph target on this level");
+    if (swap && !recording()) {
+      Undo u;
+      u.kind = Undo::SWITCH;
+      u.level = cur;
+      tradeMorph();
+      push(std::move(u));
+      return;
+    }
+    if (tag && !undo.empty() && redo.empty() && undo.back().kind == Undo::STROKE && undo.back().tag == tag && undo.back().level == cur) {
+      if (t != 0 && !undo.back().ld) {
+        // Work from the shape the undo step holds: copying gigabytes per slider step would be slow.
+        Undo &u = undo.back();
+        Level &B = L();
+        std::vector<uint8_t> hit(B.ch.size(), 0);
+        pfor((int)u.uc.size(), 1, [&](int i) {
+          Chunk &k = B.ch[u.uc[i].c];
+          const V3 *q = mt->P.p + k.v0, *o = u.uc[i].P.p;
+          for (int j = 0; j < k.v1 - k.v0; j++) B.P[k.v0 + j] = t == 1 ? q[j] : o[j] + (q[j] - o[j]) * t;
+          hit[u.uc[i].c] = B.dirtyD[u.uc[i].c] = B.moved[u.uc[i].c] = 1;
+        });
+        B.surfaceChanged(hit, false);
+        changedAt(cur);
+        return;
+      }
+      swapUndo(undo.back());  // still the same slider drag: start again from its first shape
+      undo.pop_back();
+    }
+    if (t == 0) return;
+    Level &B = L();
+    int n = (int)B.ch.size();
+    rec = Undo();
+    rec.level = cur;
+    rec.tag = tag;
+    std::vector<UChunk> uc(n);
+    std::shared_ptr<MorphTarget> old;
+    if (swap) {
+      old = std::make_shared<MorphTarget>();
+      old->level = cur;
+      old->P.alloc(B.nv);
+      pcopy(old->P.p, B.P.p, B.P.bytes());
+    }
+    pfor(n, 1, [&](int c) {
+      Chunk &k = B.ch[c];
+      size_t m = (size_t)(k.v1 - k.v0);
+      const V3 *q = mt->P.p + k.v0;
+      if (!m || !std::memcmp(q, B.P.p + k.v0, m * sizeof(V3))) return;
+      uc[c].c = c;
+      uc[c].P.alloc(m);
+      std::memcpy(uc[c].P.p, B.P.p + k.v0, m * sizeof(V3));
+      for (size_t i = 0; i < m; i++) {
+        V3 &p = B.P[k.v0 + i];
+        p = t == 1 ? q[i] : p + (q[i] - p) * t;
+      }
+    });
+    for (auto &u : uc) if (!u.P.empty()) rec.uc.push_back(std::move(u));
+    if (rec.uc.empty()) { rec = Undo(); return; }
+    std::vector<uint8_t> hit(n, 0);
+    for (auto &u : rec.uc) hit[u.c] = 1;
+    B.surfaceChanged(hit, false);
+    for (int c = 0; c < n; c++) if (B.draw[c]) rec.redraw.push_back(c);
+    commit(recording());
+    if (swap) { rec.hasMt = true; rec.mt = std::move(mt); mt = std::move(old); }
     push(std::move(rec));
     rec = Undo();
-    return n;
+  }
+  // Closed shell between the target and the surface, over all faces that moved.
+  // Last Reconstruct or cut: old Blender vertex, corner, face per new one, or -1. Mix: those between several.
+  struct Mix { int to, id[3]; float w[3]; };
+  std::vector<int> recV, recC, recF;
+  std::vector<Mix> mixV, mixC;
+  std::vector<V3> diffP;
+  std::vector<int> diffC, diffF;
+  void diffMesh() {
+    if (!morphHere()) throw std::runtime_error("no morph target on this level");
+    Level &B = L();
+    diffP.clear(); diffC.clear(); diffF.clear();
+    float e2 = B.edgeLen * B.edgeLen * 1e-8f;
+    std::vector<uint8_t> mv(B.nv), sel(B.nf, 0);
+    pblocks(B.nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) mv[v] = len2(B.P[v] - mt->P[v]) > e2; });
+    pblocks(B.nf, 65536, [&](int64_t a, int64_t b) {
+      for (int f = (int)a; f < b; f++) for (int c = B.fbeg(f); c < B.fend(f); c++) if (mv[B.fv[c]]) sel[f] = 1;
+    });
+    std::vector<int> top(B.nv, -1), bot(B.nv, -1);
+    for (int f = 0; f < B.nf; f++) {
+      if (!sel[f]) continue;
+      for (int c = B.fbeg(f); c < B.fend(f); c++) {
+        int v = B.fv[c];
+        if (top[v] >= 0) continue;
+        top[v] = (int)diffP.size();
+        diffP.push_back(B.P[v]);
+        // Unmoved points on the rim are shared, which closes the shell there.
+        bool rim = B.rim(v);
+        for (int k = B.vfo[v]; k < B.vfo[v + 1]; k++) rim |= !sel[B.vf[k]];
+        if (rim && !mv[v]) { bot[v] = top[v]; continue; }
+        bot[v] = (int)diffP.size();
+        diffP.push_back(mt->P[v]);
+      }
+    }
+    B.buildEdges();
+    auto face = [&](std::initializer_list<int> q) {
+      std::vector<int> o;
+      for (int x : q) if (std::find(o.begin(), o.end(), x) == o.end()) o.push_back(x);
+      if (o.size() < 3) return;
+      diffF.push_back((int)o.size());
+      diffC.insert(diffC.end(), o.begin(), o.end());
+    };
+    for (int f = 0; f < B.nf; f++) {
+      if (!sel[f]) continue;
+      int b = B.fbeg(f), n = B.fend(f) - b;
+      diffF.push_back(n);
+      for (int i = 0; i < n; i++) diffC.push_back(top[B.fv[b + i]]);
+      diffF.push_back(n);
+      for (int i = n - 1; i >= 0; i--) diffC.push_back(bot[B.fv[b + i]]);
+      for (int i = 0; i < n; i++) {
+        int v = B.fv[b + i], w2 = B.fv[b + (i + 1) % n];
+        const Edge &e = B.e[B.findEdge(v, w2)];
+        int g = e.f1 < 0 ? -1 : e.f0 == f ? e.f1 : e.f0;
+        if (g < 0 || !sel[g]) face({top[w2], top[v], bot[v], bot[w2]});
+      }
+    }
+    if (cur == nl() - 1) B.dropEdges();  // only a level with another one above needs them
   }
 
   // Recompute normals and bounds of flagged chunks, and list them for upload.
@@ -1166,13 +1623,194 @@ struct Session {
     for (int c = 0; c < (int)B.ch.size(); c++)
       if (B.draw[c]) { cs.push_back(c); if (B.draw[c] == 1) stale.push_back(c); }
     refresh(stale);
-    for (size_t i = 0; i < cs.size(); i++) { out[i] = cs[i]; B.draw[cs[i]] = 0; }
+    for (size_t i = 0; i < cs.size(); i++) { if (out) out[i] = cs[i]; B.draw[cs[i]] = 0; B.up[cs[i]] = 1; }
     return (int)cs.size();
   }
   void refresh(const std::vector<int> &cs) {
     Level &B = L();
-    pfor((int)cs.size(), 1, [&](int i) { B.faceNormals(B.ch[cs[i]].f0, B.ch[cs[i]].f1); B.chunkCone(cs[i]); });
-    pfor((int)cs.size(), 1, [&](int i) { B.vertexNormals(B.ch[cs[i]].v0, B.ch[cs[i]].v1); B.chunkBounds(cs[i]); });
+    pfor((int)cs.size(), 1, [&](int i) { B.chunkNormals(cs[i]); });
+  }
+
+  // ---------------------------------------------------------------- hiding
+  HideView hv;
+  // Faces of level m that come from face f of level l <= m: [first, second).
+  std::pair<int64_t, int64_t> children(int l, int m, int64_t f) const {
+    if (l == m) return {f, f + 1};
+    int64_t k = 1;
+    for (int i = l + 1; i < m; i++) k *= 4;
+    if (l || lv[0]->quads) return {f * 4 * k, (f + 1) * 4 * k};
+    return {lv[0]->foff[f] * k, lv[0]->foff[f + 1] * k};
+  }
+  // The hidden faces as faces of level l. A coarse face is hidden when all of its parts are.
+  std::shared_ptr<Hide> hideAt(int l) const {
+    auto r = std::make_shared<Hide>();
+    r->level = l;
+    r->F.alloc(lv[l]->nf);
+    int m = hide->level;
+    std::atomic<bool> any{false};
+    pblocks(m < l ? lv[m]->nf : lv[l]->nf, 4096, [&](int64_t a, int64_t b) {
+      for (int64_t f = a; f < b; f++) {
+        if (m < l) {
+          auto [x, y] = children(m, l, f);
+          std::memset(r->F.p + x, hide->F[f], y - x);
+          if (hide->F[f]) any = true;
+          continue;
+        }
+        auto [x, y] = children(l, m, f);
+        uint8_t all = 1;
+        for (int64_t i = x; i < y; i++) all &= hide->F[i];
+        r->F[f] = all;
+        if (all) any = true;
+      }
+    });
+    return any ? r : nullptr;
+  }
+  const HideView *hidden() {
+    if (!hide) {
+      if (hv.src) { int s = hv.serial; hv = HideView(); hv.serial = s; }
+      return nullptr;
+    }
+    if (hv.src == hide && hv.lv == lv[cur]) return &hv;
+    Level &B = L();
+    hv.src = hide;
+    hv.lv = lv[cur];
+    hv.serial++;
+    auto h = hideAt(cur);
+    if (h) hv.F = std::move(h->F); else hv.F.zalloc(B.nf);
+    hv.V.alloc(B.nv);
+    int n = (int)B.ch.size();
+    hv.fs.assign(n, 0);
+    hv.vs.assign(n, 0);
+    std::atomic<int64_t> faces{0};
+    pfor(n, 1, [&](int c) {
+      Chunk &k = B.ch[c];
+      int q = 0;
+      for (int f = k.f0; f < k.f1; f++) q += hv.F[f];
+      faces += q;
+      hv.fs[c] = q == 0 ? 0 : q == k.f1 - k.f0 ? 2 : 1;
+    });
+    pfor(n, 1, [&](int c) {
+      Chunk &k = B.ch[c];
+      int q = 0;
+      for (int v = k.v0; v < k.v1; v++) {
+        uint8_t all = B.vfo[v] < B.vfo[v + 1];
+        for (int i = B.vfo[v]; i < B.vfo[v + 1]; i++) all &= hv.F[B.vf[i]];
+        hv.V[v] = all;
+        q += all;
+      }
+      hv.vs[c] = q == 0 ? 0 : q == k.v1 - k.v0 ? 2 : 1;
+    });
+    hv.faces = faces;
+    return &hv;
+  }
+  // Show everything (null) or take over a new state. False when that would change nothing.
+  bool setHide(std::shared_ptr<Hide> h) {
+    if (h) {
+      std::atomic<int64_t> n{0};
+      pblocks((int64_t)h->F.n, 65536, [&](int64_t a, int64_t b) { int64_t k = 0; for (int64_t i = a; i < b; i++) k += h->F[i]; n += k; });
+      if (n == (int64_t)h->F.n) return false;  // never hide the whole mesh
+      if (!n) h.reset();
+      else if (hide) {
+        const HideView *H = hidden();
+        if (hide->level == cur && !std::memcmp(H->F.p, h->F.p, h->F.n)) return false;
+      }
+    }
+    if (!h && !hide) return false;
+    Undo u;
+    u.kind = Undo::HIDE;
+    u.hide = hide;
+    hide = std::move(h);
+    push(std::move(u));
+    return true;
+  }
+  std::shared_ptr<Hide> hideCopy() {
+    auto h = std::make_shared<Hide>();
+    h->level = cur;
+    h->F.zalloc(L().nf);
+    if (auto *H = hidden()) pcopy(h->F.p, H->F.p, H->F.n);
+    return h;
+  }
+  bool invertHide() {
+    if (active || !hide) return false;
+    auto h = hideCopy();
+    pblocks(L().nf, 65536, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) h->F[i] ^= 1; });
+    return setHide(h);
+  }
+  // Keep only what the outline touches, or hide what lies completely in it. With symmetry the mirrored
+  // outline counts as well. Returns 1 when something changed, 0 when not, 2 when the outline missed.
+  int hideShape(const Shape &q, bool keep, bool sym) {
+    if (active) return 0;
+    Level &B = L();
+    auto h = hideCopy();
+    Buf<uint8_t> in(B.nv);
+    pblocks(B.nv, 16384, [&](int64_t a, int64_t b) {
+      for (int64_t v = a; v < b; v++) {
+        D3 p = dbl(B.P[v]);
+        in[v] = q.inside(p) || (sym && q.inside({-p.x, p.y, p.z}));
+      }
+    });
+    std::atomic<bool> hit{false};
+    int spot = -1;  // the outline can lie within a single large face
+    if (!q.line) {
+      V3 o, d;
+      if (rayAt((float)(q.x0 + q.x1) / 2, (float)(q.y0 + q.y1) / 2, o, d)) { Hit t = raycast(o, d); if (t.ok) spot = t.face; }
+      if (spot >= 0 && !q.insideExact((q.x0 + q.x1) / 2, (q.y0 + q.y1) / 2)) spot = -1;
+    }
+    pblocks(B.nf, 16384, [&](int64_t a, int64_t b) {
+      for (int f = (int)a; f < b; f++) {
+        int n = 0, k = B.fend(f) - B.fbeg(f);
+        for (int c = B.fbeg(f); c < B.fend(f); c++) n += in[B.fv[c]];
+        if (f == spot) n = std::max(n, 1);
+        if (n && !h->F[f]) hit = true;
+        if (keep ? !n : n == k) h->F[f] = 1;
+      }
+    });
+    if (!hit) return 2;
+    return setHide(h);
+  }
+  // Click on the surface. ZBrush does this with polygroups; here every connected part is one. With everything
+  // visible the part stays alone, otherwise it is hidden, and the last visible part changes places with the rest.
+  bool hideClick(int face) {
+    if (active || face < 0) return false;
+    Level &B = L();
+    const HideView *H = hidden();
+    const uint8_t *hf = H ? H->F.p : nullptr;
+    // Vertices joined per chunk first, then across chunks.
+    Buf<int> up(B.nv);
+    pblocks(B.nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) up[v] = (int)v; });
+    auto root = [&](int v) { while (up[v] != v) { up[v] = up[up[v]]; v = up[v]; } return v; };
+    auto join = [&](int a, int b) { a = root(a); b = root(b); if (a < b) up[b] = a; else up[a] = b; };
+    pfor((int)B.ch.size(), 1, [&](int c) {
+      Chunk &k = B.ch[c];
+      for (int f = k.f0; f < k.f1; f++) {
+        if (hf && hf[f]) continue;
+        int first = -1;
+        for (int i = B.fbeg(f); i < B.fend(f); i++) if (B.fv[i] >= k.v0) { if (first >= 0) join(first, B.fv[i]); first = B.fv[i]; }
+      }
+    });
+    for (auto &k : B.ch) {
+      if (k.foreign.empty()) continue;
+      for (int f = k.f0; f < k.f1; f++) {
+        if (hf && hf[f]) continue;
+        bool edge = false;
+        for (int i = B.fbeg(f); i < B.fend(f); i++) edge |= B.fv[i] < k.v0;
+        if (edge) for (int i = B.fbeg(f) + 1; i < B.fend(f); i++) join(B.fv[i - 1], B.fv[i]);
+      }
+    }
+    int part = root(B.fv[B.fbeg(face)]);
+    auto h = hideCopy();
+    std::atomic<bool> other{false};
+    pblocks(B.nf, 16384, [&](int64_t a, int64_t b) {
+      for (int f = (int)a; f < b; f++) {
+        if (hf && hf[f]) continue;
+        int v = B.fv[B.fbeg(f)];
+        while (up[v] != v) v = up[v];
+        if (v != part) other = true;
+        if ((v == part) == (hf != nullptr)) h->F[f] = 1;
+      }
+    });
+    if (!other) return invertHide();
+    return setHide(h);
   }
 
   // ---------------------------------------------------------------- mask operations
@@ -1184,24 +1822,28 @@ struct Session {
     int n = (int)B.ch.size();
     std::vector<uint8_t> ch(n, 0);
     rec.uc.resize(n);
+    const HideView *H = hidden();
     pfor(n, 1, [&](int c) {
+      if (H && H->vs[c] == 2) return;
       Chunk &k = B.ch[c];
+      const uint8_t *hd = hiddenIn(c);
       bool any = op == 1;
-      for (int v = k.v0; v < k.v1 && !any; v++) any = B.M[v] != (op == 2 ? 1.0f : 0.0f);
+      for (int v = k.v0; v < k.v1 && !any; v++) any = B.M[v] != (op == 2 ? 1.0f : 0.0f) && !(hd && hd[v]);
       if (!any) return;
       ch[c] = 1;
       UChunk &u = rec.uc[c];
       u.c = c;
       u.M.alloc(k.v1 - k.v0);
       std::memcpy(u.M.p, B.M.p + k.v0, u.M.bytes());
-      for (int v = k.v0; v < k.v1; v++) B.M[v] = op == 0 ? 0.0f : op == 2 ? 1.0f : 1 - B.M[v];
+      for (int v = k.v0; v < k.v1; v++) if (!hd || !hd[v]) B.M[v] = op == 0 ? 0.0f : op == 2 ? 1.0f : 1 - B.M[v];
     });
     std::vector<UChunk> keep;
     for (int c = 0; c < n; c++)
       if (ch[c]) keep.push_back(std::move(rec.uc[c]));
     if (keep.empty()) { rec = Undo(); return; }
     rec.uc = std::move(keep);
-    for (int c = 0; c < n; c++) { rec.redraw.push_back(c); B.draw[c] = 1; }
+    ch = B.withUsers(ch);
+    for (int c = 0; c < n; c++) if (ch[c]) { rec.redraw.push_back(c); if (!B.draw[c]) B.draw[c] = 2; }
     maskChanged();
     push(std::move(rec));
     rec = Undo();
@@ -1260,7 +1902,7 @@ static void orderFaces(const V3 *cen, int nf, Buf<int> &ord, int leaf) {
 static void finishBase(Session &s) {
   Level &B = *s.lv[0];
   B.buildVertexFaces();
-  B.buildNeighbours();
+  B.buildVertexKinds();
   std::vector<int> bounds{0};
   Session::splitRange(0, B.nf, 1, bounds);
   B.buildChunks(bounds);
@@ -1338,9 +1980,307 @@ static Session *createSession(const float *co, int nv, const int *cv, const int 
   return s.release();
 }
 
+// -------------------------------------------------------------------- replacing the lowest level
+
+// Bring positions and detail of all levels in line with each other, then return to level l.
+static void settle(Session &s, int l) {
+  s.setLevel(s.nl() - 1);
+  s.setLevel(l);
+}
+
+// Fill the levels of `t` from those of `s` (new level = old level + shift) and make them current.
+// vmap: new vertex -> old vertex per new level, empty when numbered alike. whole: per layer, complete
+// object space deltas for the new base, where lower levels took part in it.
+static void replaceStack(Session &s, Session &t, int shift, const std::vector<Buf<int>> &vmap,
+                         const std::vector<Buf<V3>> &whole, int cur) {
+  int first = std::max(0, shift);
+  for (int n = first; n < t.nl(); n++) {
+    Level &X = *t.lv[n], &O = *s.lv[n - shift];
+    const int *m = vmap[n].p;
+    pblocks(X.nv, 32768, [&](int64_t a, int64_t b) {
+      for (int64_t v = a; v < b; v++) { int o = m ? m[v] : (int)v; X.P[v] = O.P[o]; X.M[v] = O.M[o]; }
+    });
+    X.maskStale = O.maskStale;
+    X.maskTouched = O.maskTouched;
+  }
+  if (first) for (int v = 0; v < t.lv[0]->nv; v++) t.lv[0]->M[v] = t.lv[1]->M[t.lv[1]->cV[v]];
+  for (int n = 0; n < t.nl(); n++) {
+    Level &X = *t.lv[n];
+    X.stale = Level::FRESH;
+    X.touched = false;
+    X.measureEdge();
+    X.allNormals();
+    std::fill(X.draw.begin(), X.draw.end(), 1);
+    std::fill(X.dirtyD.begin(), X.dirtyD.end(), 1);
+    if (n) t.snapshotInj(n);
+  }
+  t.ls = s.ls;
+  for (size_t y = 0; y < s.ls.layers.size(); y++) {
+    const LayerData &od = *s.ls.layers[y].data;
+    auto nd = std::make_shared<LayerData>();
+    for (int n = first; n < t.nl(); n++) {
+      int o = n - shift;
+      bool full = n == 0 && y < whole.size() && !whole[y].empty();
+      if (!full && !od.has(o)) continue;
+      Level &X = *t.lv[n], &O = *s.lv[o];
+      auto &dst = nd->at(n, X.ch.size());
+      const int *m = vmap[n].p;
+      pfor((int)X.ch.size(), 1, [&](int c) {
+        Chunk &k = X.ch[c];
+        Buf<V3> out;
+        int oc = -1;
+        for (int v = k.v0; v < k.v1; v++) {
+          int ov = m ? m[v] : v;
+          V3 d;
+          if (full) d = whole[y][ov];
+          else {
+            if (oc < 0 || ov < O.ch[oc].v0 || ov >= O.ch[oc].v1) oc = O.chunkOf(ov);
+            if (oc >= (int)od.lv[o].size() || od.lv[o][oc].empty()) continue;
+            d = od.lv[o][oc][ov - O.ch[oc].v0];
+          }
+          if (d.x == 0 && d.y == 0 && d.z == 0) continue;
+          if (!full && o) d = evalFrame(*s.lv[o - 1], s.lv[o - 1]->P.p, s.lv[o - 1]->N.p, O.src[ov]).toWorld(d);
+          if (n) d = evalFrame(*t.lv[n - 1], t.lv[n - 1]->P.p, t.lv[n - 1]->N.p, X.src[v]).toLocal(d);
+          if (out.empty()) out.zalloc(k.v1 - k.v0);
+          out[v - k.v0] = d;
+        }
+        dst[c] = std::move(out);
+      });
+    }
+    t.ls.layers[y].data = nd;
+  }
+  for (int n = 0; n < t.nl(); n++) t.encodeDirty(n);
+  if (s.mt && s.mt->level + shift >= 0) {
+    t.mt = std::make_shared<MorphTarget>();
+    int n = t.mt->level = s.mt->level + shift;
+    const int *m = vmap[n].p;
+    t.mt->P.alloc(t.lv[n]->nv);
+    pblocks(t.lv[n]->nv, 32768, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) t.mt->P[v] = s.mt->P[m ? m[v] : v]; });
+  }
+  t.cur = cur;
+  t.id = s.nextStack++;
+  Undo u;
+  u.kind = Undo::STACK;
+  u.stack = std::make_shared<Stack>(std::move(static_cast<Stack &>(t)));
+  std::swap(static_cast<Stack &>(s), *u.stack);
+  s.push(std::move(u));
+  s.version++;
+}
+
+// The current level becomes the lowest one.
+static void deleteLower(Session &s) {
+  int k = s.cur;
+  if (s.active || k == 0) return;
+  settle(s, k);
+  // What a layer did on the levels that go away becomes part of its effect on the new base.
+  std::vector<Buf<V3>> whole(s.ls.layers.size());
+  LayerState keep = s.ls;
+  bool toggled = false;
+  for (size_t y = 0; y < whole.size(); y++) {
+    bool low = false;
+    for (int l = 0; l < k; l++) low |= keep.layers[y].data->has(l);
+    if (!low) continue;
+    Level &B = s.L();
+    float e = keep.layers[y].eff(), g = e != 0 ? 1 / e : -1.0f;
+    Buf<V3> d(B.nv);
+    pcopy(d.p, B.P.p, B.P.bytes());
+    LayerState to = keep;
+    to.layers[y].visible = true;
+    to.layers[y].strength = e != 0 ? 0.0f : 1.0f;
+    s.applyState(to);
+    float big = 0;
+    for (auto &c : B.ch) big = std::max({big, len(c.lo), len(c.hi)});
+    pblocks(B.nv, 32768, [&](int64_t a, int64_t b) {
+      for (int64_t v = a; v < b; v++) {
+        V3 x = d[v] - B.P[v];
+        d[v] = len2(x) > big * big * 4e-12f ? x * g : V3{0, 0, 0};
+      }
+    });
+    whole[y] = std::move(d);
+    s.applyState(keep);
+    toggled = true;
+  }
+  if (toggled) settle(s, k);
+  auto t = std::make_unique<Session>();
+  t->lv.push_back(std::make_shared<Level>());
+  Level &O = s.L(), &B = *t->lv[0];
+  B.nv = t->blV = O.nv;
+  B.nf = t->blF = O.nf;
+  B.nc = t->blC = O.nc;
+  B.fv.alloc(B.nc);
+  pcopy(B.fv.p, O.fv.p, O.fv.bytes());
+  for (auto q : {std::make_pair(&B.origF, B.nf), std::make_pair(&B.origV, B.nv), std::make_pair(&B.origC, B.nc)}) {
+    q.first->alloc(q.second);
+    int *i = q.first->p;
+    pblocks(q.second, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) i[v] = (int)v; });
+  }
+  B.P.alloc(B.nv);
+  B.D.alloc(B.nv);
+  B.M.zalloc(B.nv);
+  finishBase(*t);
+  for (int l = k + 1; l < s.nl(); l++) {
+    t->lv.push_back(t->makeChild(*t->lv.back(), l - k));
+    Level &a = *t->lv.back(), &b = *s.lv[l];
+    if (a.nc != b.nc || std::memcmp(a.fv.p, b.fv.p, b.fv.bytes())) throw std::runtime_error("levels do not match");
+  }
+  std::vector<Buf<int>> vm(t->nl());
+  if (s.hide) {  // faces keep their numbers
+    auto h = std::make_shared<Hide>();
+    auto o = s.hide->level < k ? s.hideAt(k) : s.hide;
+    if (o) {
+      h->level = o->level - k;
+      h->F.alloc(o->F.n);
+      pcopy(h->F.p, o->F.p, o->F.n);
+      t->hide = h;
+    }
+  }
+  replaceStack(s, *t, -k, vm, whole, 0);
+}
+
+// Find the mesh whose subdivision gives level B. face: parent face corners as (quad, corner of the
+// quad that is the parent vertex). Returns the class of each vertex (1 corner, 2 edge, 3 face), or
+// nothing when there is no such mesh.
+static std::vector<uint8_t> classify(const Level &B) {
+  std::vector<uint8_t> best(B.nv, 0), side(B.nv, 0);
+  std::vector<int> comp, st;
+  for (int v0 = 0; v0 < B.nv; v0++) {
+    if (best[v0]) continue;
+    if (B.vfo[v0] == B.vfo[v0 + 1]) { best[v0] = 1; continue; }  // loose
+    // Along every edge the classes alternate between edge points and the rest.
+    comp.assign(1, v0);
+    side[v0] = 1;
+    for (size_t i = 0; i < comp.size(); i++) {
+      int v = comp[i];
+      bool ok = true;
+      B.eachNb(v, [&](int w) {
+        if (!side[w]) { side[w] = 3 - side[v]; comp.push_back(w); }
+        else if (side[w] == side[v]) ok = false;
+      });
+      if (!ok) return {};
+    }
+    std::vector<uint8_t> pick;
+    int score = INT32_MAX;
+    for (int es = 1; es <= 2; es++) {
+      bool ok = true;
+      for (int v : comp) {
+        best[v] = side[v] == es ? 2 : 0;
+        if (side[v] != es) continue;
+        int nf = B.vfo[v + 1] - B.vfo[v], nn = 0;
+        B.eachNb(v, [&](int) { nn++; });
+        if (!((nf == 4 && nn == 4) || (nf == 2 && nn == 3))) { ok = false; }
+      }
+      if (!ok) continue;
+      // Across every quad, corners and face points are opposite.
+      int seed = -1;
+      for (int v : comp) if (!best[v]) { seed = v; break; }
+      st.assign(1, seed);
+      best[seed] = 1;
+      while (!st.empty() && ok) {
+        int v = st.back();
+        st.pop_back();
+        for (int k = B.vfo[v]; k < B.vfo[v + 1]; k++) {
+          const int *q = B.fv.p + (size_t)B.vf[k] * 4;
+          int j = q[0] == v ? 0 : q[1] == v ? 1 : q[2] == v ? 2 : 3, w = q[(j + 2) & 3];
+          if (!best[w]) { best[w] = 4 - best[v]; st.push_back(w); }
+          else if (best[w] != 4 - best[v]) { ok = false; break; }
+        }
+      }
+      if (!ok) continue;
+      for (int face = 3; face >= 1; face -= 2) {
+        int bad = 0;
+        bool good = true;
+        for (int v : comp) {
+          if (!best[v]) { good = false; break; }
+          if (best[v] != face) continue;
+          int nf = B.vfo[v + 1] - B.vfo[v];
+          if (nf < 3 || B.rim(v)) { good = false; break; }
+          bad += nf != 4;
+        }
+        if (!good || bad >= score) continue;
+        score = bad;
+        pick.resize(comp.size());
+        for (size_t i = 0; i < comp.size(); i++) { int c = best[comp[i]]; pick[i] = c == 2 ? 2 : c == face ? 3 : 1; }
+      }
+    }
+    if (pick.empty()) return {};
+    for (size_t i = 0; i < comp.size(); i++) best[comp[i]] = pick[i];
+  }
+  return best;
+}
+
+static void reconstruct(Session &s) {
+  if (s.active) return;
+  const char *no = "the lowest level is not the result of a subdivision";
+  int home = s.cur;
+  Level &O = *s.lv[0];
+  if (!O.quads) throw std::runtime_error(no);
+  std::vector<uint8_t> cls = classify(O);
+  if (cls.empty()) throw std::runtime_error(no);
+  std::vector<int> pv(O.nv, -1), pvo, quad, turn, off{0}, cv;
+  for (int v = 0; v < O.nv; v++) if (cls[v] == 1) { pv[v] = (int)pvo.size(); pvo.push_back(v); }
+  std::vector<uint8_t> done(O.nv, 0);
+  for (int f = 0; f < O.nf; f++) {
+    int x = -1;
+    for (int j = 0; j < 4; j++) if (cls[O.fv[(size_t)f * 4 + j]] == 3) x = O.fv[(size_t)f * 4 + j];
+    if (x < 0) throw std::runtime_error(no);
+    if (done[x]) continue;
+    done[x] = 1;
+    int n = O.vfo[x + 1] - O.vfo[x], g = f;
+    for (int i = 0; i < n; i++) {
+      const int *q = O.fv.p + (size_t)g * 4;
+      int j = q[0] == x ? 0 : q[1] == x ? 1 : q[2] == x ? 2 : 3;
+      quad.push_back(g);
+      turn.push_back((j + 2) & 3);
+      cv.push_back(pv[q[(j + 2) & 3]]);
+      int e = q[(j + 3) & 3], nx = -1;
+      for (int k = O.vfo[x]; k < O.vfo[x + 1]; k++) {
+        const int *w = O.fv.p + (size_t)O.vf[k] * 4;
+        int a = w[0] == x ? 0 : w[1] == x ? 1 : w[2] == x ? 2 : 3;
+        if (w[(a + 1) & 3] == e) nx = O.vf[k];
+      }
+      if (nx < 0 || (nx == f) != (i == n - 1)) throw std::runtime_error(no);
+      g = nx;
+    }
+    off.push_back((int)cv.size());
+  }
+  if ((int)cv.size() != O.nf) throw std::runtime_error(no);
+  settle(s, 0);
+  std::vector<V3> pp(pvo.size());
+  for (size_t i = 0; i < pvo.size(); i++) pp[i] = O.P[pvo[i]];
+  std::unique_ptr<Session> t(createSession(&pp[0].x, (int)pp.size(), cv.data(), off.data(), (int)off.size() - 1, nullptr, 0, nullptr));
+  std::vector<Buf<int>> vm(s.nl() + 1);
+  Buf<int> fm(O.nf), rt(O.nf);
+  for (int c = 0; c < O.nf; c++) { fm[c] = quad[t->lv[0]->origC[c]]; rt[c] = turn[t->lv[0]->origC[c]]; }
+  for (int n = 1; n <= s.nl(); n++) {
+    t->lv.push_back(t->makeChild(*t->lv.back(), n));
+    Level &X = *t->lv[n], &A = *t->lv[n - 1], &Q = *s.lv[n - 1];
+    if (X.nv != Q.nv || X.nf != Q.nf) { s.setLevel(home); throw std::runtime_error(no); }
+    vm[n].alloc(X.nv);
+    for (int v = 0; v < A.nv; v++) vm[n][X.cV[v]] = n == 1 ? pvo[t->lv[0]->origV[v]] : Q.cV[vm[n - 1][v]];
+    for (int f = 0; f < X.nf; f++)
+      for (int j = 0; j < 4; j++) vm[n][X.fv[(size_t)f * 4 + j]] = Q.fv[(size_t)fm[f] * 4 + ((rt[f] + j) & 3)];
+    if (n == s.nl()) break;
+    Buf<int> f2((size_t)X.nf * 4), r2;
+    r2.zalloc((size_t)X.nf * 4);
+    for (int f = 0; f < X.nf; f++) for (int j = 0; j < 4; j++) f2[(size_t)f * 4 + j] = fm[f] * 4 + ((rt[f] + j) & 3);
+    fm = std::move(f2);
+    rt = std::move(r2);
+  }
+  s.recV.resize(pvo.size());
+  for (size_t i = 0; i < pvo.size(); i++) s.recV[i] = O.origV[pvo[i]];
+  s.recC.resize(cv.size());
+  for (size_t i = 0; i < cv.size(); i++) s.recC[i] = O.origC[(size_t)quad[i] * 4 + turn[i]];
+  s.recF.resize(off.size() - 1);
+  for (size_t i = 0; i + 1 < off.size(); i++) s.recF[i] = O.origF[quad[off[i]]];
+  s.setLevel(home);  // where undo returns to
+  replaceStack(s, *t, 1, vm, {}, home + 1);
+}
+
+#include "cut.h"
+
 // -------------------------------------------------------------------- serialization
 
-constexpr uint32_t MAGIC = 0x4c43534e, FORMAT = 1;
+constexpr uint32_t MAGIC = 0x4c43534e, FORMAT = 2;  // 2: morph target added at the end
 struct Writer {
   uint8_t *p;
   size_t n = 0;
@@ -1380,8 +2320,7 @@ static size_t serialize(Session &s, uint8_t *p) {
   w.v(s.nl()); w.v(s.cur); w.v(s.ls.recUid); w.v(s.nextUid);
   for (auto &l : s.lv) {
     w.buf(l->D);
-    bool any = false;
-    for (size_t i = 0; i < l->M.n && !any; i++) any = l->M[i] != 0;
+    bool any = l->hasMask();
     w.v<int>(any);
     w.v<int>(l->maskStale);
     w.v<int>(l->maskTouched);
@@ -1402,6 +2341,8 @@ static size_t serialize(Session &s, uint8_t *p) {
       for (int c = 0; c < (int)d.size(); c++) if (!d[c].empty()) { w.v(c); w.buf(d[c]); }
     }
   }
+  w.v<int>(s.mt ? s.mt->level : -1);
+  if (s.mt) w.buf(s.mt->P);
   if (p) { uint64_t n = w.n; std::memcpy(p + 8, &n, 8); }
   return w.n;
 }
@@ -1409,7 +2350,8 @@ static size_t serialize(Session &s, uint8_t *p) {
 static Session *deserialize(const uint8_t *p, size_t n) {
   Reader r{p, n};
   if (r.v<uint32_t>() != MAGIC) throw std::runtime_error("not NativeSculpt data");
-  if (r.v<uint32_t>() != FORMAT) throw std::runtime_error("sculpt data was saved by an incompatible version");
+  uint32_t fmt = r.v<uint32_t>();
+  if (fmt < 1 || fmt > FORMAT) throw std::runtime_error("sculpt data was saved by an incompatible version");
   if (r.v<uint64_t>() > n) throw std::runtime_error("saved sculpt data is truncated");
   auto s = std::make_unique<Session>();
   s->blV = r.v<int>(); s->blF = r.v<int>(); s->blC = r.v<int>();
@@ -1444,7 +2386,7 @@ static Session *deserialize(const uint8_t *p, size_t n) {
     mf.push_back({a, b});
     if (any) r.buf(x.M, x.nv);
     else if (x.M.empty()) x.M.zalloc(x.nv);
-    x.stale = true;
+    x.stale = Level::ALL;
   }
   int ny = r.v<int>();
   if (ny < 0 || ny > 100000) throw std::runtime_error("saved sculpt data is damaged");
@@ -1470,6 +2412,15 @@ static Session *deserialize(const uint8_t *p, size_t n) {
     }
     s->ls.layers.push_back(std::move(y));
   }
+  if (fmt >= 2) {
+    int l = r.v<int>();
+    if (l < -1 || l >= nl) throw std::runtime_error("saved sculpt data is damaged");
+    if (l >= 0) {
+      s->mt = std::make_shared<MorphTarget>();
+      s->mt->level = l;
+      r.buf(s->mt->P, s->lv[l]->nv);
+    }
+  }
   s->ls.recUid = rec;
   s->decode(0);
   s->cur = 0;
@@ -1489,7 +2440,7 @@ template <class F> static auto guard(F &&f, decltype(f()) bad) -> decltype(f()) 
 }
 #define S(x) (*(Session *)(x))
 
-API int ns_abi() { return 1; }
+API int ns_abi() { return 4; }
 API const char *ns_error() { return g_err.c_str(); }
 API void ns_init() { if (!g_pool) g_pool = new Pool(); }
 API void ns_shutdown() { delete g_pool; g_pool = nullptr; }
@@ -1506,7 +2457,7 @@ API int64_t ns_serialize(void *s, uint8_t *p) {
 API void *ns_deserialize(const uint8_t *p, int64_t n) {
   return guard([&]() -> void * { return deserialize(p, (size_t)n); }, nullptr);
 }
-// nlevels, cur, nv, nf, nchunks, nundo, nredo, nlayers, recUid, active
+// See Engine.INFO in engine.py.
 API void ns_info(void *h, int64_t *o) {
   Session &s = S(h);
   size_t mem = 0;
@@ -1514,8 +2465,9 @@ API void ns_info(void *h, int64_t *o) {
   for (auto &y : s.ls.layers) mem += y.data->bytes();
   size_t um = 0;
   for (auto &u : s.undo) um += u.bytes();
-  int64_t v[] = {s.nl(), s.cur, s.L().nv, s.L().nf, (int64_t)s.L().ch.size(), (int64_t)s.undo.size(), (int64_t)s.redo.size(),
-                 (int64_t)s.ls.layers.size(), s.ls.recUid, s.active, (int64_t)s.version, (int64_t)mem, (int64_t)um, s.L().nc};
+  int64_t v[] = {s.nl(), s.cur, s.L().nv, s.L().nf, (int64_t)s.L().ch.size(), Session::steps(s.undo), Session::steps(s.redo),
+                 (int64_t)s.ls.layers.size(), s.ls.recUid, s.active, (int64_t)s.version, (int64_t)mem, (int64_t)um, s.L().nc,
+                 s.id, s.mt ? s.mt->level : -1, s.hidden() ? s.hv.faces : 0};
   std::memcpy(o, v, sizeof v);
 }
 API void ns_set_undo_limit(void *h, int64_t b) { S(h).undoLimit = (size_t)b; }
@@ -1528,49 +2480,57 @@ API int ns_lods(void *h) { return S(h).L().lods; }
 // using the same vertex buffer. Along chunk borders all fine vertices are kept, so neighbouring
 // chunks meet without pinholes whatever their lods are. ns_lod_build returns the triangle counts,
 // ns_lod_copy the triangles concatenated in chunk order.
+static std::vector<uint8_t> sharedVerts(const Level &B) {
+  std::vector<uint8_t> shared(B.nv, 0);
+  for (auto &c : B.ch) for (int v : c.foreign) shared[v] = 1;
+  return shared;
+}
+static void chunkTris(const Level &B, int i, int lod, const std::vector<uint8_t> &shared, std::vector<int> &o,
+                      const uint8_t *hidden = nullptr) {
+  const Chunk &c = B.ch[i];
+  o.clear();
+  o.reserve((size_t)c.ntri * 3 >> (2 * lod));
+  int own = c.v1 - c.v0;
+  auto loc = [&](int v) {
+    if (v >= c.v0) return v - c.v0;
+    return own + (int)(std::lower_bound(c.foreign.begin(), c.foreign.end(), v) - c.foreign.begin());
+  };
+  auto put = [&](int a, int b, int e) { o.push_back(loc(a)); o.push_back(loc(b)); o.push_back(loc(e)); };
+  if (!lod) {
+    for (int f = c.f0; f < c.f1; f++) if (!hidden || !hidden[f]) Session::forTris(B, f, put);
+    return;
+  }
+  int d = 1 << (2 * lod), sub = d / 4;
+  for (int f = c.f0; f < c.f1; f += d) {
+    // First fine face at corner k: {corner, next fine vertex, inside, previous fine vertex}.
+    const int *q[5];
+    for (int k = 0; k < 5; k++) q[k] = B.fv.p + (size_t)(f + (k & 3) * sub) * 4;
+    int ring[16], n = 0;
+    bool border = false;
+    for (int k = 0; k < 4; k++) {
+      ring[n++] = q[k][0];
+      if (!shared[q[k][1]]) continue;
+      border = true;
+      ring[n++] = q[k][1];
+      if (lod == 2) {
+        ring[n++] = B.fv[(size_t)(f + k * sub + 1) * 4];  // middle of the side
+        ring[n++] = q[k + 1][3];
+      }
+    }
+    if (!border) { put(ring[0], ring[1], ring[2]); put(ring[0], ring[2], ring[3]); continue; }
+    int mid = lod == 1 ? q[0][2] : B.fv[(size_t)(f + 2) * 4];
+    for (int k = 0; k < n; k++) put(mid, ring[k], ring[(k + 1) % n]);
+  }
+}
 static std::vector<std::vector<int>> g_lod;
 API int ns_lod_build(void *h, int lod, int *counts) {
   return guard([&] {
     Level &B = S(h).L();
-    int nch = (int)B.ch.size();
-    std::vector<uint8_t> shared(B.nv, 0);
-    for (auto &c : B.ch) for (int v : c.foreign) shared[v] = 1;
-    g_lod.assign(nch, {});
-    pfor(nch, 1, [&](int i) {
-      Chunk &c = B.ch[i];
-      auto &o = g_lod[i];
-      o.reserve((size_t)c.ntri * 3 >> (2 * lod));
-      int own = c.v1 - c.v0;
-      auto loc = [&](int v) {
-        if (v >= c.v0) return v - c.v0;
-        return own + (int)(std::lower_bound(c.foreign.begin(), c.foreign.end(), v) - c.foreign.begin());
-      };
-      auto put = [&](int a, int b, int e) { o.push_back(loc(a)); o.push_back(loc(b)); o.push_back(loc(e)); };
-      if (!lod) for (int f = c.f0; f < c.f1; f++) Session::forTris(B, f, put);
-      else {
-        int d = 1 << (2 * lod), sub = d / 4;
-        for (int f = c.f0; f < c.f1; f += d) {
-          // First fine face at corner k: {corner, next fine vertex, inside, previous fine vertex}.
-          const int *q[5];
-          for (int k = 0; k < 5; k++) q[k] = B.fv.p + (size_t)(f + (k & 3) * sub) * 4;
-          int ring[16], n = 0;
-          bool border = false;
-          for (int k = 0; k < 4; k++) {
-            ring[n++] = q[k][0];
-            if (!shared[q[k][1]]) continue;
-            border = true;
-            ring[n++] = q[k][1];
-            if (lod == 2) {
-              ring[n++] = B.fv[(size_t)(f + k * sub + 1) * 4];  // middle of the side
-              ring[n++] = q[k + 1][3];
-            }
-          }
-          if (!border) { put(ring[0], ring[1], ring[2]); put(ring[0], ring[2], ring[3]); continue; }
-          int mid = lod == 1 ? q[0][2] : B.fv[(size_t)(f + 2) * 4];
-          for (int k = 0; k < n; k++) put(mid, ring[k], ring[(k + 1) % n]);
-        }
-      }
-      counts[i] = (int)o.size() / 3;
+    auto shared = sharedVerts(B);
+    g_lod.assign(B.ch.size(), {});
+    pfor((int)B.ch.size(), 1, [&](int i) {
+      chunkTris(B, i, lod, shared, g_lod[i]);
+      counts[i] = (int)g_lod[i].size() / 3;
     });
     return 1;
   }, -1);
@@ -1615,24 +2575,15 @@ API void ns_fill_verts(void *h, const int *list, int n, const int64_t *off, floa
   Level &B = S(h).L();
   pfor(n, 1, [&](int i) { fillChunk(B, list[i], out + off[i] * 4); });
 }
-static GLUpload g_gl;
-API unsigned ns_gl_current_vbo(int bytes) { return g_gl.currentVbo(bytes); }
-API void ns_gl_release() { g_gl.release(); }
-API void ns_gl_upload(void *h, const int *list, const unsigned *ids, int n) {
-  Level &B = S(h).L();
-  std::vector<int> bytes(n);
-  for (int i = 0; i < n; i++) bytes[i] = (B.ch[list[i]].v1 - B.ch[list[i]].v0 + (int)B.ch[list[i]].foreign.size()) * 16;
-  g_gl.upload(n, ids, bytes.data(), [&](int i, float *o) { fillChunk(B, list[i], o); });
-}
 // Chunks that can be seen, with the coarsest index buffer whose triangles stay near pixel size.
 // m: row-major object-to-clip. cam: camera (w=1) or towards-camera direction (w=0), object space.
-API int ns_visible(void *h, const float *m, const float *cam, float W, float H, int *out, int *lod) {
-  Level &B = S(h).L();
+static int visible(const Level &B, const HideView *hide, const float *m, const float *cam, float W, float H, int *out, int *lod) {
   int n = 0;
   float unit = std::max(len({m[0], m[1], m[2]}) * W, len({m[4], m[5], m[6]}) * H) * 0.5f;
   V3 eye{cam[0], cam[1], cam[2]};
   for (int i = 0; i < (int)B.ch.size(); i++) {
-    Chunk &c = B.ch[i];
+    const Chunk &c = B.ch[i];
+    if (hide && hide->fs[i] == 2) continue;
     bool in = true;
     const float *w = m + 12;
     for (int p = 0; p < 4 && in; p++) {
@@ -1646,7 +2597,7 @@ API int ns_visible(void *h, const float *m, const float *cam, float W, float H, 
     V3 ctr = (c.lo + c.hi) * 0.5f;
     float rad = len(c.hi - c.lo) * 0.5f;
     // On a closed surface a chunk facing away is always hidden behind another part.
-    if (B.closed && c.cutoff < 1) {
+    if (B.closed && !hide && c.cutoff < 1) {
       if (cam[3] != 0) {
         V3 d = ctr - eye;
         if (dot(d, c.axis) >= c.cutoff * len(d) + rad) continue;
@@ -1655,11 +2606,207 @@ API int ns_visible(void *h, const float *m, const float *cam, float W, float H, 
     float wn = w[0] * ctr.x + w[1] * ctr.y + w[2] * ctr.z + w[3] - rad * len({w[0], w[1], w[2]});
     float px = wn > 1e-6f ? c.edge * unit / wn : 1e9f;
     int l = px < 0.35f ? 2 : px < 0.7f ? 1 : 0;
+    if (hide && hide->fs[i]) l = 0;  // only the finest index buffer leaves hidden faces out
     out[n] = i;
     lod[n++] = std::min(l, B.lods - 1);
   }
   return n;
 }
+API int ns_visible(void *h, const float *m, const float *cam, float W, float H, int *out, int *lod) {
+  return visible(S(h).L(), S(h).hidden(), m, cam, W, H, out, lod);
+}
+
+// ---- drawing with OpenGL. Buffers belong to a level and are made when it is first drawn.
+struct GLLevel {
+  std::weak_ptr<Level> lv;
+  struct Page { int c0, c1; unsigned vbo, ibo; bool drawn; };
+  std::vector<Page> pages;
+  bool wide = false;            // 32 bit indices
+  std::vector<int> page, base;  // per chunk: its page, and its first vertex there
+  std::vector<uint8_t> have;    // vertices were uploaded at least once
+  std::vector<int> count;       // per chunk and lod: number of indices
+  std::vector<size_t> start;    //   and offset into the page's index buffer
+  std::vector<uint8_t> cut;     // the finest index buffer leaves hidden faces out
+  int serial = 0;               // HideView it was made for, 0 for none
+};
+static GLDevice g_gl;
+static std::vector<GLLevel> g_levels;
+
+static void dropGL(GLLevel &g) {
+  for (auto &p : g.pages) { g_gl.dead.push_back(p.vbo); g_gl.dead.push_back(p.ibo); }
+}
+static int drawnVerts(const Chunk &c) { return c.v1 - c.v0 + (int)c.foreign.size(); }
+static bool buildGL(GLLevel &g, const std::shared_ptr<Level> &sp) {
+  constexpr int PAGE = 1024;
+  const Level &B = *sp;
+  int n = (int)B.ch.size(), nl = B.lods;
+  g.lv = sp;
+  g.page.resize(n); g.base.resize(n); g.have.assign(n, 0); g.cut.assign(n, 0);
+  g.count.resize((size_t)n * 3); g.start.resize((size_t)n * 3);
+  for (auto &c : B.ch) g.wide |= drawnVerts(c) >= 65535;
+  int w = g.wide ? 4 : 2;
+  auto shared = sharedVerts(B);
+  std::vector<Buf<uint8_t>> ix(std::min(n, PAGE));
+  for (int a = 0; a < n; a += PAGE) {
+    int b = std::min(n, a + PAGE);
+    size_t nv = 0, ni = 0;
+    pfor(b - a, 1, [&](int i) {
+      thread_local std::vector<int> t[3];
+      size_t k = 0;
+      for (int l = 0; l < nl; l++) { chunkTris(B, a + i, l, shared, t[l]); k += t[l].size(); }
+      ix[i].alloc(k * w);
+      k = 0;
+      for (int l = 0; l < nl; l++) {
+        g.count[(size_t)(a + i) * 3 + l] = (int)t[l].size();
+        g.start[(size_t)(a + i) * 3 + l] = k * w;
+        for (int x : t[l]) { if (w == 4) ((int *)ix[i].p)[k++] = x; else ((uint16_t *)ix[i].p)[k++] = (uint16_t)x; }
+      }
+    });
+    std::vector<unsigned> ids(b - a);
+    std::vector<size_t> at(b - a), bytes(b - a);
+    for (int c = a; c < b; c++) {
+      g.page[c] = (int)g.pages.size();
+      g.base[c] = (int)nv;
+      nv += drawnVerts(B.ch[c]);
+      at[c - a] = ni;
+      bytes[c - a] = ix[c - a].n;
+      for (int l = 0; l < nl; l++) g.start[(size_t)c * 3 + l] += ni;
+      ni += ix[c - a].n;
+    }
+    GLLevel::Page p{a, b, g_gl.buffer(nv * 16), g_gl.buffer(ni), false};
+    g.pages.push_back(p);
+    if (!p.vbo || !p.ibo) return false;
+    std::fill(ids.begin(), ids.end(), p.ibo);
+    g_gl.upload(b - a, ids.data(), at.data(), bytes.data(), [&](int i, float *o) { std::memcpy(o, ix[i].p, ix[i].n); });
+  }
+  return true;
+}
+// Rewrite the finest index buffer of chunks that are partly hidden, or were.
+static void hideGL(GLLevel &g, const Level &B, const HideView *H) {
+  int serial = H ? H->serial : 0;
+  if (g.serial == serial) return;
+  g.serial = serial;
+  std::vector<int> cs;
+  for (int c = 0; c < (int)B.ch.size(); c++) if (g.cut[c] || (H && H->fs[c] == 1)) cs.push_back(c);
+  if (cs.empty()) return;
+  size_t n = cs.size();
+  int w = g.wide ? 4 : 2;
+  std::vector<uint8_t> none;
+  std::vector<std::vector<int>> t(n);
+  pfor((int)n, 1, [&](int i) { chunkTris(B, cs[i], 0, none, t[i], H && H->fs[cs[i]] == 1 ? H->F.p : nullptr); });
+  std::vector<unsigned> ids(n);
+  std::vector<size_t> at(n), bytes(n);
+  for (size_t i = 0; i < n; i++) {
+    int c = cs[i];
+    g.cut[c] = H && H->fs[c] == 1;
+    g.count[(size_t)c * 3] = (int)t[i].size();
+    ids[i] = g.pages[g.page[c]].ibo;
+    at[i] = g.start[(size_t)c * 3];
+    bytes[i] = t[i].size() * w;
+  }
+  g_gl.upload((int)n, ids.data(), at.data(), bytes.data(), [&](int i, float *o) {
+    if (w == 4) std::memcpy(o, t[i].data(), t[i].size() * 4);
+    else for (size_t k = 0; k < t[i].size(); k++) ((uint16_t *)o)[k] = (uint16_t)t[i][k];
+  });
+}
+// Draws the current level with the shader that is in use (attribute 0: position + packed normal and
+// mask). m, cam: as in visible(). Returns the number of chunks uploaded, or -1 if OpenGL cannot do it.
+// spare: how many chunks out of view may be uploaded as well. left: how many still wait after that.
+API int ns_gl_draw(void *h, const float *m, const float *cam, float W, float H, int spare, int *left) {
+  return guard([&] {
+    if (!g_gl.init()) return -1;
+    Session &s = S(h);
+    Level &B = s.L();
+    for (size_t i = 0; i < g_levels.size();) {
+      auto sp = g_levels[i].lv.lock();
+      if (sp && std::find(s.lv.begin(), s.lv.end(), sp) != s.lv.end()) { i++; continue; }
+      dropGL(g_levels[i]);
+      g_levels.erase(g_levels.begin() + i);
+    }
+    g_gl.bury();
+    s.updateDraw(nullptr);
+    GLLevel *g = nullptr;
+    for (auto &x : g_levels) if (x.lv.lock() == s.lv[s.cur]) g = &x;
+    if (!g) {
+      g_levels.emplace_back();
+      g = &g_levels.back();
+      if (!buildGL(*g, s.lv[s.cur])) {
+        dropGL(*g);
+        g_levels.pop_back();
+        g_gl.bury();
+        throw std::runtime_error("not enough graphics memory");
+      }
+    }
+    const HideView *hide = s.hidden();
+    hideGL(*g, B, hide);
+    int n = (int)B.ch.size();
+    static std::vector<int> vis, lod, need;
+    vis.resize(n); lod.resize(n); need.clear();
+    int k = visible(B, hide, m, cam, W, H, vis.data(), lod.data());
+    for (int i = 0; i < k; i++) if (B.up[vis[i]] || !g->have[vis[i]]) need.push_back(vis[i]);
+    *left = 0;
+    bool idle = spare > 0;
+    static std::vector<uint8_t> seen;
+    seen.assign(n, 0);
+    for (int i = 0; i < k; i++) seen[vis[i]] = 1;
+    for (int c = 0; c < n; c++)
+      if (!seen[c] && (B.up[c] || !g->have[c])) { if (spare > 0) { spare--; need.push_back(c); } else ++*left; }
+    if (!need.empty()) {
+      size_t q = need.size();
+      std::vector<unsigned> ids(q);
+      std::vector<size_t> at(q), bytes(q);
+      for (size_t i = 0; i < q; i++) {
+        int c = need[i];
+        ids[i] = g->pages[g->page[c]].vbo;
+        at[i] = (size_t)g->base[c] * 16;
+        bytes[i] = (size_t)drawnVerts(B.ch[c]) * 16;
+        B.up[c] = 0;
+        g->have[c] = 1;
+      }
+      g_gl.upload((int)q, ids.data(), at.data(), bytes.data(), [&](int i, float *o) { fillChunk(B, need[i], o); });
+    }
+    // Visible chunks come in order, so those of one page are next to each other.
+    static std::vector<int> count, base;
+    static std::vector<const void *> start;
+    count.resize(k); base.resize(k); start.resize(k);
+    for (int i = 0; i < k; i++) {
+      size_t j = (size_t)vis[i] * 3 + lod[i];
+      count[i] = g->count[j];
+      start[i] = (const void *)g->start[j];
+      base[i] = g->base[vis[i]];
+    }
+    g_gl.beginDraw();
+    for (int a = 0; a < k;) {
+      int b = a, p = g->page[vis[a]];
+      while (b < k && g->page[vis[b]] == p) b++;
+      g_gl.draw(g->pages[p].vbo, g->pages[p].ibo, g->wide, b - a, &count[a], &start[a], &base[a]);
+      g->pages[p].drawn = true;
+      a = b;
+    }
+    // The driver may move a buffer when it is first drawn from, which takes long. Get that over with
+    // for pages out of view: one of their triangles, behind the rest of the surface.
+    if (idle)
+      for (auto &p : g->pages) {
+        if (p.drawn || !g->have[p.c0]) continue;
+        size_t j = (size_t)p.c0 * 3;
+        int three = std::min(3, g->count[j]);
+        const void *at = (const void *)g->start[j];
+        g_gl.draw(p.vbo, p.ibo, g->wide, 1, &three, &at, &g->base[p.c0]);
+        p.drawn = true;
+        ++*left;
+        break;
+      }
+    g_gl.endDraw();
+    return (int)need.size();
+  }, -1);
+}
+// Free all graphics memory. Without a current context the buffers go at the next draw.
+API void ns_gl_free() {
+  for (auto &g : g_levels) dropGL(g);
+  g_levels.clear();
+  g_gl.bury();
+}
+API void ns_gl_release() { ns_gl_free(); g_gl.release(); }
 API void ns_bounds(void *h, float *o) {
   Level &B = S(h).L();
   V3 lo = B.ch[0].lo, hi = B.ch[0].hi;
@@ -1685,7 +2832,51 @@ API int ns_stroke_sample(void *h, float x, float y, float p) { return guard([&] 
 API int ns_stroke_end(void *h, int cancel) { return guard([&] { return S(h).strokeEnd(cancel != 0); }, -1); }
 API int ns_undo(void *h) { return guard([&] { return (int)S(h).doUndo(); }, -1); }
 API int ns_redo(void *h) { return guard([&] { return (int)S(h).doRedo(); }, -1); }
-API int ns_divide(void *h) { return guard([&] { S(h).divide(); return 1; }, -1); }
+API int ns_divide(void *h, int smooth) { return guard([&] { S(h).divide(smooth != 0); return 1; }, -1); }
+API int ns_cage(void *h) { return guard([&] { S(h).cage(); return 1; }, -1); }
+API int ns_delete_lower(void *h) { return guard([&] { deleteLower(S(h)); return 1; }, -1); }
+API int ns_reconstruct(void *h) { return guard([&] { reconstruct(S(h)); return 1; }, -1); }
+API void ns_reconstruct_map(void *h, int *v, int *c, int *f) {
+  Session &s = S(h);
+  std::copy(s.recV.begin(), s.recV.end(), v);
+  std::copy(s.recC.begin(), s.recC.end(), c);
+  std::copy(s.recF.begin(), s.recF.end(), f);
+}
+// Values between old ones: kind 0 vertices, 1 corners. Returns their number; out may be null.
+API int ns_cut_mix(void *h, int kind, int *out) {
+  auto &m = kind ? S(h).mixC : S(h).mixV;
+  if (out && !m.empty()) std::memcpy(out, m.data(), m.size() * sizeof m[0]);
+  return (int)m.size();
+}
+// See cut() and deleteHidden(). maps: fill ns_reconstruct_map and ns_cut_mix.
+API int ns_cut(void *h, const float *pts, int n, int mode, int sym, int maps) {
+  return guard([&]() -> int {
+    Session &s = S(h);
+    Shape q(s.vp.m, s.w, s.h, pts, n);
+    return cut(s, q, mode, sym != 0, maps != 0);
+  }, -1);
+}
+API int ns_delete_hidden(void *h, int maps) { return guard([&] { return (int)deleteHidden(S(h), maps != 0); }, -1); }
+// op: 0 store, 1 delete, 2 switch
+API int ns_morph(void *h, int op) {
+  return guard([&] { if (op == 2) S(h).morphBy(1, true, 0); else S(h).morphSet(op == 0); return 1; }, -1);
+}
+API int ns_morph_by(void *h, float t, int tag) { return guard([&] { S(h).morphBy(t, false, tag); return 1; }, -1); }
+API int ns_diff_build(void *h, int *n) {
+  return guard([&] {
+    Session &s = S(h);
+    s.diffMesh();
+    n[0] = (int)s.diffP.size(); n[1] = (int)s.diffC.size(); n[2] = (int)s.diffF.size();
+    return 1;
+  }, -1);
+}
+API void ns_diff_copy(void *h, float *co, int *corner, int *size) {
+  Session &s = S(h);
+  std::memcpy(co, s.diffP.data(), s.diffP.size() * sizeof(V3));
+  std::copy(s.diffC.begin(), s.diffC.end(), corner);
+  std::copy(s.diffF.begin(), s.diffF.end(), size);
+  s.diffP = {}; s.diffC = {}; s.diffF = {};
+}
 API int ns_set_level(void *h, int l) { return guard([&] {
     int was = S(h).cur;
     S(h).setLevel(l);
@@ -1693,6 +2884,36 @@ API int ns_set_level(void *h, int l) { return guard([&] {
     return S(h).cur;
   }, -1); }
 API int ns_delete_higher(void *h) { return guard([&] { S(h).deleteHigher(); return 1; }, -1); }
+// op: 0 keep what the outline touches, 1 hide what is in it, 2 show all, 3 invert, 4 click at the first point.
+// Returns 1 when something changed, 0 when not, and 2 when the outline or click missed the surface.
+API int ns_hide(void *h, int op, const float *pts, int n, int sym) {
+  return guard([&]() -> int {
+    Session &s = S(h);
+    if (s.active) return 0;
+    if (op == 2) return s.setHide(nullptr);
+    if (op == 3) return s.invertHide();
+    if (op < 2) return s.hideShape(Shape(s.vp.m, s.w, s.h, pts, n), op == 0, sym != 0);
+    V3 o, d;
+    if (!s.rayAt(pts[0], pts[1], o, d)) return 2;
+    Hit t = s.raycast(o, d);
+    return t.ok ? s.hideClick(t.face) : 2;
+  }, -1);
+}
+// Per chunk 0 visible, 1 partly hidden, 2 hidden. Returns a number that changes with the state, 0: all visible.
+API int ns_hide_state(void *h, uint8_t *o) {
+  const HideView *H = S(h).hidden();
+  if (!H) return 0;
+  std::copy(H->fs.begin(), H->fs.end(), o);
+  return H->serial;
+}
+// Visible triangles of a partly hidden chunk. Returns their number; out may be null.
+API int ns_hide_tris(void *h, int c, int *out) {
+  static std::vector<int> t;
+  const HideView *H = S(h).hidden();
+  chunkTris(S(h).L(), c, 0, {}, t, H ? H->F.p : nullptr);
+  if (out) std::copy(t.begin(), t.end(), out);
+  return (int)t.size() / 3;
+}
 API int ns_mask_op(void *h, int op) { return guard([&] { S(h).maskOp(op); return 1; }, -1); }
 
 API int ns_layer_add(void *h, const char *name) {
@@ -1774,10 +2995,10 @@ API int64_t ns_sync_positions(void *h, const float *in, float eps) {
     }
   });
   int64_t t = 0;
-  for (size_t c = 0; c < n.size(); c++) { t += n[c]; if (n[c]) B.dirtyD[c] = 1; }
+  for (size_t c = 0; c < n.size(); c++) { t += n[c]; if (n[c]) B.dirtyD[c] = B.moved[c] = 1; }
   if (t) {
     B.allNormals();
-    std::fill(B.draw.begin(), B.draw.end(), 1);
+    std::fill(B.draw.begin(), B.draw.end(), 2);
     s.changedAt(s.cur);
   }
   return t;
@@ -1792,22 +3013,39 @@ API void ns_get_base(void *h, int *cv, int *foff) {
 }
 API void ns_base_sizes(void *h, int *o) { o[0] = S(h).blV; o[1] = S(h).blF; o[2] = S(h).blC; }
 API int ns_has_mask(void *h) {
-  for (auto &l : S(h).lv) for (size_t i = 0; i < l->M.n; i++) if (l->M[i] != 0) return 1;
+  for (auto &l : S(h).lv) if (l->hasMask()) return 1;
   return 0;
 }
-API int64_t ns_edge_count(void *h) { return guard([&]() -> int64_t { S(h).L().buildEdges(); return (int64_t)S(h).L().e.size(); }, -1); }
-// Topology of a level > 0 (all quads): corner vertices, corner edges, edge vertices, base face per face.
+API int64_t ns_edge_count(void *h) {
+  return guard([&]() -> int64_t { S(h).L().buildEdgeOffsets(); return (int64_t)S(h).L().eo[S(h).L().nv]; }, -1);
+}
+// Topology of a level > 0 (all quads): corner vertices, corner edges, edge vertices, and the base
+// face per face unless `of` is null. Call ns_edge_count first.
 API void ns_get_topology(void *h, int *cv, int *ce, int *ev, int *of) {
-  Level &B = S(h).L();
+  Session &s = S(h);
+  Level &B = s.L();
   pcopy(cv, B.fv.p, B.fv.bytes());
-  pcopy(of, B.origF.p, B.origF.bytes());
-  pblocks((int64_t)B.e.size(), 65536, [&](int64_t a, int64_t b) {
-    for (int64_t i = a; i < b; i++) { ev[2 * i] = B.e[i].v0; ev[2 * i + 1] = B.e[i].v1; }
+  if (of) {
+    int up = 2 * (s.cur - 1);
+    const int *o = s.lv[1]->origF.p;
+    pblocks(B.nf, 65536, [&](int64_t a, int64_t b) { for (int64_t f = a; f < b; f++) of[f] = o[f >> up]; });
+  }
+  pblocks(B.nv, 65536, [&](int64_t a, int64_t b) {
+    for (int v = (int)a; v < b; v++) {
+      size_t i = B.eo[v];
+      B.eachNb(v, [&](int w) { if (w > v) { ev[2 * i] = v; ev[2 * i + 1] = w; i++; } });
+    }
   });
   pblocks(B.nf, 65536, [&](int64_t a, int64_t b) {
-    for (int64_t f = a; f < b; f++)
-      for (int i = 0; i < 4; i++) ce[f * 4 + i] = B.findEdge(B.fv[f * 4 + i], B.fv[f * 4 + (i + 1) % 4]);
+    for (int64_t c = a * 4; c < b * 4; c++) {
+      int v = B.fv[c], w = B.fv[(c & 3) == 3 ? c - 3 : c + 1];
+      if (v > w) std::swap(v, w);
+      int k = B.eo[v];
+      while (ev[2 * (size_t)k + 1] != w) k++;
+      ce[c] = k;
+    }
   });
+  if (s.cur == s.nl() - 1) B.dropEdges();
 }
 // Interpolate a per-corner attribute (dim floats) from the base mesh to the current level.
 API int ns_corner_attr(void *h, const float *in, int dim, float *out) {
@@ -1818,7 +3056,9 @@ API int ns_corner_attr(void *h, const float *in, int dim, float *out) {
     for (int c = 0; c < A0.nc; c++) for (int k = 0; k < dim; k++) a[(size_t)c * dim + k] = in[(size_t)A0.origC[c] * dim + k];
     for (int l = 0; l < s.cur; l++) {
       Level &A = *s.lv[l];
-      Buf<float> b((size_t)A.nc * 4 * dim);
+      bool last = l == s.cur - 1;  // straight into the caller's array, it can be gigabytes
+      Buf<float> b(last ? 0 : (size_t)A.nc * 4 * dim);
+      float *dst = last ? out : b.p;
       pblocks(A.nf, 16384, [&](int64_t x, int64_t y) {
         for (int f = (int)x; f < y; f++) {
           int st = A.fbeg(f), n = A.fend(f) - st;
@@ -1828,7 +3068,7 @@ API int ns_corner_attr(void *h, const float *in, int dim, float *out) {
             for (int i = 0; i < n; i++) m += at(i);
             m /= n;
             for (int i = 0; i < n; i++) {
-              float *o = b.p + (size_t)(st + i) * 4 * dim + k;
+              float *o = dst + (size_t)(st + i) * 4 * dim + k;
               o[0] = at(i);
               o[dim] = 0.5f * (at(i) + at(i + 1));
               o[2 * dim] = m;
@@ -1839,7 +3079,7 @@ API int ns_corner_attr(void *h, const float *in, int dim, float *out) {
       });
       a = std::move(b);
     }
-    pcopy(out, a.p, a.bytes());
+    if (!s.cur) pcopy(out, a.p, a.bytes());
     return 1;
   }, -1);
 }
@@ -1860,6 +3100,7 @@ API uint64_t ns_hash(const void *d, int64_t n) {
   return r;
 }
 // Test access to engine-order data of the current level.
+API void ns_test_whole(int on) { g_whole = on != 0; }
 API const float *ns_ptr_positions(void *h) { return &S(h).L().P[0].x; }
 API const float *ns_ptr_normals(void *h) { return &S(h).L().N[0].x; }
 API float *ns_ptr_mask(void *h) { return &S(h).L().M[0]; }

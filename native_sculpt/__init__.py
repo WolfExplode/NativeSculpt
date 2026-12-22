@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # NativeSculpt: sculpting dense meshes in Blender with a native engine.
-from . import engine, props, session, ops, ui
+from . import engine, gesture, props, session, ops, ui
 
-MODULES = (props, ops, ui, session)
+MODULES = (props, ops, gesture, ui, session)
 
 
 def register():

@@ -7,6 +7,7 @@ from .engine import lib
 
 _shader = None
 _format = None
+SPARE = 256  # about 34 MB
 
 VERT = '''
 void main()
@@ -77,17 +78,22 @@ class LevelBuffers:
             self.index.append([gpu.types.GPUIndexBuf(type='TRIS', seq=tris[off[i]:off[i + 1]]) for i in range(n)])
         self.batches = [[None] * n for _ in self.index]
         self.created = np.zeros(n, bool)
+        self.vbos = [None] * n
+        self.serial, self.partly = 0, {}     # batches of partly hidden chunks
         self.pending = np.ones(n, bool)      # vertices changed since the last upload
-        self.ids = np.zeros(n, np.uint32)    # OpenGL buffer names, once known
 
 
 class Renderer:
     def __init__(self, eng):
         self.eng = eng
         self.levels = {}
+        self.stack = eng.info['stack']
         self.stage = np.empty((0, 4), np.float32)
         self.uploaded = 0
-        self.in_place = gpu.platform.backend_type_get() == 'OPENGL'
+        self.spare = SPARE  # chunks out of view to upload per redraw; 0 while a stroke needs the time
+        self.waiting = 0
+        self.native = gpu.platform.backend_type_get() == 'OPENGL'  # the engine draws by itself
+        self.probe = None
         self.warm = None
         if gpu.platform.backend_type_get() == 'VULKAN':
             self.warm = gpu.types.GPUOffScreen(4, 4)
@@ -97,8 +103,9 @@ class Renderer:
 
     def free(self):
         self.levels = {}
-        self.warm = None
+        self.warm = self.probe = None
         self.warm_ring = []
+        lib().ns_gl_free()
 
     def keep_warm(self):
         """Vulkan only. Blender's backend gives upload memory back to the driver when it is idle, and
@@ -119,8 +126,12 @@ class Renderer:
 
     def update(self):
         """Bring normals and bounds up to date and note which chunks need an upload."""
-        shader()
+        if self.native:
+            self.eng.refresh()
+            return None
         info = self.eng.info
+        if info['stack'] != self.stack:
+            self.levels, self.stack = {}, info['stack']
         b = self.levels.get(info['level'])
         if b is None or len(b.counts) != info['chunks']:
             b = self.levels[info['level']] = LevelBuffers(self.eng)
@@ -129,14 +140,7 @@ class Renderer:
 
     def upload(self, b, chunks):
         self.uploaded = len(chunks)
-        if self.in_place:
-            known = b.ids[chunks] != 0
-            ready = chunks[known]
-            if len(ready):
-                self.eng.gl_upload(ready, b.ids[ready])
-            chunks = chunks[~known]
-        if len(chunks):
-            self.create(b, chunks)
+        self.create(b, chunks)
 
     def create(self, b, chunks):
         cnt = b.counts[chunks]
@@ -152,11 +156,12 @@ class Renderer:
             for c, o, k in zip(chunks[a:e].tolist(), off.tolist(), cnt[a:e].tolist()):
                 vbo = VBO(_format, k)
                 vbo.attr_fill('data', stage[o:o + k])
+                b.vbos[c] = vbo
+                b.partly.pop(c, None)
                 for ix, ba in zip(b.index, b.batches):
                     ba[c] = Batch(type='TRIS', buf=vbo, elem=ix[c])
             a = e
         b.created[chunks] = True
-        b.ids[chunks] = 0
         if self.warm:
             # Vulkan uploads on first use, which would interrupt the viewport's render pass once
             # per buffer. Use them in a tiny pass first.
@@ -168,21 +173,11 @@ class Renderer:
 
     def draw(self, persp, view, world, color, size):
         """persp, view: Blender matrices of the region. world: object matrix. size: region pixels."""
-        b = self.update()
         sh = shader()
-        if self.warm:
-            self.keep_warm()
         mvp = persp @ world
         nm = (view.to_3x3() @ world.to_3x3().inverted_safe().transposed())
         inv = (view @ world).inverted_safe()
         cam = (*inv.translation, 1.0) if persp[3][:3] != (0.0, 0.0, 0.0) else (*inv.to_3x3().col[2].normalized(), 0.0)
-        vis, lod = self.eng.visible(mvp, cam, *size, len(b.counts))
-        need = vis[b.pending[vis]]
-        if len(need):
-            self.upload(b, need)
-            b.pending[need] = False
-        else:
-            self.uploaded = 0
         gpu.state.depth_test_set('LESS_EQUAL')
         gpu.state.depth_mask_set(True)
         gpu.state.face_culling_set('NONE')
@@ -192,20 +187,48 @@ class Renderer:
         for i in range(3):
             sh.uniform_float(f'row{i}', (*nm[i], 0.0))
         sh.uniform_float('color', (*color, 1.0))
-        ba = b.batches
-        new = self.in_place and (b.ids[vis] == 0).any()
-        if not new:
-            for c, l in zip(vis.tolist(), lod.tolist()):
-                ba[l][c].draw(sh)
-        else:
-            query, ids, counts = lib().ns_gl_current_vbo, b.ids, b.counts
-            for c, l in zip(vis.tolist(), lod.tolist()):
-                ba[l][c].draw(sh)
-                if not ids[c]:
-                    ids[c] = query(int(counts[c]) * 16)
-            if len(set(ids[vis].tolist())) != len(vis):
-                # Unexpected driver answer: fall back to creating buffers.
-                self.in_place = False
-                ids[:] = 0
+        if not (self.native and self.draw_native(sh, mvp, cam, size)):
+            self.draw_batches(sh, mvp, cam, size)
         gpu.state.depth_mask_set(False)
         gpu.state.depth_test_set('NONE')
+
+    def draw_native(self, sh, mvp, cam, size):
+        if self.probe is None:
+            vbo = gpu.types.GPUVertBuf(_format, 3)
+            vbo.attr_fill('data', np.zeros((3, 4), np.float32))
+            self.probe = gpu.types.GPUBatch(type='TRIS', buf=vbo)
+        # Blender applies shader, framebuffer and state only when something is drawn with it, so draw
+        # a triangle without area first.
+        self.probe.draw(sh)
+        n, self.waiting = self.eng.gl_draw(mvp, cam, *size, self.spare)
+        if n < 0:
+            print('NativeSculpt: drawing through Python instead:', lib().ns_error().decode() or 'OpenGL 4.5 is missing')
+            self.native = False
+            return False
+        self.uploaded = n
+        return True
+
+    def draw_batches(self, sh, mvp, cam, size):
+        b = self.update()
+        if self.warm:
+            self.keep_warm()
+            sh.bind()
+        vis, lod = self.eng.visible(mvp, cam, *size, len(b.counts))
+        need = vis[b.pending[vis]]
+        if len(need):
+            self.upload(b, need)
+            b.pending[need] = False
+            sh.bind()
+        else:
+            self.uploaded = 0
+        serial, state = self.eng.hide_state(len(b.counts))
+        if serial != b.serial:
+            b.serial, b.partly = serial, {}
+        for c, l in zip(vis.tolist(), lod.tolist()):
+            if state[c] == 1:
+                if c not in b.partly:
+                    ix = gpu.types.GPUIndexBuf(type='TRIS', seq=self.eng.visible_tris(c))
+                    b.partly[c] = gpu.types.GPUBatch(type='TRIS', buf=b.vbos[c], elem=ix)
+                b.partly[c].draw(sh)
+            else:
+                b.batches[l][c].draw(sh)

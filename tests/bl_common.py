@@ -5,7 +5,7 @@ import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.path.join(ROOT, 'tests', 'out')
+OUT = os.path.join(ROOT, 'tests', 'out', os.environ.get('NS_OUT', ''))  # set NS_OUT and NS_PROFILE to run parts at once
 os.makedirs(OUT, exist_ok=True)
 sys.path[:0] = [ROOT, os.path.join(ROOT, 'tests')]
 ARGS = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []

@@ -11,6 +11,8 @@ RESULTS = []
 N = int(next((a.split('=')[1] for a in ARGS if a.startswith('n=')), 41))
 LEVELS = int(next((a.split('=')[1] for a in ARGS if a.startswith('levels=')), 5))
 FLAT = 'flat' in ARGS
+LIMIT = int(next((a.split('=')[1] for a in ARGS if a.startswith('limit=')), 0))  # Blender Level
+NOSTACK = 'nostack' in ARGS  # leave out Cage, Del Lower and Reconstruct, which hold every level twice
 
 
 def ms(f):
@@ -38,12 +40,10 @@ def verts_in(eng, x, y, size):
 
 
 def size_for(eng, x, y, target):
-    lo, hi = 1.0, 600.0
-    for _ in range(14):
-        m = (lo + hi) / 2
-        if verts_in(eng, x, y, m) > target: hi = m
-        else: lo = m
-    return lo
+    h = eng.raycast(x, y)
+    px = sys.modules[enable().__name__ + '.engine'].lib().ns_radius_at(eng.h, *map(float, h[:3]), 1.0)
+    d = ((eng.positions() - h[:3]) ** 2).sum(1)
+    return min(600.0, float(np.sqrt(np.partition(d, target)[target])) / px)
 
 
 def wait_gpu():
@@ -66,7 +66,7 @@ def main():
     print(f'BENCH backend {gpu.platform.backend_type_get()} {gpu.platform.renderer_get()}  region {w}x{h}', flush=True)
     s = S.start(o); e = s.eng
     for _ in range(LEVELS): e.divide()
-    s.renderer.drop_level(0); s.touched()
+    s.renderer.drop_level(0); s.touched(); o.native_sculpt_write_level = LIMIT
     if FLAT:  # the same surface as one imported level, without subdivision data
         s.flush(); S.end(); d = o.data.native_sculpt; d.blob = None; d.level = 0; d.base = None
         a = time.perf_counter(); s = S.start(o); e = s.eng; print(f'start on flat mesh: {time.perf_counter() - a:.2f} s')
@@ -76,6 +76,7 @@ def main():
     for _ in range(10): redraw()
     wait_gpu()
     stats('idle redraw', [ms(redraw) for _ in range(60)])
+    stats('idle redraw, GPU finished too', [ms(lambda: (redraw(), wait_gpu())) for _ in range(30)])
     r3 = v['region_data']; q0 = r3.view_rotation.copy(); r = []
     for k in range(60):
         r3.view_rotation = q0 @ Quaternion((0, 1, 0), k * .05); r3.update(); r.append(ms(redraw))
@@ -91,10 +92,11 @@ def main():
         def timed(*a, _f=getattr(s.renderer, nm), _n=nm):
             q = time.perf_counter(); x = _f(*a); T[_n] = (time.perf_counter() - q) * 1e3; return x
         setattr(s.renderer, nm, timed)
+    e.morph_store()  # the morph brush takes back what the other brushes did
     gc.collect()
     for label, size in (('200k', big), ('20k', small)):
         print(f'-- dab {label}: radius {size:.0f} px, {dabs[label]} vertices on the untouched surface', flush=True)
-        for b in ('DRAW', 'CLAY', 'SMOOTH', 'MOVE', 'INFLATE', 'CREASE', 'MASK'):
+        for b in ('DRAW', 'CLAY', 'SMOOTH', 'MOVE', 'INFLATE', 'CREASE', 'MASK', 'MORPH'):
             r, d = [], 0
             for st in range(3):
                 sculpt_view(e, o); gc.collect()
@@ -123,6 +125,12 @@ def main():
     single('stroke redo (to finished frame)', r, 50)
     yield
 
+    r = [ms(lambda: (e.morph_switch(), redraw())) for _ in range(4)]
+    single('morph switch', r, 100)
+    r = [ms(lambda: (e.morph_by(.1 * k, 1), redraw())) for k in range(1, 9)]
+    single('morph slider', r, 100)
+    e.morph_delete(); redraw(); wait_gpu(); yield
+
     uid = e.layer_add('Everything')
     sculpt_view(e, o); e.stroke_begin('MOVE', size=5000, strength=1, falloff='SPHERE')
     e.stroke_sample(cx, cy); e.stroke_sample(cx + 30, cy + 30); e.stroke_end(); e.layer_record(uid, False); redraw()
@@ -149,6 +157,12 @@ def main():
         single(f'level {top} -> {top + 1} after edits', up, 500)
         single(f'level 1 -> {top + 1}', [ms(lambda: (e.set_level(0), redraw())) and ms(lambda: (e.set_level(top), redraw())) for _ in range(3)], 500)
 
+    if e.info['levels'] > 1 and not NOSTACK:  # no targets: rare, one-time operations
+        e.set_level(top - 1); print(f'cage on level {top}: {ms(lambda: (e.cage(), redraw())):.0f} ms'); e.undo()
+        e.set_level(0); print(f'cage on level 1: {ms(lambda: (e.cage(), redraw())):.0f} ms'); e.undo(); e.set_level(top); yield
+        e.set_level(top - 1); print(f'delete lower on level {top}: {ms(lambda: (s.delete_lower(), redraw())):.0f} ms')
+        print(f'reconstruct below 2.6M faces: {ms(lambda: (s.reconstruct(), redraw())):.0f} ms'); e.undo(); e.undo(); e.set_level(top); redraw(); yield
+
     first = ms(lambda: s.flush(force=True))
     print(f'first write back, new topology at this level: {first:.0f} ms', flush=True)
     RESULTS.append(('write back, first time after dividing', first, None, first, 'PASS' if first <= 1000 else 'FAIL'))
@@ -157,7 +171,7 @@ def main():
         sculpt_view(e, o); e.stroke_begin('DRAW', size=big, strength=.4); [e.stroke_sample(cx - 100 + 10 * j, cy + 50 * k) for j in range(20)]; e.stroke_end()
         r.append(ms(lambda: s.flush()))
     single('write back (positions, levels, layers)', r, 1000)
-    assert np.abs(coords(o) - (lambda a: (e.get_positions(a), a)[1])(np.empty((e.info['verts'], 3), np.float32))).max() == 0
+    assert LIMIT or np.abs(coords(o) - (lambda a: (e.get_positions(a), a)[1])(np.empty((e.info['verts'], 3), np.float32))).max() == 0
     r = []
     redraw(); a = time.perf_counter(); S.end(); print(f'finish session: {(time.perf_counter() - a) * 1e3:.0f} ms')
     bad = [x[0] for x in RESULTS if x[4] == 'FAIL']

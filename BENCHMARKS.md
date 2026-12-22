@@ -64,6 +64,117 @@ first write back, new topology at this level: 92 ms
 write back (positions, levels, layers)       median   31.84  max   33.27 ms  target 1000  PASS
 ```
 
+## Version 0.2: morph target and level tools
+
+OpenGL, same mesh, run right after 0.1.0 on a PC that was also busy with other programs:
+
+```
+                                             0.1.0                        0.2.0
+ALL STROKE FRAMES                 p95  8.00  max 57.85 ms     p95  7.46  max 16.21 ms
+level 6 -> 5 after edits       median 67.21  max 182.18 ms  median 75.94  max 196.59 ms
+level 5 -> 6 after edits       median 87.40  max  89.84 ms  median 90.04  max  90.34 ms
+morph switch                                                median 48.70  max  48.74 ms
+morph slider                                                median 36.85  max  37.30 ms
+```
+
+An earlier 0.2 run on the same busy PC had 10 of 3840 frames over 20 ms, the worst 340 ms (idle redraws were
+also slow, 9 ms). One-time operations in that run: Cage 345 ms on level 5 and 617 ms on level 1 (which redoes
+all levels above it), Del Lower on level 5 949 ms, Reconstruct of a 10M mesh with a 2.6M base 1.6 s.
+
+## Version 0.3: 41M and 100M vertices, OpenGL
+
+The engine draws by itself: about 1000 chunks per draw call instead of one call from Python per chunk. It also
+stores less per vertex, and a stage no longer waits for worker threads that got no work. `idle redraw, GPU
+finished too` includes waiting for the graphics card. `levels=6`, before (0.2) and after:
+
+```
+mesh 41312258 verts, 41312256 faces, 5990 chunks, 7 levels
+                                                          0.2.0                              0.3.0
+idle redraw                          median   8.35  p95  15.88  max  17.99    median  2.21  p95  2.84  max  3.40 ms
+orbit                                median  15.32  p95  19.56  max  20.77    median  3.06  p95  3.59  max  3.96 ms
+ALL STROKE FRAMES                    median  10.35  p95  16.35  max  48.06    median  3.87  p95  6.33  max 15.67 ms
+morph switch                         median 168.60               max 182.02    median 152.91            max 180.28 ms
+morph slider                         median 131.36               max 132.99    median 115.24            max 123.15 ms
+level 7 -> 6 after edits             median 279.49              max 1038.37    median 376.35            max 647.29 ms
+level 6 -> 7 after edits             median 338.69               max 344.95    median 379.00            max 398.19 ms
+first write back                            4152 ms                                  1995 ms
+memory used at the peak                     28.5 GB                                  17.1 GB
+```
+
+100M (`n=64 levels=6 limit=5 nostack`: Blender Level 5; Cage, Del Lower and Reconstruct left out):
+
+```
+mesh 100663298 verts, 100663296 faces, 16384 chunks, 7 levels
+idle redraw                                  median    2.13  p95    2.62  max    2.76 ms  n=  60
+idle redraw, GPU finished too                median    3.18  p95    5.98  max    6.14 ms  n=  30
+orbit                                        median    4.14  p95   47.88  max   85.37 ms  n=  60  (first upload of the back)
+ALL STROKE FRAMES                            median    5.12  p95    8.65  max   27.55 ms  n=3840  PASS
+stroke undo (to finished frame)              median    5.37  max  234.77 ms  target 50  FAIL
+morph switch                                 median  491.63  max  557.69 ms  target 100  FAIL
+morph slider                                 median  297.54  max  324.41 ms  target 100  FAIL
+layer strength, 100% of mesh in layer        median  446.20  max  481.03 ms  target 100  FAIL
+layer strength, one-stroke layer             median   11.19  max   13.49 ms  target 100  PASS
+level 7 -> 6 after edits                     median  920.96  max 2553.62 ms  target 500  FAIL
+level 6 -> 7 after edits                     median  958.21  max 1031.79 ms  target 500  FAIL
+write back (positions, levels, layers)       median 1213.83  max 1274.26 ms  target 1000  FAIL
+finish session: 6973 ms (0.7 s in a separate run with three strokes)
+memory used at the peak: 23.1 GB
+```
+
+Engine alone at 100M: 12.0 GB, was 15.9 GB. Writing back all 100M vertices took 4.2 s the first time and 0.4-0.6 s
+after that. Blender's first redraw of that mesh took 6 s, and reopening the sculpt was stopped by the test at
+33 GB used (5 GB left on this PC).
+
+10M still meets every target: all stroke frames median 1.83, p95 3.54, max 10.98 ms. Vulkan, which still draws
+through Python, is unchanged within its large variation (two runs each at 10M: worst frame 98 and 126 ms before,
+123 and 196 ms after).
+
+## Version 0.4: local level changes, morphing in place, OpenGL
+
+Level changes only recalculate the parts that depend on something that moved. The morph slider reuses its undo
+step, Switch exchanges the two shapes in place, and both skip parts that equal the target (in this benchmark only the
+sculpted area differs). Hidden parts are uploaded, and drawn once, while idle. Median / worst, ms:
+
+```
+                                              41M 0.3.0       41M 0.4.0        100M 0.3.0       100M 0.4.0
+all stroke frames, p95 / worst               6.61 / 14.94    6.44 / 11.50     8.65 / 27.55     7.99 / 16.34
+stroke undo                                  2.83 / 76.84    4.65 /  8.11     5.37 / 234.8     5.90 /  9.99
+morph switch                                152.9 / 180.3   26.82 / 28.46    491.6 / 557.7    55.19 / 56.15
+morph slider                                115.2 / 123.2    8.74 / 29.31    297.5 / 324.4    12.18 / 59.93
+top level -> one lower, after edits         314.4 / 694.5   63.34 / 668.2    921.0 / 2554     216.0 / 2340
+one lower -> top level, after edits         314.6 / 316.7   17.11 / 51.22    958.2 / 1032     32.79 / 105.8
+layer strength, layer on the whole mesh     144.5 / 148.9   140.2 / 150.8    446.2 / 481.0    376.8 / 392.1
+write back                                  81.40 / 89.49   58.88 / 60.07    1214  / 1274     237.2 / 257.9
+```
+
+The worst change to a lower level is the first one, after an edit of the whole surface. Turning a fresh 100M mesh once
+around: worst frame 286 ms before the hidden parts were drawn while idle, 15.5 ms after. Finishing the long 100M benchmark
+session took 5.8 s. 10M meets every target; 0.3.0 and 0.4.0 are equal there while sculpting (two alternating runs
+each: p95 4.67 and 4.81 against 4.89 and 4.99 ms).
+
+`test_local_levels_*` runs random sessions (strokes, layers, masks, undo, level changes; closed, open and mixed meshes)
+through the local and the full calculation, compares every level, and reloads the stored detail.
+
+## Version 0.5: hiding and cutting
+
+`sh scripts/blender.sh tests/bench_cut.py [-- levels=6]`, one level, until the redraw is finished, ms:
+
+```
+                                   10M       41M
+isolate a rectangle                290       720
+invert (median)                    157       341
+Draw stroke frame, partly hidden   2.5       2.7
+trim curve                         479      1471
+undo of that                        96       317
+trim rectangle, mirrored           921      3478
+slice                             1293      2908
+isolate a part by clicking         427      1039
+delete hidden                      317       912
+write back, new topology          2011      6959
+```
+
+Cutting at 100M was not measured. `bench_viewport.py` at 10M still meets every target.
+
 ## Against Blender's own Draw brush
 
 Same mesh, mouse path, radius, strength and spacing setting, driven by the same simulated mouse

@@ -17,6 +17,8 @@ struct Chunk {
   int f0 = 0, f1 = 0, v0 = 0, v1 = 0;
   int ntri = 0;
   std::vector<int> foreign;  // drawn vertices owned by earlier chunks
+  std::vector<int> owners;   // the chunks those belong to
+  std::vector<std::pair<int, int>> outer;  // own vertex, face of a later chunk that uses it
   V3 lo{}, hi{};             // bounds of all drawn vertices
   V3 axis{0, 0, 1};          // cone containing all face normals
   float cutoff = 1;          // sine of its half angle, 1 when wider than a hemisphere
@@ -28,28 +30,35 @@ struct Level {
   bool quads = true;
   Buf<int> fv;    // corner -> vertex
   Buf<int> foff;  // only when !quads
-  Buf<int> vfo, vf, vno, vn;
+  Buf<int> vfo, vf;
+  // How the neighbours of a vertex are found. 0: they are the next corner in each of its faces.
+  // 1: they need the full search in ring(). 2: same, on an open rim (more neighbours than faces).
+  Buf<uint8_t> vk;
   Buf<int> eo;    // first edge owned by vertex (edges with v == min endpoint)
   Buf<Edge> e;
   Buf<int> bn;    // two boundary neighbours per vertex, or -1 (only when subdivided)
   Buf<uint32_t> src;  // child vertex -> parent entity (2 bit type, 30 bit index)
   Buf<int> cV;        // parent vertex -> this level's vertex
-  Buf<int> origF;     // face -> base face in Blender order
+  Buf<int> origF;     // levels 0 and 1: face -> base face in Blender order
   Buf<int> origV;     // level 0: vertex -> Blender vertex
   Buf<int> origC;     // level 0: corner -> Blender corner
   std::vector<int> tri;  // level 0 ngons: triangle corners, by face
   std::vector<int> trio;
 
-  Buf<V3> P, N, FN, D, inj;
+  Buf<V3> P, N, D, inj;
   Buf<float> M;
   std::vector<Chunk> ch;
   std::vector<uint8_t> draw;    // needs normals + upload
+  std::vector<uint8_t> up;      // vertices changed since the last upload to OpenGL
   std::vector<uint8_t> dirtyD;  // D no longer matches P
   float edgeLen = 0;
   bool closed = false;
   int lods = 1;  // coarser index buffers available: 1, 2 or 3
 
-  bool stale = false;      // P must be rebuilt from the level below
+  // P must be rebuilt from the level below. PART: only where `moved` says that level changed.
+  enum { FRESH, ALL, PART };
+  int stale = FRESH;
+  std::vector<uint8_t> moved;  // per chunk: P changed since the level above was last in step with it
   bool touched = false;    // P changed since it was last in sync with the level below
   bool maskStale = false, maskTouched = false;
 
@@ -64,8 +73,8 @@ struct Level {
     return a;
   }
   size_t bytes() const {
-    return fv.bytes() + foff.bytes() + vfo.bytes() + vf.bytes() + vno.bytes() + vn.bytes() + eo.bytes() + e.bytes() +
-           bn.bytes() + src.bytes() + cV.bytes() + P.bytes() + N.bytes() + FN.bytes() + D.bytes() + inj.bytes() + M.bytes();
+    return fv.bytes() + foff.bytes() + vfo.bytes() + vf.bytes() + vk.bytes() + origF.bytes() + eo.bytes() + e.bytes() +
+           bn.bytes() + src.bytes() + cV.bytes() + P.bytes() + N.bytes() + D.bytes() + inj.bytes() + M.bytes();
   }
 
   void buildVertexFaces() {
@@ -93,57 +102,91 @@ struct Level {
     }
   }
 
-  void buildNeighbours() {
-    vno.zalloc(nv + 1);
+  bool rim(int v) const { return vk[v] == 2; }
+  int nextCorner(int f, int v) const {
+    if (quads) {
+      const int *q = fv.p + (size_t)f * 4;
+      return q[q[0] == v ? 1 : q[1] == v ? 2 : q[2] == v ? 3 : 0];
+    }
+    int b = fbeg(f), n = fend(f) - b, i = 0;
+    while (fv[b + i] != v) i++;
+    return fv[b + (i + 1) % n];
+  }
+  // Calls f(w) once for every vertex that shares an edge with v.
+  template <class F> void eachNb(int v, F &&f) const {
+    if (!vk[v]) {
+      for (int k = vfo[v]; k < vfo[v + 1]; k++) f(nextCorner(vf[k], v));
+      return;
+    }
+    std::vector<int> r;
+    ring(v, r);
+    for (int w : r) f(w);
+  }
+  void buildVertexKinds() {
+    vk.alloc(nv);
     pblocks(nv, 65536, [&](int64_t a, int64_t b) {
       std::vector<int> r;
-      for (int64_t v = a; v < b; v++) { ring((int)v, r); vno[v + 1] = (int)r.size(); }
-    });
-    for (int v = 0; v < nv; v++) vno[v + 1] += vno[v];
-    vn.alloc(vno[nv]);
-    pblocks(nv, 65536, [&](int64_t a, int64_t b) {
-      std::vector<int> r;
-      for (int64_t v = a; v < b; v++) { ring((int)v, r); std::copy(r.begin(), r.end(), vn.p + vno[v]); }
+      int nx[8], pv[8];
+      for (int v = (int)a; v < b; v++) {
+        int n = vfo[v + 1] - vfo[v];
+        bool plain = n <= 8;
+        for (int k = 0; k < n && plain; k++) {
+          int f = vf[vfo[v] + k], s = fbeg(f), m = fend(f) - s, i = 0;
+          while (fv[s + i] != v) i++;
+          nx[k] = fv[s + (i + 1) % m];
+          pv[k] = fv[s + (i + m - 1) % m];
+          for (int j = 0; j < k; j++) plain &= nx[j] != nx[k] && pv[j] != pv[k];
+        }
+        for (int k = 0; k < n && plain; k++) plain = std::find(pv, pv + n, nx[k]) != pv + n;
+        if (plain) { vk[v] = 0; continue; }
+        ring(v, r);
+        vk[v] = (int)r.size() == n ? 1 : 2;
+      }
     });
   }
 
-  void buildEdges() {
-    if (!e.empty()) return;
-    eo.zalloc(nv + 1);
+  // eo: first edge owned by each vertex. The edges of v go to its higher neighbours, in eachNb order.
+  void buildEdgeOffsets() {
+    if (!eo.empty()) return;
+    eo.zalloc((size_t)nv + 1);
     pblocks(nv, 65536, [&](int64_t a, int64_t b) {
-      for (int64_t v = a; v < b; v++) {
+      for (int v = (int)a; v < b; v++) {
         int n = 0;
-        for (int k = vno[v]; k < vno[v + 1]; k++) n += vn[k] > v;
+        eachNb(v, [&](int w) { n += w > v; });
         eo[v + 1] = n;
       }
     });
     for (int v = 0; v < nv; v++) eo[v + 1] += eo[v];
+  }
+  void buildEdges() {
+    if (!e.empty()) return;
+    buildEdgeOffsets();
     e.alloc(eo[nv]);
     pblocks(nv, 65536, [&](int64_t a, int64_t b) {
-      for (int64_t v = a; v < b; v++) {
+      for (int v = (int)a; v < b; v++) {
         int id = eo[v];
-        for (int k = vno[v]; k < vno[v + 1]; k++)
-          if (vn[k] > v) {
-            int w = vn[k];
-            Edge ed{(int)v, w, -1, -1};
-            int cnt = 0;
-            for (int q = vfo[v]; q < vfo[v + 1]; q++) {
-              int f = vf[q], fb = fbeg(f), n = fend(f) - fb;
-              for (int i = 0; i < n; i++) {
-                int x = fv[fb + i], y = fv[fb + (i + 1) % n];
-                if ((x == v && y == w) || (x == w && y == v)) {
-                  if (cnt == 0) ed.f0 = f;
-                  else if (cnt == 1) ed.f1 = f;
-                  cnt++;
-                }
+        eachNb(v, [&](int w) {
+          if (w <= v) return;
+          Edge ed{v, w, -1, -1};
+          int cnt = 0;
+          for (int q = vfo[v]; q < vfo[v + 1]; q++) {
+            int f = vf[q], fb = fbeg(f), n = fend(f) - fb;
+            for (int i = 0; i < n; i++) {
+              int x = fv[fb + i], y = fv[fb + (i + 1) % n];
+              if ((x == v && y == w) || (x == w && y == v)) {
+                if (cnt == 0) ed.f0 = f;
+                else if (cnt == 1) ed.f1 = f;
+                cnt++;
               }
             }
-            if (cnt > 2) ed.f1 = -2;
-            e[id++] = ed;
           }
+          if (cnt > 2) ed.f1 = -2;
+          e[id++] = ed;
+        });
       }
     });
   }
+  void dropEdges() { e.clear(); eo.clear(); bn.clear(); }
   int findEdge(int a, int b) const {
     if (a > b) std::swap(a, b);
     for (int k = eo[a]; k < eo[a + 1]; k++)
@@ -212,40 +255,33 @@ struct Level {
         if (fv[k] < c.v0) c.foreign.push_back(fv[k]);
       std::sort(c.foreign.begin(), c.foreign.end());
       c.foreign.erase(std::unique(c.foreign.begin(), c.foreign.end()), c.foreign.end());
+      for (int v : c.foreign) if (c.owners.empty() || v >= ch[c.owners.back()].v1) c.owners.push_back(chunkOf(v));
     });
+    pfor(n, 1, [&](int i) {
+      Chunk &c = ch[i];
+      for (int v = c.v0; v < c.v1; v++)
+        for (int k = vfo[v]; k < vfo[v + 1]; k++) if (vf[k] < c.f0 || vf[k] >= c.f1) c.outer.push_back({v, vf[k]});
+    });
+    moved.assign(n, 0);
     draw.assign(n, 1);
+    up.assign(n, 1);
     std::atomic<bool> open{false};
     pblocks(nv, 65536, [&](int64_t a, int64_t b) {
-      for (int64_t v = a; v < b; v++) if (vfo[v + 1] - vfo[v] != vno[v + 1] - vno[v]) { open = true; return; }
+      for (int64_t v = a; v < b; v++) if (rim((int)v)) { open = true; return; }
     });
     closed = !open;
     dirtyD.assign(n, 0);
   }
 
-  void faceNormals(int a, int b) {
+  V3 faceNormal(int f) const {
     if (quads) {
-      for (int f = a; f < b; f++) {
-        const int *q = fv.p + (size_t)f * 4;
-        FN[f] = cross(P[q[2]] - P[q[0]], P[q[3]] - P[q[1]]);
-      }
-    } else {
-      for (int f = a; f < b; f++) {
-        int s = foff[f], n = foff[f + 1] - s;
-        if (n == 3) FN[f] = cross(P[fv[s + 1]] - P[fv[s]], P[fv[s + 2]] - P[fv[s]]);
-        else {
-          V3 o = P[fv[s]], sum{0, 0, 0};
-          for (int i = 1; i + 1 < n; i++) sum += cross(P[fv[s + i]] - o, P[fv[s + i + 1]] - o);
-          FN[f] = sum;
-        }
-      }
+      const int *q = fv.p + (size_t)f * 4;
+      return cross(P[q[2]] - P[q[0]], P[q[3]] - P[q[1]]);
     }
-  }
-  void vertexNormals(int a, int b) {
-    for (int v = a; v < b; v++) {
-      V3 s{0, 0, 0};
-      for (int k = vfo[v]; k < vfo[v + 1]; k++) s += FN[vf[k]];
-      N[v] = norm(s);
-    }
+    int s = foff[f], n = foff[f + 1] - s;
+    V3 o = P[fv[s]], sum{0, 0, 0};
+    for (int i = 1; i + 1 < n; i++) sum += cross(P[fv[s + i]] - o, P[fv[s + i + 1]] - o);
+    return sum;
   }
   void chunkBounds(int i) {
     Chunk &c = ch[i];
@@ -259,25 +295,63 @@ struct Level {
     c.lo = lo;
     c.hi = hi;
   }
-  void chunkCone(int i) {
+  // Normals, bounds and facing of one chunk, from positions only.
+  void chunkNormals(int i) {
     Chunk &c = ch[i];
+    int f0 = c.f0, n = c.f1 - c.f0;
+    thread_local std::vector<V3> FN, sum;
+    FN.resize(n);
+    sum.assign(c.v1 - c.v0, V3{0, 0, 0});
     V3 s{0, 0, 0};
+    for (int f = 0; f < n; f++) {
+      V3 q = FN[f] = faceNormal(f0 + f);
+      s += q;
+      for (int k = fbeg(f0 + f), e2 = fend(f0 + f); k < e2; k++) if (fv[k] >= c.v0) sum[fv[k] - c.v0] += q;
+    }
     float area = 0, mn = 1;
-    for (int f = c.f0; f < c.f1; f++) s += FN[f];
     c.axis = norm(s);
-    for (int f = c.f0; f < c.f1; f++) {
+    for (int f = 0; f < n; f++) {
       float l = len(FN[f]);
       area += l;
       if (l > 0) mn = std::min(mn, dot(FN[f], c.axis) / l);
     }
     c.cutoff = mn <= 0.05f ? 1.0f : std::sqrt(1 - mn * mn);
-    c.edge = std::sqrt(0.5f * area / std::max(1, c.f1 - c.f0));
+    c.edge = std::sqrt(0.5f * area / std::max(1, n));
+    for (auto &o : c.outer) sum[o.first - c.v0] += faceNormal(o.second);
+    for (int v = c.v0; v < c.v1; v++) N[v] = norm(sum[v - c.v0]);
+    chunkBounds(i);
   }
   void allNormals() {
-    if (N.empty()) { N.alloc(nv); FN.alloc(nf); }
-    int n = (int)ch.size();
-    pfor(n, 1, [&](int i) { faceNormals(ch[i].f0, ch[i].f1); chunkCone(i); });
-    pfor(n, 1, [&](int i) { vertexNormals(ch[i].v0, ch[i].v1); chunkBounds(i); });
+    if (N.empty()) N.alloc(nv);
+    pfor((int)ch.size(), 1, [&](int i) { chunkNormals(i); });
+  }
+  // Adds the chunks that use vertices of the marked ones.
+  std::vector<uint8_t> withUsers(const std::vector<uint8_t> &in) const {
+    std::vector<uint8_t> r = in;
+    for (size_t c = 0; c < ch.size(); c++)
+      if (!r[c]) for (int o : ch[c].owners) if (in[o]) { r[c] = 1; break; }
+    return r;
+  }
+  // Positions changed in the marked chunks: flag every chunk whose normals or bounds follow from
+  // them (1), and those that only draw such a vertex (2). now: bring normals up to date here.
+  void surfaceChanged(const std::vector<uint8_t> &hit, bool now) {
+    std::vector<uint8_t> use = withUsers(hit), nrm = use;
+    for (size_t c = 0; c < ch.size(); c++) if (use[c]) for (int o : ch[c].owners) nrm[o] = 1;
+    std::vector<uint8_t> all = withUsers(nrm);
+    if (now) pfor((int)ch.size(), 1, [&](int c) { if (nrm[c]) chunkNormals(c); });
+    for (size_t c = 0; c < ch.size(); c++) {
+      if (nrm[c]) draw[c] = now ? 2 : 1;
+      else if (all[c] && !draw[c]) draw[c] = 2;
+    }
+  }
+  void redrawAll() { for (auto &d : draw) if (!d) d = 2; }  // same normals
+  bool hasMask() const {
+    std::atomic<bool> any{false};
+    pblocks((int64_t)M.n, 1 << 18, [&](int64_t a, int64_t b) {
+      if (any) return;
+      for (int64_t i = a; i < b; i++) if (M.p[i] != 0) { any = true; return; }
+    });
+    return any;
   }
   void measureEdge() {
     double s = 0;
@@ -319,11 +393,11 @@ inline V3 evalS(const Level &A, const V3 *P, const V3 *FC, uint32_t src) {
   const int *q = A.bn.p + 2 * (size_t)i;
   if (q[0] == -2) return P[i];
   if (q[0] >= 0) return P[i] * 0.75f + (P[q[0]] + P[q[1]]) * 0.125f;
-  int nf = A.vfo[i + 1] - A.vfo[i], nn = A.vno[i + 1] - A.vno[i];
-  if (nf < 3 || nf != nn) return P[i];
+  int nf = A.vfo[i + 1] - A.vfo[i];
+  if (nf < 3 || A.rim(i)) return P[i];
   V3 F{0, 0, 0}, R{0, 0, 0};
   for (int k = A.vfo[i]; k < A.vfo[i + 1]; k++) F += fc(A.vf[k]);
-  for (int k = A.vno[i]; k < A.vno[i + 1]; k++) R += P[A.vn[k]];
+  A.eachNb(i, [&](int w) { R += P[w]; });
   float n = (float)nf, inv = 1.0f / n;
   // (F + 2E + (n-3)v)/n with E the mean edge midpoint = (v + R/n)/2
   return (F * inv + R * inv + P[i] * (n - 2)) * inv;
@@ -344,7 +418,7 @@ inline Frame evalFrame(const Level &A, const V3 *P, const V3 *N, uint32_t src) {
     t = P[e.v1] - P[e.v0];
   } else {
     n = N[i];
-    t = A.vno[i + 1] > A.vno[i] ? P[A.vn[A.vno[i]]] - P[i] : V3{1, 0, 0};
+    t = A.vfo[i + 1] > A.vfo[i] ? P[A.nextCorner(A.vf[A.vfo[i]], i)] - P[i] : V3{1, 0, 0};
   }
   Frame f;
   f.n = norm(n);

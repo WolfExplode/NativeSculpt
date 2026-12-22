@@ -71,6 +71,97 @@ def write_base_topology(eng, me):
     me.update(calc_edges=True, calc_edges_loose=True)
 
 
+_VALUE = {'FLOAT': ('value', np.float32, 1), 'INT': ('value', np.int32, 1), 'BOOLEAN': ('value', bool, 1),
+          'FLOAT2': ('vector', np.float32, 2), 'FLOAT_VECTOR': ('vector', np.float32, 3),
+          'FLOAT_COLOR': ('color', np.float32, 4), 'BYTE_COLOR': ('color', np.float32, 4)}
+
+
+def _attributes(me):
+    return [a.name for a in me.attributes if a.domain in {'POINT', 'CORNER', 'FACE'} and a.data_type in _VALUE
+            and a.name != 'position' and not a.name.startswith('.')]
+
+
+def has_attributes(me):
+    """Is there anything besides the shape that a new base mesh should get from this one?"""
+    if _attributes(me):
+        return True
+    a = bpy.data.objects.new('.NativeSculpt', me)
+    try:
+        return len(a.vertex_groups) > 0
+    finally:
+        bpy.data.objects.remove(a)
+
+
+def reconstructed_base(eng, old):
+    """Mesh for the lowest level after Reconstruct, with the attributes of the mesh it came from."""
+    return _mapped_base(eng, old, ())
+
+
+def cut_base(eng, old):
+    """The same after a cut. New points get values between those of their old neighbours, caps get none."""
+    return _mapped_base(eng, old, (eng.cut_mix(0), eng.cut_mix(1)))
+
+
+def _mapped_base(eng, old, mixes):
+    v, c, f = eng.reconstruct_map()
+    me = bpy.data.meshes.new(old.name)
+    write_base_topology(eng, me)
+    pick = {'POINT': v, 'CORNER': c, 'FACE': f}
+    mix = dict(zip(('POINT', 'CORNER'), mixes))
+
+    def mapped(x, domain, blend):
+        i = pick[domain]
+        y = x[i]
+        y[i < 0] = 0
+        if blend and domain in mix:
+            to, ids, w = mix[domain]
+            y[to] = sum(x[ids[:, k]] * np.where(ids[:, k] < 0, 0, w[:, k])[:, None] for k in range(3))
+        return y
+    co = np.empty(len(old.vertices) * 3, np.float32)
+    old.vertices.foreach_get('co', co)
+    me.vertices.foreach_set('co', mapped(co.reshape(-1, 3), 'POINT', True).ravel())
+    for m in old.materials:
+        me.materials.append(m)
+    for name in _attributes(old):
+        a = old.attributes[name]
+        prop, dtype, dim = _VALUE[a.data_type]
+        x = np.empty(len(a.data) * dim, dtype)
+        a.data.foreach_get(prop, x)
+        b = me.attributes.get(name) or me.attributes.new(name, a.data_type, a.domain)
+        b.data.foreach_set(prop, mapped(x.reshape(-1, dim), b.domain, dtype == np.float32).ravel())
+    if old.uv_layers.active and old.uv_layers.active.name in me.uv_layers:
+        me.uv_layers.active = me.uv_layers[old.uv_layers.active.name]
+    a, b = bpy.data.objects.new('.NativeSculpt', old), None
+    try:
+        if a.vertex_groups:
+            b = bpy.data.objects.new('.NativeSculpt', me)
+            to = [b.vertex_groups.new(name=g.name) for g in a.vertex_groups]
+            for i, o in enumerate(v.tolist()):
+                for g in old.vertices[o].groups if o >= 0 else ():
+                    to[g.group].add((i,), g.weight, 'REPLACE')
+    finally:
+        for o in (a, b):
+            if o:
+                bpy.data.objects.remove(o)
+    me.update()
+    return me
+
+
+def difference_object(eng, name):
+    co, cv, n = eng.difference_mesh()
+    if not len(n):
+        return None
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(len(co))
+    me.loops.add(len(cv))
+    me.polygons.add(len(n))
+    me.vertices.foreach_set('co', co.ravel())
+    me.loops.foreach_set('vertex_index', cv)
+    me.polygons.foreach_set('loop_start', np.concatenate([[0], np.cumsum(n)[:-1]]).astype(np.int32))
+    me.update(calc_edges=True)
+    return bpy.data.objects.new(name, me)
+
+
 def write_level(eng, me, base):
     """Fill `me` with the topology of the engine's current level (> 0)."""
     i = eng.info
@@ -81,7 +172,9 @@ def write_level(eng, me, base):
     me.loops.add(i['corners'])
     me.polygons.add(i['faces'])
     me.polygons.foreach_set('loop_start', np.arange(0, i['corners'], 4, dtype=np.int32))
-    orig = np.empty(i['faces'], np.int32)
+    # Only a base with several materials needs to know which of its faces each face came from.
+    mi = base.attributes.get('material_index') if base is not None else None
+    orig = np.empty(i['faces'], np.int32) if mi and mi.domain == 'FACE' and mi.data_type == 'INT' else None
     eng.topology(corner_verts(me), address(me.attributes['.corner_edge'].data),
                  address(me.attributes['.edge_verts'].data), orig)
     eng.get_positions(positions(me))
@@ -94,10 +187,9 @@ def copy_attributes(eng, me, base, orig):
     me.materials.clear()
     for m in base.materials:
         me.materials.append(m)
-    mi = base.attributes.get('material_index')
-    if mi and mi.domain == 'FACE' and mi.data_type == 'INT':
+    if orig is not None:
         a = np.empty(len(base.polygons), np.int32)
-        mi.data.foreach_get('value', a)
+        base.attributes['material_index'].data.foreach_get('value', a)
         me.polygons.foreach_set('material_index', a[orig])
     active = base.uv_layers.active.name if base.uv_layers.active else None
     for uv in base.uv_layers:

@@ -82,8 +82,11 @@ class Pool {
   std::vector<std::thread> threads;
   std::mutex m;
   std::condition_variable cv;
-  std::atomic<uint64_t> gen{0};
-  std::atomic<int> next{0}, active{0};
+  // Current job: number << 17 | open << 16 | workers inside it. A worker that wakes up after the
+  // work is gone finds the job closed, so run() never waits for threads that did not take part.
+  static constexpr uint64_t OPEN = 1 << 16, INSIDE = OPEN - 1;
+  std::atomic<uint64_t> job{0};
+  std::atomic<int> next{0};
   std::atomic<bool> quit{false};
   int count = 0, grain = 1;
   void (*fn)(void *, int) = nullptr;
@@ -106,17 +109,21 @@ public:
     for (int t = 0; t < n - 1; t++)
       threads.emplace_back([this] {
         uint64_t seen = 0;
+        auto news = [&] { return job.load(std::memory_order_acquire) >> 17 != seen; };
         for (;;) {
           // Spin briefly: consecutive stages of one dab arrive microseconds apart.
-          for (int s = 0; s < 2000 && gen.load(std::memory_order_acquire) == seen && !quit; s++) _mm_pause();
-          if (gen.load(std::memory_order_acquire) == seen) {
+          for (int s = 0; s < 2000 && !news() && !quit; s++) _mm_pause();
+          if (!news()) {
             std::unique_lock<std::mutex> l(m);
-            cv.wait(l, [&] { return quit || gen.load() != seen; });
+            cv.wait(l, [&] { return quit || news(); });
           }
           if (quit) return;
-          seen = gen.load();
+          uint64_t j = job.load();
+          while ((j & OPEN) && !job.compare_exchange_weak(j, j + 1)) {}
+          seen = j >> 17;
+          if (!(j & OPEN)) continue;
           work();
-          active.fetch_sub(1, std::memory_order_release);
+          job.fetch_sub(1);
         }
       });
   }
@@ -143,12 +150,12 @@ public:
       count = n;
       grain = g;
       next = 0;
-      active = (int)threads.size();
-      gen.fetch_add(1);
+      job = ((job.load() >> 17) + 1) << 17 | OPEN;
     }
     cv.notify_all();
     work();
-    while (active.load(std::memory_order_acquire)) _mm_pause();
+    job.fetch_and(~OPEN);
+    while (job.load(std::memory_order_acquire) & INSIDE) _mm_pause();
     busy = false;
   }
 };

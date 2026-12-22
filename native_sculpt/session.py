@@ -2,6 +2,7 @@
 """The sculpt session: owns the engine while sculpting and keeps Blender's data safe."""
 import time
 import traceback
+import uuid
 
 import bpy
 from bpy.app.handlers import persistent
@@ -34,7 +35,7 @@ def why_not(obj):
     if me.shape_keys:
         return 'Meshes with shape keys are not supported'
     if any(m.type == 'MULTIRES' for m in obj.modifiers):
-        return 'Apply or remove the Multires modifier first'
+        return 'Apply the Multires modifier first (Reconstruct Subdiv brings its levels back)'
     if not me.polygons:
         return 'The mesh has no faces'
     return None
@@ -50,11 +51,19 @@ class Session:
         me = obj.data
         self.note = ''
         self.eng = self._load(me)
+        # Delete Lower and Reconstruct replace the lowest level and with it the base mesh. Each set of
+        # levels has a key, stored on the meshes written for it. bases: key -> name of its base mesh.
+        self.token = uuid.uuid4().hex[:12]
+        self.bases = {}
+        me.native_sculpt.stack = self.key()
+        self.morph_tag, self.morph_value, self.morph_version = 0, 0.0, -1
         self.uid, self.name = obj.session_uid, obj.name
         self.orphan = False
+        self.limit = obj.native_sculpt_write_level
         self.flushed = self.eng.info['version'] if not self.note else -1
         self.last_edit = self.last_flush = time.monotonic()
-        self.stroking = False
+        self.stroking = False  # the mouse is busy: no writing back, no other operators
+        self.gesture = False
         self.world = obj.matrix_world.copy()
         self.renderer = draw.Renderer(self.eng)
         self.hide()
@@ -66,9 +75,12 @@ class Session:
                 try:
                     eng = meshio.read_blob(d.blob)
                     b = eng.bounds()
-                    # Edits made outside the session (same topology) become an edit of this level.
-                    if eng.info['level'] == d.level:
+                    # Edits made outside the session (same topology) become an edit of the level that
+                    # was written, which can be below the sculpted one.
+                    cur = eng.info['level']
+                    if eng.set_level(d.level) == d.level:
                         eng.sync_positions(meshio.positions(me), float(max(abs(b)) * 4e-6 + 1e-12))
+                        eng.set_level(cur)
                         return eng
                     eng.free()
                 except EngineError as e:
@@ -86,6 +98,25 @@ class Session:
             self.name = o.name
         return o
 
+    def key(self):
+        return f"{self.token}:{self.eng.info['stack']}"
+
+    def mesh_key(self, me):
+        k = me.native_sculpt.stack
+        return k if k.startswith(self.token) else f'{self.token}:1'
+
+    def base_mesh(self, key):
+        """Base mesh for a set of levels, made again without attributes if Blender lost it."""
+        me = bpy.data.meshes.get(self.bases.get(key, ''))
+        nv, nf, _ = self.eng.base_sizes()
+        if me is None or len(me.vertices) != nv or len(me.polygons) != nf:
+            me = bpy.data.meshes.new(self.name)
+            meshio.write_base_topology(self.eng, me)
+            for m in self.obj.data.materials if self.obj else ():
+                me.materials.append(m)
+            self.bases[key] = me.name
+        return me
+
     def hide(self):
         o = self.obj
         o.native_sculpt_active = True
@@ -98,8 +129,9 @@ class Session:
             unhide(o)
 
     # ---- writing back
-    def flush(self, force=False):
-        """Write the sculpt into the object's mesh. Cheap when nothing changed."""
+    def flush(self, force=False, full=False):
+        """Write the sculpt into the object's mesh. Cheap when nothing changed. The mesh gets the current
+        level or, unless `full`, the object's level limit. Levels and layers are always stored whole."""
         info = self.eng.info
         o = self.obj
         if o is None:
@@ -107,16 +139,37 @@ class Session:
             return False
         if self.stroking or (not force and info['version'] == self.flushed):
             return False
+        cur, slider = info['level'], info['version'] == self.morph_version
+        limit = self.limit = o.native_sculpt_write_level
+        if limit and not full and limit - 1 < cur:
+            self.eng.set_level(limit - 1)
+        try:
+            self._write(o, cur)
+        finally:
+            self.eng.set_level(cur)
+        self.flushed = self.eng.info['version']
+        if slider:
+            self.morph_version = self.flushed
+        self.last_flush = time.monotonic()
+        return True
+
+    def _write(self, o, cur):
+        info = self.eng.info
         level, me = info['level'], o.data
         d = me.native_sculpt
-        base = d.base if d.level > 0 else me
+        base = d.base if d.level > 0 and d.base else me
         old_blob = d.blob
+        key, was = self.key(), self.mesh_key(me)
+        same = key == was
+        if not same:
+            self.bases[was] = base.name
+            base = self.base_mesh(key)
         if level == 0:
             target = base
             if len(target.vertices) != info['verts'] or len(target.polygons) != info['faces']:
                 meshio.write_base_topology(self.eng, target)
             meshio.write_positions(self.eng, target)
-        elif d.level == level and len(me.vertices) == info['verts'] and len(me.polygons) == info['faces']:
+        elif same and d.level == level and len(me.vertices) == info['verts'] and len(me.polygons) == info['faces']:
             target = me
             meshio.write_positions(self.eng, target)
         else:
@@ -124,11 +177,15 @@ class Session:
                 target = me
             else:
                 target = bpy.data.meshes.new(me.name)
-                target.native_sculpt.base = base
+            target.native_sculpt.base = base
             meshio.write_level(self.eng, target, base)
         t = target.native_sculpt
         t.level = level
-        if info['levels'] > 1 or info['layers'] or self.eng.has_mask():
+        t.stack = key
+        if level == 0:
+            t.base = None
+        self.eng.set_level(cur)  # the stored sculpt opens on the level it was left on
+        if info['levels'] > 1 or info['layers'] or info['morph_level'] >= 0 or self.eng.has_mask():
             blob = meshio.write_blob(self.eng, old_blob if target == me or me.users == 1 else None, target.name)
             t.blob = blob
             t.topology = meshio.topology_hash(target)
@@ -142,9 +199,62 @@ class Session:
                 bpy.data.meshes.remove(me)
         if old_blob is not None and old_blob != blob and old_blob.users == 0:
             bpy.data.meshes.remove(old_blob)
-        self.flushed = self.eng.info['version']
-        self.last_flush = time.monotonic()
-        return True
+
+    def shift_limit(self, by):
+        """Levels were renumbered: keep writing the same one."""
+        o = self.obj
+        if o.native_sculpt_write_level:
+            o.native_sculpt_write_level = max(1, o.native_sculpt_write_level + by)
+
+    def delete_lower(self):
+        self.flush(force=True, full=True)  # the mesh of this level, with its UVs and materials, becomes the base
+        me = self.obj.data
+        d = me.native_sculpt
+        self.bases[self.mesh_key(me)] = d.base.name
+        k = self.eng.info['level']
+        self.eng.delete_lower()
+        self.shift_limit(-k)
+        d.base, d.level, d.stack = None, 0, self.key()
+        self.bases[d.stack] = me.name
+        self.flushed = -1
+
+    def reconstruct(self):
+        me = self.obj.data
+        d = me.native_sculpt
+        if self.key() != self.mesh_key(me):
+            old = self.base_mesh(self.key())  # replaced before, and not written back since
+        else:
+            old = d.base if d.level > 0 and d.base else me
+        self.eng.reconstruct()
+        new = meshio.reconstructed_base(self.eng, old)
+        self.bases[self.key()] = new.name
+        self.shift_limit(1)
+
+    def _cut(self, change):
+        """Run change(maps) in the engine. It replaces the only level by a part of it; maps tells whether
+        to keep track of where everything came from, for a mesh with data to carry over."""
+        me = self.obj.data
+        d = me.native_sculpt
+        if self.key() != self.mesh_key(me):  # replaced before, and not written back since
+            old = bpy.data.meshes.get(self.bases.get(self.key(), ''))
+        else:
+            old = d.base if d.level > 0 and d.base else me
+        maps = old is not None and list(self.eng.base_sizes()[:2]) == [len(old.vertices), len(old.polygons)] \
+            and meshio.has_attributes(old)
+        r = change(maps)
+        if r and maps:
+            self.bases[self.key()] = meshio.cut_base(self.eng, old).name
+        return r
+
+    def cut(self, pts, mode, sym):
+        return self._cut(lambda maps: self.eng.cut(pts, mode, sym, maps))
+
+    def delete_hidden(self):
+        return self._cut(self.eng.delete_hidden)
+
+    def morph_here(self):
+        i = self.eng.info
+        return i['morph_level'] == i['level']
 
     def touched(self):
         """Call after every edit."""
@@ -164,6 +274,8 @@ class Session:
         bpy.context.scene.collection.objects.link(o)
         o.matrix_world = self.world
         self.uid, self.name, self.orphan = o.session_uid, o.name, False
+        me.native_sculpt.stack = self.key()
+        o.native_sculpt_write_level = self.limit
         bpy.context.view_layer.objects.active = o
         self.flush(force=True)
         self.hide()
@@ -262,9 +374,13 @@ def on_draw():
         return
     s.world = o.matrix_world.copy()
     r = ctx.region_data
+    s.renderer.spare = 0 if s.stroking else draw.SPARE
     try:
         s.renderer.draw(r.perspective_matrix, r.view_matrix, s.world, ctx.scene.native_sculpt.color,
                         (ctx.region.width, ctx.region.height))
+        # Bring the rest to the graphics card while nothing else happens, so turning the view is smooth.
+        if s.renderer.waiting and not s.stroking and not bpy.app.timers.is_registered(redraw):
+            bpy.app.timers.register(redraw, first_interval=0.005)
     except Exception:
         traceback.print_exc()
 

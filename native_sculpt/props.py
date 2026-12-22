@@ -13,6 +13,16 @@ BRUSH_ITEMS = [
     ('INFLATE', 'Inflate', 'Push every point along its own normal'),
     ('CREASE', 'Crease', 'Cut a sharp line and pinch it (DamStandard)'),
     ('MASK', 'Mask', 'Protect areas from sculpting'),
+    ('MORPH', 'Morph', 'Paint the stored morph target back. Alt pushes away from it'),
+]
+
+CUT_ITEMS = [
+    ('SELECT_RECT', 'Select Rect', 'Show only what the rectangle touches. Alt hides what is inside'),
+    ('SELECT_LASSO', 'Select Lasso', 'Show only what the lasso touches. Alt hides what is inside'),
+    ('TRIM_LINE', 'Trim Curve', 'Cut off the shaded side of a line and close the cut. Alt changes the side'),
+    ('SLICE_LINE', 'Slice Curve', 'Cut along a line into two closed parts. Ctrl+Shift+click then isolates one'),
+    ('TRIM_RECT', 'Trim Rect', 'Keep only the inside of a rectangle. Alt cuts the inside away'),
+    ('TRIM_LASSO', 'Trim Lasso', 'Keep only the inside of a lasso. Alt cuts the inside away'),
 ]
 
 
@@ -30,6 +40,9 @@ class NSSettings(bpy.types.PropertyGroup):
     pressure_size: BoolProperty(name='Pressure Size', description='Pen pressure changes the size')
     pressure_strength: BoolProperty(name='Pressure Strength', description='Pen pressure changes the strength',
                                     default=True)
+    divide_smooth: BoolProperty(name='Smt', default=True,
+                                description='Smooth the surface when dividing. Off: divide without changing the shape')
+    cut_tool: EnumProperty(name='Ctrl+Shift', description='What Ctrl+Shift+drag does', items=CUT_ITEMS)
     symmetry_x: BoolProperty(name='X Symmetry', default=True)
     color: FloatVectorProperty(name='Color', description='Display color of the sculpt', subtype='COLOR_GAMMA',
                                default=(0.62, 0.42, 0.34), min=0, max=1)
@@ -40,6 +53,7 @@ class NSMeshData(bpy.types.PropertyGroup):
     base: PointerProperty(type=bpy.types.Mesh)
     level: IntProperty()
     topology: StringProperty()
+    stack: StringProperty()
 
 
 def _strength(self, _):
@@ -67,6 +81,46 @@ def _name(self, _):
         s.touched()
 
 
+def _edited(s):
+    s.touched()
+    session.sync_layers()
+    session.redraw()
+
+
+def _get_level(self):
+    return session.current.eng.info['level'] + 1 if session.current else 1
+
+
+def _set_level(self, value):
+    s = session.current
+    if s and not s.stroking and not s.orphan:
+        s.eng.set_level(value - 1)
+        _edited(s)
+
+
+def _write_level(self, _):
+    s = session.current
+    if s and s.obj == self:
+        s.flushed = -1
+
+
+# The slider starts at 0 for each new drag: any other edit makes the current shape the new zero.
+def _get_morph(self):
+    s = session.current
+    return s.morph_value if s and s.morph_version == s.eng.info['version'] else 0.0
+
+
+def _set_morph(self, value):
+    s = session.current
+    if not s or s.stroking or s.orphan or not s.morph_here():
+        return
+    if s.morph_version != s.eng.info['version']:
+        s.morph_tag += 1
+    s.eng.morph_by(value / 100, s.morph_tag)
+    s.morph_value, s.morph_version = value, s.eng.info['version']
+    _edited(s)
+
+
 class NSLayer(bpy.types.PropertyGroup):
     uid: IntProperty()
     name: StringProperty(name='Name', update=_name)
@@ -83,12 +137,23 @@ def register():
     bpy.types.Scene.native_sculpt = PointerProperty(type=NSSettings)
     bpy.types.Mesh.native_sculpt = PointerProperty(type=NSMeshData)
     bpy.types.Object.native_sculpt_active = BoolProperty()
+    bpy.types.Object.native_sculpt_write_level = IntProperty(
+        name='Blender Level', min=0, max=16, update=_write_level,
+        description='Highest subdivision level given to the Blender mesh. A lower one saves memory and time on '
+                    'dense sculpts; the full sculpt is still stored in the file. 0: the level being sculpted')
     bpy.types.WindowManager.native_sculpt_layers = CollectionProperty(type=NSLayer)
     bpy.types.WindowManager.native_sculpt_layer_index = IntProperty()
+    bpy.types.WindowManager.native_sculpt_level = IntProperty(
+        name='SDiv', description='Subdivision level. 1 is the lowest', min=1, max=16, get=_get_level, set=_set_level)
+    bpy.types.WindowManager.native_sculpt_morph = FloatProperty(
+        name='Morph', description='Blend towards the morph target. 100: onto it, negative: away from it',
+        min=-100, max=100, precision=0, subtype='PERCENTAGE', get=_get_morph, set=_set_morph)
 
 
 def unregister():
     del bpy.types.Scene.native_sculpt, bpy.types.Mesh.native_sculpt, bpy.types.Object.native_sculpt_active
+    del bpy.types.Object.native_sculpt_write_level
     del bpy.types.WindowManager.native_sculpt_layers, bpy.types.WindowManager.native_sculpt_layer_index
+    del bpy.types.WindowManager.native_sculpt_level, bpy.types.WindowManager.native_sculpt_morph
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)

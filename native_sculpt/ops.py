@@ -7,7 +7,7 @@ import gpu
 from bpy.props import BoolProperty, EnumProperty, IntProperty
 from gpu_extras.batch import batch_for_shader
 
-from . import session
+from . import meshio, session
 from .engine import EngineError
 from .props import BRUSH_ITEMS
 
@@ -136,7 +136,8 @@ class NS_OT_stroke(bpy.types.Operator):
     def invoke(self, context, event):
         s, st = session.current, context.scene.native_sculpt
         if event.ctrl and event.shift:
-            return {'PASS_THROUGH'}
+            bpy.ops.native_sculpt.gesture('INVOKE_DEFAULT')
+            return {'FINISHED'}
         rg, rd = context.region, context.region_data
         self.eng = s.eng
         self.region_ptr = rg
@@ -152,6 +153,10 @@ class NS_OT_stroke(bpy.types.Operator):
             brush, strength = 'MASK', 1.0
         elif event.shift:
             brush, strength, invert = 'SMOOTH', st.smooth_strength, False
+        if brush == 'MORPH' and not s.morph_here():
+            l = self.eng.info['morph_level']
+            self.report({'WARNING'}, 'Store a morph target first' if l < 0 else f'The morph target belongs to level {l + 1}')
+            return {'CANCELLED'}
         if not self.empty:
             tablet = event.is_tablet
             self.eng.stroke_begin(brush, st.size, strength, invert, st.symmetry_x, st.falloff, st.spacing,
@@ -242,7 +247,7 @@ class NS_OT_divide(NeedsSession, bpy.types.Operator):
             return {'CANCELLED'}
         first = s.eng.info['levels'] == 1
         try:
-            s.eng.divide()
+            s.eng.divide(context.scene.native_sculpt.divide_smooth)
         except EngineError as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
@@ -283,6 +288,97 @@ class NS_OT_delete_higher(NeedsSession, bpy.types.Operator):
         s = session.current
         s.eng.delete_higher()
         s.renderer.drop_level(s.eng.info['levels'])
+        done(s)
+        return {'FINISHED'}
+
+
+class NS_OT_delete_lower(NeedsSession, bpy.types.Operator):
+    bl_idname = 'native_sculpt.delete_lower'
+    bl_label = 'Delete Lower'
+    bl_description = 'Remove the levels below the current one'
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and session.current.eng.info['level'] > 0
+
+    def execute(self, context):
+        s = session.current
+        try:
+            s.delete_lower()
+        except EngineError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        done(s)
+        return {'FINISHED'}
+
+
+class NS_OT_reconstruct(NeedsSession, bpy.types.Operator):
+    bl_idname = 'native_sculpt.reconstruct'
+    bl_label = 'Reconstruct Subdiv'
+    bl_description = 'Find the coarser mesh the lowest level was divided from and add it as the new level 1'
+
+    def execute(self, context):
+        s = session.current
+        try:
+            s.reconstruct()
+        except EngineError as e:
+            self.report({'WARNING'}, f'Cannot reconstruct: {e}')
+            return {'CANCELLED'}
+        done(s)
+        return {'FINISHED'}
+
+
+class NS_OT_cage(NeedsSession, bpy.types.Operator):
+    bl_idname = 'native_sculpt.cage'
+    bl_label = 'Cage'
+    bl_description = ('Recalculate this level so that dividing it leads back to the level above, '
+                      'as before Divide smoothed it. The highest level keeps its shape')
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and session.current.eng.info['level'] < session.current.eng.info['levels'] - 1
+
+    def execute(self, context):
+        session.current.eng.cage()
+        done(session.current)
+        return {'FINISHED'}
+
+
+class NS_OT_morph(NeedsSession, bpy.types.Operator):
+    bl_idname = 'native_sculpt.morph'
+    bl_label = 'Morph Target'
+    op: EnumProperty(items=[
+        ('STORE', 'StoreMT', 'Store the current shape of this level as the morph target'),
+        ('SWITCH', 'Switch', 'Exchange the sculpt and the morph target'),
+        ('DELETE', 'DelMT', 'Delete the morph target'),
+        ('DIFF', 'CreateDiff Mesh', 'Make a closed mesh of everything that differs from the morph target')])
+
+    @classmethod
+    def description(cls, context, p):
+        return next(i.description for i in cls.bl_rna.properties['op'].enum_items if i.identifier == p.op)
+
+    def execute(self, context):
+        s = session.current
+        e = s.eng
+        try:
+            if self.op == 'STORE':
+                e.morph_store()
+            elif self.op == 'DELETE':
+                e.morph_delete()
+            elif self.op == 'SWITCH':
+                e.morph_switch()
+            else:
+                o = meshio.difference_object(e, f'{s.name} Difference')
+                if o is None:
+                    self.report({'WARNING'}, 'The sculpt does not differ from the morph target')
+                    return {'CANCELLED'}
+                context.scene.collection.objects.link(o)
+                o.matrix_world = s.obj.matrix_world
+                o.hide_set(True)  # it would cover the sculpt
+                self.report({'INFO'}, f'Created "{o.name}", hidden in the Outliner')
+        except EngineError as err:
+            self.report({'WARNING'}, str(err))
+            return {'CANCELLED'}
         done(s)
         return {'FINISHED'}
 
@@ -385,10 +481,11 @@ class NativeSculptTool(bpy.types.WorkSpaceTool):
         layout.prop(st, 'size')
         layout.prop(st, 'strength')
         layout.prop(st, 'symmetry_x', toggle=True, text='X')
+        layout.prop(st, 'cut_tool')
 
 
 CLASSES = (NS_OT_start, NS_OT_stop, NS_OT_recover, NS_OT_discard, NS_OT_stroke, NS_OT_undo, NS_OT_redo, NS_OT_divide,
-           NS_OT_level, NS_OT_delete_higher, NS_OT_mask, NS_OT_layer, NS_OT_brush, NS_OT_toggle)
+           NS_OT_level, NS_OT_delete_higher, NS_OT_delete_lower, NS_OT_reconstruct, NS_OT_cage, NS_OT_morph, NS_OT_mask, NS_OT_layer, NS_OT_brush, NS_OT_toggle)
 
 _keys = []
 _cursor = None
@@ -403,7 +500,7 @@ def _key(km, idname, type_, props=None, **mods):
 
 def draw_cursor(xy):
     s, c = session.current, bpy.context
-    if s is None or s.orphan or c.mode != 'OBJECT' or c.region is None or c.region_data is None:
+    if s is None or s.orphan or s.gesture or c.mode != 'OBJECT' or c.region is None or c.region_data is None:
         return
     t = c.workspace.tools.from_space_view3d_mode('OBJECT', create=False)
     if t is None or t.idname != TOOL:
@@ -441,8 +538,8 @@ def register():
         _key(km, 'native_sculpt.radial', 'F', {'prop': 'size'})
         _key(km, 'native_sculpt.radial', 'U', {'prop': 'strength'})
         _key(km, 'native_sculpt.radial', 'F', {'prop': 'strength'}, shift=True)
-        for i, b in enumerate(('CLAY', 'DRAW', 'MOVE', 'INFLATE', 'CREASE', 'SMOOTH', 'MASK')):
-            _key(km, 'native_sculpt.brush', ('ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN')[i], {'brush': b})
+        for i, b in enumerate(('CLAY', 'DRAW', 'MOVE', 'INFLATE', 'CREASE', 'SMOOTH', 'MASK', 'MORPH')):
+            _key(km, 'native_sculpt.brush', ('ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', 'EIGHT')[i], {'brush': b})
     if not bpy.app.background:
         _cursor = bpy.types.WindowManager.draw_cursor_add(draw_cursor, (), 'VIEW_3D', 'WINDOW')
 

@@ -5,7 +5,7 @@ import os
 
 import numpy as np
 
-BRUSHES = ('DRAW', 'CLAY', 'SMOOTH', 'MOVE', 'INFLATE', 'CREASE', 'MASK')
+BRUSHES = ('DRAW', 'CLAY', 'SMOOTH', 'MOVE', 'INFLATE', 'CREASE', 'MASK', 'MORPH')
 FALLOFFS = ('SMOOTH', 'SPHERE', 'SHARP', 'LINEAR')
 
 
@@ -36,27 +36,33 @@ def lib():
             'ns_serialize': (i64, vp, vp), 'ns_deserialize': (vp, vp, i64),
             'ns_info': (None, vp, vp), 'ns_set_undo_limit': (None, vp, i64),
             'ns_chunk_sizes': (None, vp, vp), 'ns_lod_build': (i, vp, i, vp), 'ns_lod_copy': (None, vp), 'ns_lods': (i, vp),
-            'ns_gl_current_vbo': (C.c_uint, i), 'ns_gl_upload': (None, vp, vp, vp, i), 'ns_gl_release': (None,),
+            'ns_gl_draw': (i, vp, vp, vp, f, f, i, vp), 'ns_gl_free': (None,), 'ns_gl_release': (None,),
             'ns_update_draw': (i, vp, vp), 'ns_fill_verts': (None, vp, vp, i, vp, vp),
             'ns_visible': (i, vp, vp, vp, f, f, vp, vp), 'ns_bounds': (None, vp, vp),
             'ns_view': (None, vp, vp, vp, f, f), 'ns_raycast': (i, vp, f, f, vp),
             'ns_radius_at': (f, vp, f, f, f, f),
             'ns_stroke_begin': (i, vp, vp), 'ns_stroke_sample': (i, vp, f, f, f), 'ns_stroke_end': (i, vp, i),
-            'ns_undo': (i, vp), 'ns_redo': (i, vp), 'ns_divide': (i, vp), 'ns_set_level': (i, vp, i),
+            'ns_undo': (i, vp), 'ns_redo': (i, vp), 'ns_divide': (i, vp, i), 'ns_cage': (i, vp), 'ns_delete_lower': (i, vp),
+            'ns_reconstruct': (i, vp), 'ns_reconstruct_map': (None, vp, vp, vp, vp),
+            'ns_morph': (i, vp, i), 'ns_morph_by': (i, vp, f, i),
+            'ns_diff_build': (i, vp, vp), 'ns_diff_copy': (None, vp, vp, vp, vp),
+            'ns_set_level': (i, vp, i),
             'ns_delete_higher': (i, vp), 'ns_mask_op': (i, vp, i),
+            'ns_hide': (i, vp, i, vp, i, i), 'ns_hide_state': (i, vp, vp), 'ns_hide_tris': (i, vp, i, vp),
+            'ns_cut': (i, vp, vp, i, i, i, i), 'ns_delete_hidden': (i, vp, i), 'ns_cut_mix': (i, vp, i, vp),
             'ns_layer_add': (i, vp, C.c_char_p), 'ns_layer_op': (i, vp, i, i, f),
             'ns_layer_rename': (i, vp, i, C.c_char_p), 'ns_layer_get': (i, vp, i, vp, vp, vp, i),
             'ns_get_positions': (None, vp, vp), 'ns_sync_positions': (i64, vp, vp, f),
             'ns_get_base': (None, vp, vp, vp), 'ns_base_sizes': (None, vp, vp), 'ns_has_mask': (i, vp),
             'ns_edge_count': (i64, vp), 'ns_get_topology': (None, vp, vp, vp, vp, vp),
             'ns_corner_attr': (i, vp, vp, i, vp), 'ns_copy': (None, vp, vp, i64), 'ns_hash': (C.c_uint64, vp, i64),
-            'ns_ptr_positions': (vp, vp), 'ns_ptr_normals': (vp, vp), 'ns_ptr_mask': (vp, vp),
+            'ns_ptr_positions': (vp, vp), 'ns_ptr_normals': (vp, vp), 'ns_ptr_mask': (vp, vp), 'ns_test_whole': (None, i),
         }
         for name, (res, *args) in sigs.items():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 1:
+        if d.ns_abi() != 4:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d
@@ -68,6 +74,7 @@ def unload():
     global _lib
     if _lib is None:
         return
+    _lib.ns_gl_release()
     _lib.ns_shutdown()
     handle = _lib._handle
     _lib = None
@@ -83,13 +90,13 @@ class Engine:
     """One sculpt session. Array arguments may be numpy arrays or raw addresses."""
 
     INFO = ('levels', 'level', 'verts', 'faces', 'chunks', 'undo', 'redo', 'layers', 'recording',
-            'active', 'version', 'memory', 'undo_memory', 'corners')
+            'active', 'version', 'memory', 'undo_memory', 'corners', 'stack', 'morph_level', 'hidden')
 
     def __init__(self, handle):
         if not handle:
             raise EngineError(lib().ns_error().decode())
         self.h = handle
-        self._info = np.zeros(16, np.int64)
+        self._info = np.zeros(17, np.int64)
 
     @classmethod
     def create(cls, co, nv, corner_vert, face_off, nf, tris=None, tri_face=None):
@@ -139,6 +146,10 @@ class Engine:
         lib().ns_lod_copy(a.ctypes.data)
         return a, n
 
+    def refresh(self):
+        """Bring normals and bounds up to date without listing what changed."""
+        lib().ns_update_draw(self.h, None)
+
     def update_draw(self, n):
         a = np.empty(n, np.int32)
         return a[:lib().ns_update_draw(self.h, a.ctypes.data)]
@@ -153,8 +164,11 @@ class Engine:
         k = lib().ns_visible(self.h, m.ctypes.data, c.ctypes.data, width, height, a.ctypes.data, b.ctypes.data)
         return a[:k], b[:k]
 
-    def gl_upload(self, chunks, ids):
-        lib().ns_gl_upload(self.h, chunks.ctypes.data, ids.ctypes.data, len(chunks))
+    def gl_draw(self, mvp, cam, width, height, spare=0):
+        """Draw the current level with the bound shader and upload up to `spare` chunks out of view.
+        Returns the number of uploaded chunks, -1 if not possible, and how many are still waiting."""
+        m, c, left = np.array(mvp, np.float32), np.array(cam, np.float32), C.c_int()
+        return lib().ns_gl_draw(self.h, m.ctypes.data, c.ctypes.data, width, height, spare, C.addressof(left)), left.value
 
     def bounds(self):
         a = np.empty(6, np.float32)
@@ -188,8 +202,40 @@ class Engine:
     def redo(self):
         return bool(self._check(lib().ns_redo(self.h)))
 
-    def divide(self):
-        self._check(lib().ns_divide(self.h))
+    def divide(self, smooth=True):
+        self._check(lib().ns_divide(self.h, smooth))
+
+    def cage(self):
+        self._check(lib().ns_cage(self.h))
+
+    def delete_lower(self):
+        self._check(lib().ns_delete_lower(self.h))
+
+    def reconstruct(self):
+        """Add a coarser level below the lowest one, or raise EngineError when there is none."""
+        self._check(lib().ns_reconstruct(self.h))
+
+    def reconstruct_map(self):
+        """Old Blender vertex, corner and face for each one of the reconstructed base mesh."""
+        a = [np.empty(n, np.int32) for n in (self.base_sizes()[k] for k in (0, 2, 1))]
+        lib().ns_reconstruct_map(self.h, *(x.ctypes.data for x in a))
+        return a
+
+    def morph_store(self): self._check(lib().ns_morph(self.h, 0))
+    def morph_delete(self): self._check(lib().ns_morph(self.h, 1))
+    def morph_switch(self): self._check(lib().ns_morph(self.h, 2))
+
+    def morph_by(self, t, tag=0):
+        """Move the surface by t towards the morph target. Calls with the same tag replace each other."""
+        self._check(lib().ns_morph_by(self.h, t, tag))
+
+    def difference_mesh(self):
+        """Points, corner vertices and face sizes of the closed shell between surface and target."""
+        n = np.zeros(3, np.int32)
+        self._check(lib().ns_diff_build(self.h, n.ctypes.data))
+        co, cv, k = np.empty((n[0], 3), np.float32), np.empty(n[1], np.int32), np.empty(n[2], np.int32)
+        lib().ns_diff_copy(self.h, co.ctypes.data, cv.ctypes.data, k.ctypes.data)
+        return co, cv, k
 
     def set_level(self, level):
         return self._check(lib().ns_set_level(self.h, level))
@@ -199,6 +245,52 @@ class Engine:
 
     def mask(self, op):
         self._check(lib().ns_mask_op(self.h, ('CLEAR', 'INVERT', 'FILL').index(op)))
+
+    # ---- hiding. Points are region pixels; two of them make a line that acts on its left side.
+    def _hide(self, op, pts=(), sym=False):
+        a = np.array(pts, np.float32).reshape(-1, 2)
+        return self._check(lib().ns_hide(self.h, op, a.ctypes.data, len(a), sym))
+
+    def hide_shape(self, pts, keep=True, sym=False):
+        """Hide what the outline does not touch, or what lies in it. None when it misses the surface,
+        otherwise whether anything changed."""
+        r = self._hide(0 if keep else 1, pts, sym)
+        return None if r == 2 else bool(r)
+
+    def show_all(self): return self._hide(2) == 1
+    def hide_invert(self): return self._hide(3) == 1
+
+    def hide_click(self, x, y):
+        """Isolate or hide the connected part under a pixel. None when there is no surface."""
+        r = self._hide(4, (x, y))
+        return None if r == 2 else bool(r)
+
+    def hide_state(self, n):
+        """A number that changes with the hidden faces (0: none), and per chunk 0 visible, 1 partly, 2 hidden."""
+        a = np.zeros(n, np.uint8)
+        return lib().ns_hide_state(self.h, a.ctypes.data), a
+
+    def visible_tris(self, chunk):
+        a = np.empty((lib().ns_hide_tris(self.h, chunk, None), 3), np.int32)
+        lib().ns_hide_tris(self.h, chunk, a.ctypes.data)
+        return a
+
+    # ---- cutting. Needs a mesh with a single level.
+    def cut(self, pts, mode='KEEP', sym=False, maps=False):
+        """Keep the inside of the outline, REMOVE it, or SLICE into two closed parts. Returns 0 when nothing
+        was cut off, 1 when done, 2 when part of the cut could not be closed."""
+        a = np.array(pts, np.float32).reshape(-1, 2)
+        return self._check(lib().ns_cut(self.h, a.ctypes.data, len(a), ('KEEP', 'REMOVE', 'SLICE').index(mode), sym, maps))
+
+    def delete_hidden(self, maps=False):
+        return bool(self._check(lib().ns_delete_hidden(self.h, maps)))
+
+    def cut_mix(self, kind):
+        """For vertices (0) or corners (1) between old ones: new index, three old indices or -1, weights."""
+        n = lib().ns_cut_mix(self.h, kind, None)
+        a = np.empty((n, 7), np.int32)
+        lib().ns_cut_mix(self.h, kind, a.ctypes.data)
+        return a[:, 0], a[:, 1:4], a[:, 4:].copy().view(np.float32)
 
     def layer_add(self, name):
         return self._check(lib().ns_layer_add(self.h, name.encode()))

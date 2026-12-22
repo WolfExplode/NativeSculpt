@@ -2,7 +2,8 @@
 import bpy
 
 from . import session
-from .props import BRUSH_ITEMS
+from .gesture import why_not_cut
+from .props import BRUSH_ITEMS, CUT_ITEMS
 
 
 def count(n):
@@ -79,19 +80,82 @@ class NS_PT_levels(NeedsSession, bpy.types.Panel):
 
     def draw(self, context):
         l, i = self.layout, session.current.eng.info
+        top = i['levels'] - 1
         r = l.row(align=True)
         a = r.row(align=True)
         a.enabled = i['level'] > 0
         a.operator('native_sculpt.level', text='', icon='TRIA_LEFT').delta = -1
         a = r.row(align=True)
-        a.alignment = 'CENTER'
-        a.label(text=f"Level {i['level'] + 1} of {i['levels']}")
+        a.enabled = top > 0
+        a.prop(context.window_manager, 'native_sculpt_level', text=f'SDiv (of {top + 1})')
         a = r.row(align=True)
-        a.enabled = i['level'] < i['levels'] - 1
+        a.enabled = i['level'] < top
         a.operator('native_sculpt.level', text='', icon='TRIA_RIGHT').delta = 1
         r = l.row(align=True)
         r.operator('native_sculpt.divide', icon='MOD_SUBSURF')
-        r.operator('native_sculpt.delete_higher')
+        r.prop(context.scene.native_sculpt, 'divide_smooth', toggle=True)
+        c = l.column(align=True)
+        r = c.row(align=True)
+        r.operator('native_sculpt.delete_lower', text='Del Lower')
+        r.operator('native_sculpt.delete_higher', text='Del Higher')
+        r = c.row(align=True)
+        r.operator('native_sculpt.reconstruct')
+        r.operator('native_sculpt.cage')
+        if top > 0 and session.current.obj:
+            o = session.current.obj
+            l.prop(o, 'native_sculpt_write_level')
+            if 0 < o.native_sculpt_write_level <= i['level']:
+                l.label(text=f'Blender mesh stops at level {o.native_sculpt_write_level}', icon='INFO')
+            elif i['verts'] > 5e7:
+                l.label(text='A lower Blender Level saves memory', icon='INFO')
+
+
+class NS_PT_cut(NeedsSession, bpy.types.Panel):
+    bl_label = 'Hide and Cut (Ctrl+Shift)'
+
+    def draw(self, context):
+        l, st, s = self.layout, context.scene.native_sculpt, session.current
+        g = l.grid_flow(columns=2, even_columns=True, align=True, row_major=True)
+        for idn, name, _ in CUT_ITEMS:
+            g.operator('native_sculpt.cut_tool', text=name, depress=st.cut_tool == idn).tool = idn
+        hidden, levels = s.eng.info['hidden'] > 0, s.eng.info['levels']
+        r = l.row(align=True)
+        r.enabled = hidden
+        for op, name in (('SHOW', 'Show All'), ('INVERT', 'Invert')):
+            r.operator('native_sculpt.hide', text=name).op = op
+        a = r.row(align=True)
+        a.enabled = levels == 1
+        a.operator('native_sculpt.hide', text='Del Hidden').op = 'DELETE'
+        if not st.cut_tool.startswith('SELECT') and why_not_cut(s):
+            if levels > 1:
+                l.label(text='Cutting needs a single level', icon='INFO')
+                l.operator('native_sculpt.single_level')
+            else:
+                l.label(text='Show everything before cutting', icon='INFO')
+
+
+class NS_PT_morph(NeedsSession, bpy.types.Panel):
+    bl_label = 'Morph Target'
+
+    def draw(self, context):
+        l, s = self.layout, session.current
+        level, here = s.eng.info['morph_level'], s.morph_here()
+        r = l.row(align=True)
+        r.operator('native_sculpt.morph', text='StoreMT').op = 'STORE'
+        a = r.row(align=True)
+        a.enabled = here
+        a.operator('native_sculpt.morph', text='Switch').op = 'SWITCH'
+        a = r.row(align=True)
+        a.enabled = level >= 0
+        a.operator('native_sculpt.morph', text='DelMT').op = 'DELETE'
+        c = l.column(align=True)
+        c.enabled = here
+        c.prop(context.window_manager, 'native_sculpt_morph', slider=True)
+        c.operator('native_sculpt.morph', text='CreateDiff Mesh').op = 'DIFF'
+        if level < 0:
+            l.label(text='Nothing stored')
+        elif not here:
+            l.label(text=f'Stored on level {level + 1}', icon='INFO')
 
 
 class NS_UL_layers(bpy.types.UIList):
@@ -147,7 +211,7 @@ class NSPreferences(bpy.types.AddonPreferences):
         self.layout.prop(self, 'write_back_minutes')
 
 
-CLASSES = (NS_PT_main, NS_PT_brush, NS_PT_levels, NS_UL_layers, NS_PT_layers, NS_PT_mask, NSPreferences)
+CLASSES = (NS_PT_main, NS_PT_brush, NS_PT_levels, NS_PT_cut, NS_PT_morph, NS_UL_layers, NS_PT_layers, NS_PT_mask, NSPreferences)
 
 
 def register():
