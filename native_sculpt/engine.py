@@ -35,9 +35,10 @@ def lib():
             'ns_create': (vp, vp, i, vp, vp, i, vp, i, vp), 'ns_free': (None, vp),
             'ns_serialize': (i64, vp, vp), 'ns_deserialize': (vp, vp, i64),
             'ns_info': (None, vp, vp), 'ns_set_undo_limit': (None, vp, i64),
-            'ns_chunk_sizes': (None, vp, vp, vp), 'ns_chunk_tris': (None, vp, vp),
+            'ns_chunk_sizes': (None, vp, vp, vp), 'ns_chunk_tris': (None, vp, i, vp), 'ns_lods': (i, vp),
+            'ns_gl_current_vbo': (C.c_uint, i), 'ns_gl_upload': (None, vp, vp, vp, i), 'ns_gl_release': (None,),
             'ns_update_draw': (i, vp, vp), 'ns_fill_verts': (None, vp, vp, i, vp, vp),
-            'ns_visible': (i, vp, vp, vp), 'ns_bounds': (None, vp, vp),
+            'ns_visible': (i, vp, vp, vp, f, f, vp, vp), 'ns_bounds': (None, vp, vp),
             'ns_view': (None, vp, vp, vp, f, f), 'ns_raycast': (i, vp, f, f, vp),
             'ns_radius_at': (f, vp, f, f, f, f),
             'ns_stroke_begin': (i, vp, vp), 'ns_stroke_sample': (i, vp, f, f, f), 'ns_stroke_end': (i, vp, i),
@@ -127,9 +128,12 @@ class Engine:
         lib().ns_chunk_sizes(self.h, v.ctypes.data, t.ctypes.data)
         return v, t
 
-    def chunk_tris(self, total):
+    def lods(self):
+        return lib().ns_lods(self.h)
+
+    def chunk_tris(self, total, lod=0):
         a = np.empty((total, 3), np.int32)
-        lib().ns_chunk_tris(self.h, a.ctypes.data)
+        lib().ns_chunk_tris(self.h, lod, a.ctypes.data)
         return a
 
     def update_draw(self, n):
@@ -139,9 +143,15 @@ class Engine:
     def fill_verts(self, chunks, offsets, out):
         lib().ns_fill_verts(self.h, chunks.ctypes.data, len(chunks), offsets.ctypes.data, out.ctypes.data)
 
-    def visible(self, mvp, n):
-        a = np.empty(n, np.int32)
-        return a[:lib().ns_visible(self.h, mvp.ctypes.data, a.ctypes.data)]
+    def visible(self, mvp, cam, width, height, n):
+        """Indices of chunks to draw, and the level of detail for each."""
+        a, b = np.empty(n, np.int32), np.empty(n, np.int32)
+        m, c = np.array(mvp, np.float32), np.array(cam, np.float32)
+        k = lib().ns_visible(self.h, m.ctypes.data, c.ctypes.data, width, height, a.ctypes.data, b.ctypes.data)
+        return a[:k], b[:k]
+
+    def gl_upload(self, chunks, ids):
+        lib().ns_gl_upload(self.h, chunks.ctypes.data, ids.ctypes.data, len(chunks))
 
     def bounds(self):
         a = np.empty(6, np.float32)

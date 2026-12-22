@@ -196,8 +196,7 @@ def end(recover=False):
     s.flush()
     s.show()
     current = None
-    s.renderer.batches = []
-    s.renderer.index = {}
+    s.renderer.free()
     s.eng.free()
     sync_layers()
     redraw()
@@ -264,7 +263,8 @@ def on_draw():
     s.world = o.matrix_world.copy()
     r = ctx.region_data
     try:
-        s.renderer.draw(r.perspective_matrix, r.view_matrix, s.world, ctx.scene.native_sculpt.color)
+        s.renderer.draw(r.perspective_matrix, r.view_matrix, s.world, ctx.scene.native_sculpt.color,
+                        (ctx.region.width, ctx.region.height))
     except Exception:
         traceback.print_exc()
 
@@ -331,7 +331,7 @@ def on_load_pre(*_):
     global current
     if current:
         s, current = current, None
-        s.renderer.batches, s.renderer.index = [], {}
+        s.renderer.free()
         s.eng.free()
 
 

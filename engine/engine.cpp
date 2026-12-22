@@ -1,6 +1,7 @@
 // NativeSculpt - GPL-3.0-or-later
 // Sculpt session: levels, strokes, layers, undo, serialization and the C ABI.
 #include "mesh.h"
+#include "gl.h"
 #include <cstdio>
 #include <deque>
 #include <unordered_map>
@@ -411,6 +412,10 @@ struct Session {
       splitAll(0, lv[0]->nc, mul, bounds);
     }
     B.buildChunks(bounds);
+    // Faces come in sibling groups of 4 (and 16), so groups can be drawn as their parent quad.
+    if (A.quads) B.lods = childLevel >= 2 && lv[childLevel - 2]->quads ? 3 : 2;
+    for (int d = 4, k = 2; k <= 3; d *= 4, k++)
+      for (auto &c : B.ch) if (c.f0 % d || c.f1 % d) B.lods = std::min(B.lods, k - 1);
     B.P.alloc(nv);
     B.D.zalloc(nv);
     B.M.zalloc(nv);
@@ -1152,7 +1157,7 @@ struct Session {
   }
   void refresh(const std::vector<int> &cs) {
     Level &B = L();
-    pfor((int)cs.size(), 1, [&](int i) { B.faceNormals(B.ch[cs[i]].f0, B.ch[cs[i]].f1); });
+    pfor((int)cs.size(), 1, [&](int i) { B.faceNormals(B.ch[cs[i]].f0, B.ch[cs[i]].f1); B.chunkCone(cs[i]); });
     pfor((int)cs.size(), 1, [&](int i) { B.vertexNormals(B.ch[cs[i]].v0, B.ch[cs[i]].v1); B.chunkBounds(cs[i]); });
   }
 
@@ -1507,12 +1512,15 @@ API void ns_chunk_sizes(void *h, int *nvert, int *ntri) {
     ntri[i] = B.ch[i].ntri;
   }
 }
-// Index buffers of all chunks, concatenated in chunk order.
-API void ns_chunk_tris(void *h, int *out) {
+API int ns_lods(void *h) { return S(h).L().lods; }
+// Index buffers of all chunks, concatenated in chunk order. Each lod step quarters the triangles
+// by drawing sibling faces as their parent quad, with the same vertex buffer.
+API void ns_chunk_tris(void *h, int lod, int *out) {
   Session &s = S(h);
   Level &B = s.L();
+  int d = 1 << (2 * lod);
   std::vector<size_t> off(B.ch.size() + 1, 0);
-  for (size_t i = 0; i < B.ch.size(); i++) off[i + 1] = off[i] + (size_t)B.ch[i].ntri * 3;
+  for (size_t i = 0; i < B.ch.size(); i++) off[i + 1] = off[i] + (size_t)B.ch[i].ntri / d * 3;
   pfor((int)B.ch.size(), 1, [&](int i) {
     Chunk &c = B.ch[i];
     int *o = out + off[i], own = c.v1 - c.v0;
@@ -1520,8 +1528,15 @@ API void ns_chunk_tris(void *h, int *out) {
       if (v >= c.v0) return v - c.v0;
       return own + (int)(std::lower_bound(c.foreign.begin(), c.foreign.end(), v) - c.foreign.begin());
     };
-    for (int f = c.f0; f < c.f1; f++)
-      Session::forTris(B, f, [&](int a, int b, int d) { *o++ = loc(a); *o++ = loc(b); *o++ = loc(d); });
+    auto put = [&](int a, int b, int e) { *o++ = loc(a); *o++ = loc(b); *o++ = loc(e); };
+    if (!lod) for (int f = c.f0; f < c.f1; f++) Session::forTris(B, f, put);
+    else
+      for (int f = c.f0; f < c.f1; f += d) {
+        int q[4];
+        for (int k = 0; k < 4; k++) q[k] = B.fv[(size_t)(f + k * (d / 4)) * 4];
+        put(q[0], q[1], q[2]);
+        put(q[0], q[2], q[3]);
+      }
   });
 }
 API int ns_update_draw(void *h, int *out) { return S(h).updateDraw(out); }
@@ -1542,37 +1557,64 @@ static inline float packAttr(V3 n, float m) {
   std::memcpy(&f, &bits, 4);
   return f;
 }
+static void fillChunk(const Level &B, int ci, float *o) {
+  const Chunk &c = B.ch[ci];
+  // Written strictly in order: the target may be write-combined memory.
+  auto put = [&](int v) {
+    V3 p = B.P[v];
+    _mm_storeu_ps(o, _mm_set_ps(packAttr(B.N[v], B.M[v]), p.z, p.y, p.x));
+    o += 4;
+  };
+  for (int v = c.v0; v < c.v1; v++) put(v);
+  for (int v : c.foreign) put(v);
+}
 // Vertex data (xyz + packed normal/mask) of the listed chunks. off: start vertex of each in out.
 API void ns_fill_verts(void *h, const int *list, int n, const int64_t *off, float *out) {
   Level &B = S(h).L();
-  pfor(n, 1, [&](int i) {
-    Chunk &c = B.ch[list[i]];
-    float *o = out + off[i] * 4;
-    auto put = [&](int v) {
-      V3 p = B.P[v];
-      o[0] = p.x; o[1] = p.y; o[2] = p.z;
-      o[3] = packAttr(B.N[v], B.M[v]);
-      o += 4;
-    };
-    for (int v = c.v0; v < c.v1; v++) put(v);
-    for (int v : c.foreign) put(v);
-  });
+  pfor(n, 1, [&](int i) { fillChunk(B, list[i], out + off[i] * 4); });
 }
-// Chunks inside the view frustum. m: row-major object-to-clip.
-API int ns_visible(void *h, const float *m, int *out) {
+static GLUpload g_gl;
+API unsigned ns_gl_current_vbo(int bytes) { return g_gl.currentVbo(bytes); }
+API void ns_gl_release() { g_gl.release(); }
+API void ns_gl_upload(void *h, const int *list, const unsigned *ids, int n) {
+  Level &B = S(h).L();
+  std::vector<int> bytes(n);
+  for (int i = 0; i < n; i++) bytes[i] = (B.ch[list[i]].v1 - B.ch[list[i]].v0 + (int)B.ch[list[i]].foreign.size()) * 16;
+  g_gl.upload(n, ids, bytes.data(), [&](int i, float *o) { fillChunk(B, list[i], o); });
+}
+// Chunks that can be seen, with the coarsest index buffer whose triangles stay near pixel size.
+// m: row-major object-to-clip. cam: camera (w=1) or towards-camera direction (w=0), object space.
+API int ns_visible(void *h, const float *m, const float *cam, float W, float H, int *out, int *lod) {
   Level &B = S(h).L();
   int n = 0;
+  float unit = std::max(len({m[0], m[1], m[2]}) * W, len({m[4], m[5], m[6]}) * H) * 0.5f;
+  V3 eye{cam[0], cam[1], cam[2]};
   for (int i = 0; i < (int)B.ch.size(); i++) {
     Chunk &c = B.ch[i];
     bool in = true;
+    const float *w = m + 12;
     for (int p = 0; p < 4 && in; p++) {
-      const float *r = m + (p >> 1) * 4, *w = m + 12;
+      const float *r = m + (p >> 1) * 4;
       float s = p & 1 ? -1.0f : 1.0f;
       float a = w[0] + s * r[0], b = w[1] + s * r[1], d = w[2] + s * r[2], e = w[3] + s * r[3];
       float q = a * (a > 0 ? c.hi.x : c.lo.x) + b * (b > 0 ? c.hi.y : c.lo.y) + d * (d > 0 ? c.hi.z : c.lo.z) + e;
       in = q >= 0;
     }
-    if (in) out[n++] = i;
+    if (!in) continue;
+    V3 ctr = (c.lo + c.hi) * 0.5f;
+    float rad = len(c.hi - c.lo) * 0.5f;
+    // On a closed surface a chunk facing away is always hidden behind another part.
+    if (B.closed && c.cutoff < 1) {
+      if (cam[3] != 0) {
+        V3 d = ctr - eye;
+        if (dot(d, c.axis) >= c.cutoff * len(d) + rad) continue;
+      } else if (dot(eye, c.axis) <= -c.cutoff) continue;
+    }
+    float wn = w[0] * ctr.x + w[1] * ctr.y + w[2] * ctr.z + w[3] - rad * len({w[0], w[1], w[2]});
+    float px = wn > 1e-6f ? c.edge * unit / wn : 1e9f;
+    int l = px < 0.35f ? 2 : px < 0.7f ? 1 : 0;
+    out[n] = i;
+    lod[n++] = std::min(l, B.lods - 1);
   }
   return n;
 }

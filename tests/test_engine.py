@@ -145,6 +145,27 @@ def test_draw_chunks_cover_mesh():
     assert np.isfinite(buf[:, 3]).all()
 
 
+def test_lods_and_culling():
+    e = fresh(5); n = e.info['chunks']; assert e.lods() == 3
+    v, t = e.chunk_sizes(); off = np.concatenate([[0], np.cumsum(v)]).astype(np.int64)
+    buf = np.empty((off[-1], 4), np.float32); e.fill_verts(np.arange(n, dtype=np.int32), off, buf)
+    for lod in (1, 2):
+        k = t // 4 ** lod; tr = e.chunk_tris(k.sum(), lod); a = 0; to = np.concatenate([[0], np.cumsum(k)])
+        for c in range(n):
+            p = buf[off[c]:off[c + 1], :3][tr[to[c]:to[c + 1]]].astype(float)
+            x = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]); a += np.linalg.norm(x, axis=1).sum() / 2
+            assert ((x * p.mean(1)).sum(1) > 0).all()
+        r = np.linalg.norm(e.positions(), axis=1).mean(); assert abs(a / (4 * np.pi * r * r) - 1) < .02
+    vis, _ = e.visible(MVP, (0, 0, 1, 0), 600, 600, n)
+    own = [False] * n
+    # Every chunk with a face towards the viewer must be kept.
+    i = e.info; tr = e.chunk_tris(t.sum()); to = np.concatenate([[0], np.cumsum(t)])
+    for c in range(n):
+        p = buf[off[c]:off[c + 1], :3][tr[to[c]:to[c + 1]]].astype(float)
+        if (np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])[:, 2] > 0).any(): assert c in vis
+    assert len(vis) < n * .75
+
+
 def test_every_brush_changes_and_undoes():
     for b in ('DRAW', 'CLAY', 'MOVE', 'INFLATE', 'CREASE', 'SMOOTH'):
         e = fresh(3)

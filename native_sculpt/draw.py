@@ -3,6 +3,8 @@
 import gpu
 import numpy as np
 
+from .engine import lib
+
 _shader = None
 _format = None
 
@@ -62,76 +64,108 @@ def shader():
     return _shader
 
 
-class Renderer:
-    """GPU buffers of a session. Index buffers are kept per level, vertex buffers per chunk."""
+class LevelBuffers:
+    """GPU data of one subdivision level: a vertex buffer per chunk, index buffers per detail."""
 
     def __init__(self, eng):
+        self.counts, nt = eng.chunk_sizes()
+        n = len(nt)
+        self.index = []
+        for lod in range(eng.lods()):
+            k = nt // 4 ** lod
+            tris = eng.chunk_tris(int(k.sum()), lod)
+            off = np.concatenate([[0], np.cumsum(k)]).tolist()
+            self.index.append([gpu.types.GPUIndexBuf(type='TRIS', seq=tris[off[i]:off[i + 1]]) for i in range(n)])
+        self.batches = [[None] * n for _ in self.index]
+        self.created = np.zeros(n, bool)
+        self.pending = np.ones(n, bool)      # vertices changed since the last upload
+        self.ids = np.zeros(n, np.uint32)    # OpenGL buffer names, once known
+
+
+class Renderer:
+    def __init__(self, eng):
         self.eng = eng
-        self.index = {}   # level -> (token, index buffers, vertex counts)
-        self.level = None
-        self.batches = []
+        self.levels = {}
         self.stage = np.empty((0, 4), np.float32)
         self.uploaded = 0
+        self.in_place = gpu.platform.backend_type_get() == 'OPENGL'
+        self.warm = None
+        if gpu.platform.backend_type_get() == 'VULKAN':
+            self.warm = gpu.types.GPUOffScreen(4, 4)
+
+    def free(self):
+        self.levels = {}
+        self.warm = None
 
     def drop_level(self, level):
         """Forget cached topology, after levels were deleted or created again."""
-        for k in [k for k in self.index if k >= level]:
-            del self.index[k]
-        self.level = None
-
-    def _set_level(self, level):
-        if level not in self.index:
-            nv, nt = self.eng.chunk_sizes()
-            tris = self.eng.chunk_tris(int(nt.sum()))
-            off = np.concatenate([[0], np.cumsum(nt)]).tolist()
-            ibos = [gpu.types.GPUIndexBuf(type='TRIS', seq=tris[off[i]:off[i + 1]]) for i in range(len(nt))]
-            self.index[level] = (ibos, nv)
-        self.level = level
-        self.batches = [None] * len(self.index[level][1])
+        for k in [k for k in self.levels if k >= level]:
+            del self.levels[k]
 
     def update(self):
-        """Bring normals and vertex buffers up to date. Returns number of uploaded chunks."""
+        """Bring normals and bounds up to date and note which chunks need an upload."""
         shader()
         info = self.eng.info
-        level, n = info['level'], info['chunks']
-        if self.level != level or len(self.batches) != n:
-            self._set_level(level)
-            self.eng.update_draw(n)
-            chunks = np.arange(n, dtype=np.int32)
-        else:
-            chunks = self.eng.update_draw(n)
+        b = self.levels.get(info['level'])
+        if b is None or len(b.counts) != info['chunks']:
+            b = self.levels[info['level']] = LevelBuffers(self.eng)
+        b.pending[self.eng.update_draw(info['chunks'])] = True
+        return b
+
+    def upload(self, b, chunks):
         self.uploaded = len(chunks)
-        if not len(chunks):
-            return 0
-        ibos, counts = self.index[level]
-        batches, stage_max = self.batches, 1 << 20
-        cnt = counts[chunks]
+        if self.in_place:
+            known = b.ids[chunks] != 0
+            ready = chunks[known]
+            if len(ready):
+                self.eng.gl_upload(ready, b.ids[ready])
+            chunks = chunks[~known]
+        if len(chunks):
+            self.create(b, chunks)
+
+    def create(self, b, chunks):
+        cnt = b.counts[chunks]
         cum = np.concatenate([[0], np.cumsum(cnt)]).astype(np.int64)
-        a = 0
-        VBO, Batch, fmt = gpu.types.GPUVertBuf, gpu.types.GPUBatch, _format
+        VBO, Batch, a = gpu.types.GPUVertBuf, gpu.types.GPUBatch, 0
         while a < len(chunks):
-            b = max(a + 1, int(np.searchsorted(cum, cum[a] + stage_max, 'right')) - 1)
-            total = int(cum[b] - cum[a])
+            e = max(a + 1, int(np.searchsorted(cum, cum[a] + (1 << 20), 'right')) - 1)
+            total = int(cum[e] - cum[a])
             if len(self.stage) < total:
                 self.stage = np.empty((total, 4), np.float32)
-            off = (cum[a:b] - cum[a]).copy()
-            part = chunks[a:b].copy()
-            self.eng.fill_verts(part, off, self.stage)
-            stage = self.stage
-            for c, o, k in zip(part.tolist(), off.tolist(), cnt[a:b].tolist()):
-                vbo = VBO(fmt, k)
+            off, stage = cum[a:e] - cum[a], self.stage
+            self.eng.fill_verts(chunks[a:e].copy(), off, stage)
+            for c, o, k in zip(chunks[a:e].tolist(), off.tolist(), cnt[a:e].tolist()):
+                vbo = VBO(_format, k)
                 vbo.attr_fill('data', stage[o:o + k])
-                batches[c] = Batch(type='TRIS', buf=vbo, elem=ibos[c])
-            a = b
-        return len(chunks)
+                for ix, ba in zip(b.index, b.batches):
+                    ba[c] = Batch(type='TRIS', buf=vbo, elem=ix[c])
+            a = e
+        b.created[chunks] = True
+        b.ids[chunks] = 0
+        if self.warm:
+            # Vulkan uploads on first use, which would interrupt the viewport's render pass once
+            # per buffer. Use them in a tiny pass first.
+            sh = shader()
+            with self.warm.bind():
+                sh.bind()
+                for c in chunks.tolist():
+                    b.batches[-1][c].draw(sh)
 
-    def draw(self, persp, view, world, color):
-        """persp, view: Blender matrices of the region. world: object matrix."""
-        self.update()
+    def draw(self, persp, view, world, color, size):
+        """persp, view: Blender matrices of the region. world: object matrix. size: region pixels."""
+        b = self.update()
         sh = shader()
         mvp = persp @ world
         nm = (view.to_3x3() @ world.to_3x3().inverted_safe().transposed())
-        vis = self.eng.visible(np.array(mvp, np.float32), len(self.batches))
+        inv = (view @ world).inverted_safe()
+        cam = (*inv.translation, 1.0) if persp[3][:3] != (0.0, 0.0, 0.0) else (*inv.to_3x3().col[2].normalized(), 0.0)
+        vis, lod = self.eng.visible(mvp, cam, *size, len(b.counts))
+        need = vis[b.pending[vis]]
+        if len(need):
+            self.upload(b, need)
+            b.pending[need] = False
+        else:
+            self.uploaded = 0
         gpu.state.depth_test_set('LESS_EQUAL')
         gpu.state.depth_mask_set(True)
         gpu.state.face_culling_set('NONE')
@@ -141,8 +175,20 @@ class Renderer:
         for i in range(3):
             sh.uniform_float(f'row{i}', (*nm[i], 0.0))
         sh.uniform_float('color', (*color, 1.0))
-        b = self.batches
-        for c in vis.tolist():
-            b[c].draw(sh)
+        ba = b.batches
+        new = self.in_place and (b.ids[vis] == 0).any()
+        if not new:
+            for c, l in zip(vis.tolist(), lod.tolist()):
+                ba[l][c].draw(sh)
+        else:
+            query, ids, counts = lib().ns_gl_current_vbo, b.ids, b.counts
+            for c, l in zip(vis.tolist(), lod.tolist()):
+                ba[l][c].draw(sh)
+                if not ids[c]:
+                    ids[c] = query(int(counts[c]) * 16)
+            if len(set(ids[vis].tolist())) != len(vis):
+                # Unexpected driver answer: fall back to creating buffers.
+                self.in_place = False
+                ids[:] = 0
         gpu.state.depth_mask_set(False)
         gpu.state.depth_test_set('NONE')

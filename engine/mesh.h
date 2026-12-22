@@ -18,6 +18,9 @@ struct Chunk {
   int ntri = 0;
   std::vector<int> foreign;  // drawn vertices owned by earlier chunks
   V3 lo{}, hi{};             // bounds of all drawn vertices
+  V3 axis{0, 0, 1};          // cone containing all face normals
+  float cutoff = 1;          // sine of its half angle, 1 when wider than a hemisphere
+  float edge = 0;            // mean face width
 };
 
 struct Level {
@@ -43,6 +46,8 @@ struct Level {
   std::vector<uint8_t> draw;    // needs normals + upload
   std::vector<uint8_t> dirtyD;  // D no longer matches P
   float edgeLen = 0;
+  bool closed = false;
+  int lods = 1;  // coarser index buffers available: 1, 2 or 3
 
   bool stale = false;      // P must be rebuilt from the level below
   bool touched = false;    // P changed since it was last in sync with the level below
@@ -209,6 +214,11 @@ struct Level {
       c.foreign.erase(std::unique(c.foreign.begin(), c.foreign.end()), c.foreign.end());
     });
     draw.assign(n, 1);
+    std::atomic<bool> open{false};
+    pblocks(nv, 65536, [&](int64_t a, int64_t b) {
+      for (int64_t v = a; v < b; v++) if (vfo[v + 1] - vfo[v] != vno[v + 1] - vno[v]) { open = true; return; }
+    });
+    closed = !open;
     dirtyD.assign(n, 0);
   }
 
@@ -249,10 +259,24 @@ struct Level {
     c.lo = lo;
     c.hi = hi;
   }
+  void chunkCone(int i) {
+    Chunk &c = ch[i];
+    V3 s{0, 0, 0};
+    float area = 0, mn = 1;
+    for (int f = c.f0; f < c.f1; f++) s += FN[f];
+    c.axis = norm(s);
+    for (int f = c.f0; f < c.f1; f++) {
+      float l = len(FN[f]);
+      area += l;
+      if (l > 0) mn = std::min(mn, dot(FN[f], c.axis) / l);
+    }
+    c.cutoff = mn <= 0.05f ? 1.0f : std::sqrt(1 - mn * mn);
+    c.edge = std::sqrt(0.5f * area / std::max(1, c.f1 - c.f0));
+  }
   void allNormals() {
     if (N.empty()) { N.alloc(nv); FN.alloc(nf); }
     int n = (int)ch.size();
-    pfor(n, 1, [&](int i) { faceNormals(ch[i].f0, ch[i].f1); });
+    pfor(n, 1, [&](int i) { faceNormals(ch[i].f0, ch[i].f1); chunkCone(i); });
     pfor(n, 1, [&](int i) { vertexNormals(ch[i].v0, ch[i].v1); chunkBounds(i); });
   }
   void measureEdge() {
