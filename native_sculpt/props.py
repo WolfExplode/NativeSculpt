@@ -14,6 +14,12 @@ BRUSH_ITEMS = [
     ('CREASE', 'Crease', 'Cut a sharp line and pinch it (DamStandard)'),
     ('MASK', 'Mask', 'Protect areas from sculpting'),
     ('MORPH', 'Morph', 'Paint the stored morph target back. Alt pushes away from it'),
+    ('BUILDUP', 'Clay Buildup', 'Pile up clay with a hard edge (ClayBuildup)'),
+    ('FLATTEN', 'Flatten', 'Press the surface onto a plane (hPolish)'),
+    ('TRIM', 'Trim Dynamic', 'Shave off what stands out. Alt fills what lies deeper'),
+    ('PINCH', 'Pinch', 'Pull points together. Alt spreads them'),
+    ('HOOK', 'Snake Hook', 'Pull out horns and strands'),
+    ('LAYER', 'Layer', 'Raise by one even height per stroke'),
 ]
 
 CUT_ITEMS = [
@@ -25,14 +31,41 @@ CUT_ITEMS = [
     ('TRIM_LASSO', 'Trim Lasso', 'Keep only the inside of a lasso. Alt cuts the inside away'),
 ]
 
+MASK_ITEMS = [
+    ('BRUSH', 'Brush', 'Ctrl+drag on the sculpt paints the mask'),
+    ('RECT', 'Rect', 'Ctrl+drag masks what lies in a rectangle'),
+    ('LASSO', 'Lasso', 'Ctrl+drag masks what lies in a lasso'),
+]
+
+
+def _alpha_ok(self, image):
+    return image.type != 'RENDER_RESULT'
+
 
 class NSSettings(bpy.types.PropertyGroup):
     brush: EnumProperty(name='Brush', items=BRUSH_ITEMS, default='CLAY')
     size: IntProperty(name='Size', description='Brush radius in pixels', default=60, min=1, max=2000, soft_max=500,
                       subtype='PIXEL')
     strength: FloatProperty(name='Strength', default=0.5, min=0, max=1, subtype='FACTOR')
-    smooth_strength: FloatProperty(name='Shift Smooth', description='Strength of smoothing while holding Shift',
+    shift_brush: EnumProperty(name='Shift Brush', items=[b for b in BRUSH_ITEMS if b[0] != 'MASK'], default='SMOOTH',
+                              description='Brush used while holding Shift. Shift+click a brush to choose it')
+    smooth_strength: FloatProperty(name='Shift Strength', description='Strength of the brush used while holding Shift',
                                    default=0.7, min=0, max=1, subtype='FACTOR')
+    shift_size: IntProperty(name='Shift Size', description='Size of the Shift brush, also Shift+wheel. 0: same as the brush',
+                            default=0, min=0, max=2000, soft_max=500, subtype='PIXEL')
+    mask_size: IntProperty(name='Mask Size', description='Size of the mask brush, also Ctrl+wheel and Ctrl+right drag. '
+                           '0: same as the brush', default=0, min=0, max=2000, soft_max=500, subtype='PIXEL')
+    mask_tool: EnumProperty(name='Ctrl', description='What Ctrl+drag does on the sculpt. On empty space it is always a shape',
+                            items=MASK_ITEMS)
+    lazy: IntProperty(name='Lazy Mouse', description='Length of the string the brush is pulled by, for steady lines. 0: off',
+                      default=0, min=0, max=500, soft_max=150, subtype='PIXEL')
+    alpha: PointerProperty(type=bpy.types.Image, name='Alpha', poll=_alpha_ok,
+                           description='Gray image that shapes Draw, Clay, Clay Buildup, Inflate and Layer')
+    show_groups: BoolProperty(name='Show Polygroups', description='Color the polygroups', default=True)
+    silhouette: BoolProperty(name='Silhouette', description='Show the outline of the sculpt in a corner')
+    silhouette_size: IntProperty(name='Size', default=25, min=10, max=50, subtype='PERCENTAGE')
+    silhouette_corner: EnumProperty(name='Corner', default='BL', items=[
+        ('BL', 'Bottom Left', ''), ('BR', 'Bottom Right', ''), ('TL', 'Top Left', ''), ('TR', 'Top Right', '')])
     falloff: EnumProperty(name='Falloff', default='SMOOTH', items=[
         ('SMOOTH', 'Smooth', ''), ('SPHERE', 'Sphere', ''), ('SHARP', 'Sharp', ''), ('LINEAR', 'Linear', '')])
     spacing: FloatProperty(name='Spacing', description='Distance between dabs relative to brush diameter',

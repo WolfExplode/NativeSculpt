@@ -175,6 +175,28 @@ write back, new topology          2011      6959
 
 Cutting at 100M was not measured. `bench_viewport.py` at 10M still meets every target.
 
+## Version 0.6: polygroups, mask tools, new brushes
+
+Sculpting speed is the same as in 0.5. Both were run in turn on a PC where other programs kept the graphics card
+at 99%, so these times are higher than those above and only comparable with each other. Median / p95 / worst, ms:
+
+```
+                                   0.5.0                    0.6.0
+all stroke frames, 10M (run 1)     4.68 /  6.87 / 10.53     4.73 /  6.95 / 11.48
+all stroke frames, 10M (run 2)     4.70 /  6.84 / 10.88     3.80 /  6.00 /  9.73
+all stroke frames, 41M             6.77 /  9.01 / 13.36     6.80 /  9.07 / 12.29
+all stroke frames, 100M            8.78 / 11.30 / 15.54     8.74 / 11.32 / 16.64
+```
+
+Targets still missed, as in 0.5: strength of a layer on the whole mesh (152 ms at 41M, 426 ms at 100M), and the first
+change to a lower level after an edit of the whole surface (0.8 s and 2.5 s).
+
+`python tests/bench_tools.py 64 6`, engine only at 100M, ms: mask rectangle 147, grow 234, blur 278, group from mask
+113, auto groups 710, isolate a polygroup 25. The new brushes take 1.1 to 1.5 per frame, 4.6 at worst.
+
+Isolating took 1423 ms at first: every face wrote to one shared flag, so all threads waited for each other. Hiding had
+the same fault since 0.5; the times listed for version 0.5 were measured with it.
+
 ## Against Blender's own Draw brush
 
 Same mesh, mouse path, radius, strength and spacing setting, driven by the same simulated mouse
@@ -233,3 +255,48 @@ lost while its Vulkan backend allocates memory for them:
 5. 5 MB buffer cycled per redraw, 3 kept: 2.8 ms, spikes to 120 ms. With 12 kept: fewer spikes (used now).
 6. Larger (19 MB, 38 MB) buffers: 65-110 ms every frame.
 7. Growing the memory pool once at session start, 5 variants: spikes stay.
+
+## Version 0.6.1: compared with ZBrush 2024.0.2
+
+Same PC, a sphere with 23.6M faces. ZBrush was timed from a ZScript (its clock has steps of about 1 ms),
+NativeSculpt with `sh scripts/blender.sh tests/bench_like_zbrush.py` (`-- n=62` for 94M). Times in ms, including
+drawing the result. A stroke is 80 mouse positions; ours redraws the whole Blender window after each one, `engine` is
+the calculation alone. Other programs kept the graphics card at about 99% during our runs, so the drawn times
+are higher than on a quiet PC.
+
+```
+                                 ZBrush 23.6M    0.6.1 23.6M   engine      0.6.1 94M   engine
+Standard stroke, small              143 - 220            256       38            353       56
+Standard stroke, large              347 - 425            273       33            338       98
+Clay Buildup stroke, small          300 - 419            248       28            177       46
+Clay Buildup stroke, large        1235 - 2001            261       26            190       58
+layer strength, whole mesh         621 - 1234            129                     319
+morph switch and slider             729 - 817        71 - 80               233 - 294
+level down after a whole edit             634      458 - 550                    1403
+level down again                          750              4                       4
+level up, to the top              1713 - 2231         5 - 30                  4 - 82
+mask everything                           234             30                     107
+mask invert                                88             57                     152
+groups, one per part                      733            488                    1211
+divide to the top level            732 - 1475    838 - 1101                    3092
+move or inflate the whole mesh      820 - 918      124 - 206               377 - 656
+```
+
+Limits of the comparison: a scripted ZBrush stroke may not redraw after every point. `level down after a whole
+edit` includes about 250 ms at 23.6M for the first time a level is drawn; later ones take 110 to 240 ms. ZBrush at 94M was only
+tried roughly, in a smaller document: Standard about 80 small and 218 large, Clay Buildup 246 - 511 small and
+1723 - 1888 large, divide to the top 2754.
+
+What changed since 0.6.0, engine only, 94M:
+
+```
+                                              0.6.0        0.6.1
+one small dab                               1.11 ms      0.25 ms
+finding the surface under the pointer       0.48 ms      0.06 ms
+ending a whole-mesh stroke, repeated        3819 ms        37 ms
+ending a whole-mesh stroke in a layer       9901 ms       196 ms
+triangles drawn, whole sphere in view         9.4M         7.0M
+```
+
+Undo steps and layers now keep their blocks in slabs that are used again: Windows took seconds to take back tens of
+thousands of blocks. Up to 2 GB of emptied slabs stay reserved until the session ends.

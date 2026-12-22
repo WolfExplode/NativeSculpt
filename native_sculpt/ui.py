@@ -61,17 +61,22 @@ class NS_PT_brush(NeedsSession, bpy.types.Panel):
         l, st = self.layout, context.scene.native_sculpt
         g = l.grid_flow(columns=2, even_columns=True, align=True)
         for idn, name, _ in BRUSH_ITEMS:
-            g.operator('native_sculpt.brush', text=name, depress=st.brush == idn).brush = idn
+            g.operator('native_sculpt.brush', text=name, depress=st.brush == idn,
+                       icon='EVENT_SHIFT' if st.shift_brush == idn else 'NONE').brush = idn
         c = l.column(align=True)
         c.prop(st, 'size', slider=True)
         c.prop(st, 'strength', slider=True)
-        c.prop(st, 'smooth_strength', slider=True)
         c.prop(st, 'spacing', slider=True)
+        c.prop(st, 'lazy', slider=True)
+        c = l.column(align=True)
+        c.prop(st, 'smooth_strength', slider=True)
+        c.prop(st, 'shift_size', slider=True)
         l.prop(st, 'falloff')
         r = l.row(align=True)
         r.prop(st, 'pressure_size', text='Size', toggle=True, icon='STYLUS_PRESSURE')
         r.prop(st, 'pressure_strength', text='Strength', toggle=True, icon='STYLUS_PRESSURE')
         l.prop(st, 'symmetry_x', toggle=True, icon='MOD_MIRROR')
+        l.template_ID(st, 'alpha', open='image.open', text='Alpha')
         l.prop(st, 'color')
 
 
@@ -196,9 +201,44 @@ class NS_PT_mask(NeedsSession, bpy.types.Panel):
     bl_label = 'Mask'
 
     def draw(self, context):
-        r = self.layout.row(align=True)
-        for op in ('CLEAR', 'INVERT', 'FILL'):
-            r.operator('native_sculpt.mask', text=op.title()).op = op
+        l, st = self.layout, context.scene.native_sculpt
+        l.row(align=True).prop(st, 'mask_tool', expand=True)
+        l.prop(st, 'mask_size', slider=True)
+        c = l.column(align=True)
+        for ops in (('CLEAR', 'INVERT', 'FILL'), ('GROW', 'SHRINK'), ('BLUR', 'SHARPEN')):
+            r = c.row(align=True)
+            for op in ops:
+                r.operator('native_sculpt.mask', text=op.title()).op = op
+
+
+class NS_PT_groups(NeedsSession, bpy.types.Panel):
+    bl_label = 'Polygroups'
+
+    def draw(self, context):
+        l, i = self.layout, session.current.eng.info
+        r = l.row(align=True)
+        r.operator('native_sculpt.group', text='Group').op = 'NEW'
+        r.operator('native_sculpt.group', text='Auto Groups').op = 'PARTS'
+        r = l.row(align=True)
+        r.enabled = i['grouped'] > 0
+        r.prop(context.scene.native_sculpt, 'show_groups', text='Show', toggle=True)
+        r.operator('native_sculpt.group', text='Remove').op = 'CLEAR'
+        if i['grouped'] and not session.current.renderer.native:
+            l.label(text='Colors need the OpenGL backend', icon='INFO')
+
+
+class NS_PT_silhouette(NeedsSession, bpy.types.Panel):
+    bl_label = 'Silhouette'
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw_header(self, context):
+        self.layout.prop(context.scene.native_sculpt, 'silhouette', text='')
+
+    def draw(self, context):
+        c, st = self.layout.column(), context.scene.native_sculpt
+        c.enabled = st.silhouette
+        c.prop(st, 'silhouette_size', slider=True)
+        c.prop(st, 'silhouette_corner', text='')
 
 
 class NSPreferences(bpy.types.AddonPreferences):
@@ -211,7 +251,7 @@ class NSPreferences(bpy.types.AddonPreferences):
         self.layout.prop(self, 'write_back_minutes')
 
 
-CLASSES = (NS_PT_main, NS_PT_brush, NS_PT_levels, NS_PT_cut, NS_PT_morph, NS_UL_layers, NS_PT_layers, NS_PT_mask, NSPreferences)
+CLASSES = (NS_PT_main, NS_PT_brush, NS_PT_levels, NS_PT_cut, NS_PT_morph, NS_UL_layers, NS_PT_layers, NS_PT_mask, NS_PT_groups, NS_PT_silhouette, NSPreferences)
 
 
 def register():

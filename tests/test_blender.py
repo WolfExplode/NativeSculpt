@@ -482,4 +482,71 @@ def test_cut_keeps_mesh_data():
     o = fresh(12, 1); o.data.materials.append(bpy.data.materials.new('One')); cur().flush(force=True); op('single_level'); yield from ui.drag([(x - 200, y), (x, y), (x + 200, y + 10)], **HELD); S().end(); valid(o.data); assert closed(o.data) and len(o.data.materials) == 1
 
 
+# ---------------------------------------------------------------- 0.6: BBrush controls, mask shapes, polygroups
+
+def pixels(name):
+    q = shot(name); i = bpy.data.images.load(q, check_existing=False); a = np.empty(len(i.pixels), np.float32); i.pixels.foreach_get(a)
+    w, h = i.size; bpy.data.images.remove(i); return a.reshape(h, w, 4)[..., :3]
+
+
+def test_mask_gestures():
+    fresh(12, 3); front_view(5); ui = UI(); e = cur().eng; p = pos(); M = lambda: e.mask_values().copy()
+    yield from ui.drag([(40, 40), *[(center()[0] * t, center()[1] * t) for t in (.3, .6, 1)]], ctrl=True); a = M(); assert 0 < a.sum() < len(a) and set(np.unique(a)) == {0, 1}, 'rectangle from empty space'
+    n = e.info['undo']; yield from ui.drag([(20, 20), (30, 40), (60, 60)], ctrl=True); assert M().max() == 0, 'missing the sculpt clears'; ui.key('Z', ctrl=True); yield; yield; assert (M() == a).all() and e.info['undo'] == n
+    yield from ui.drag([center(), center()], ctrl=True); b = M(); assert ((b > 0) & (b < 1)).any(), 'click blurs'
+    yield from ui.drag([center(), center()], ctrl=True, alt=True); c = M(); mid = lambda m: ((m > .1) & (m < .9)).sum(); assert mid(c) < mid(b), 'alt click sharpens'
+    op('mask', op='CLEAR'); st().mask_tool = 'LASSO'; x, y = center(); yield from ui.drag([(x + 60 * np.cos(t), y + 60 * np.sin(t)) for t in np.linspace(0, 6, 20)], ctrl=True); d = M(); assert 0 < d.sum() < len(d) / 2
+    ui.key('EQUAL', ctrl=True); yield; yield; g = M(); assert g.sum() > d.sum(); ui.key('MINUS', ctrl=True); yield; yield; assert M().sum() < g.sum()
+    yield from ui.drag(box(200, 200), ctrl=True, alt=True); assert M().sum() < d.sum(); st().mask_tool = 'BRUSH'; assert (pos() == p).all() and not cur().stroking
+
+
+def test_polygroup_controls():
+    o = fresh(12, 3); front_view(5); ui = UI(); e = cur().eng; x, y = center(); n = e.info['faces']; plain = pixels('groups_none')
+    yield from ui.drag([(x + 10, 20), (x + 100, y), (2 * x - 20, 2 * y - 20)], ctrl=True); ui.move(x, y); yield; ui.key('W', ctrl=True); yield; yield; assert e.info['grouped'] and not e.has_mask(); g = e.groups().copy(); assert set(np.unique(g)) == {0, 1}
+    colored = pixels('groups_shown')
+    if cur().renderer.native: assert np.abs(colored - plain).max() > .1; st().show_groups = False; redraw(); assert np.abs(pixels('groups_off') - plain).max() < .02; st().show_groups = True
+    yield from ui.drag([(x + 60, y), (x + 60, y)], **HELD); assert e.info['hidden'] == (g == 0).sum(), 'isolates the polygroup'; shot('groups_isolated')
+    yield from ui.drag([(20, 20), (20, 20)], **HELD); assert e.info['hidden'] == 0
+    op('divide'); redraw(); assert (e.groups() == np.repeat(g, 4)).all(); S().end(); bpy.context.view_layer.objects.active = o; op('start'); assert (cur().eng.groups() == np.repeat(g, 4)).all(); redraw()
+    op('group', op='PARTS'); assert set(np.unique(cur().eng.groups())) == {1}; op('group', op='CLEAR'); assert not cur().eng.info['grouped']; redraw()
+
+
+def test_shift_brush_and_sizes():
+    fresh(12, 3); ui = UI(); ui.move(*center()); yield; p = pos()
+    ui.key('FOUR', shift=True); yield; yield; assert st().shift_brush == 'INFLATE' and st().brush == 'DRAW'
+    yield from ui.drag(line(), shift=True); assert np.linalg.norm(pos(), axis=1).max() > np.linalg.norm(p, axis=1).max() + .003 and st().brush == 'DRAW'; ui.key('SIX', shift=True); yield; yield; assert st().shift_brush == 'SMOOTH'
+    ui.move(*center()); yield; ui.ev('WHEELUPMOUSE', 'PRESS', shift=True); yield; yield; assert st().shift_size == 66 and st().size == 60; ui.ev('WHEELDOWNMOUSE', 'PRESS', ctrl=True); yield; yield; assert st().mask_size == 54
+    c = center(); ui.ev('RIGHTMOUSE', 'PRESS', ctrl=True); yield; ui.move(c[0] + 50, c[1], ctrl=True); yield; ui.ev('RIGHTMOUSE', 'RELEASE', ctrl=True); yield; yield; assert st().mask_size == 104, st().mask_size
+    st().mask_size = 20; yield from ui.drag(line(), ctrl=True); a = cur().eng.mask_values().sum(); op('undo'); st().mask_size = 80; yield from ui.drag(line(), ctrl=True); assert cur().eng.mask_values().sum() > a * 2
+    st().shift_size = st().mask_size = 0; ui.move(*center()); yield; ui.key('NINE'); yield; yield; assert st().brush == 'BUILDUP'; ui.key('ZERO'); yield; yield; assert st().brush == 'TRIM'
+
+
+def test_new_brushes_and_lazy():
+    fresh(12, 4); ui = UI(); p = pos()
+    for b in ('BUILDUP', 'FLATTEN', 'TRIM', 'PINCH', 'HOOK', 'LAYER'):
+        st().brush = b; yield from ui.drag(line()); q = pos(); assert (q != p).any() and np.isfinite(q).all(), b; shot('brush_' + b.lower()); op('undo'); assert (pos() == p).all(), b
+    st().brush = 'DRAW'; x, y = center(); zig = [(x + 6 * i, y + (14 if i % 2 else -14)) for i in range(-20, 21)]
+    def wobble(): m = np.abs(pos() - p).max(1) > 1e-6; return np.ptp(p[m][:, 2])
+    st().size = 15; yield from ui.drag(zig); a = wobble(); op('undo'); st().lazy = 60; yield from ui.drag(zig); b = wobble(); assert b < a, (a, b); st().lazy = 0
+
+
+def test_alpha_image():
+    fresh(12, 4); ui = UI(); p = pos(); i = bpy.data.images.new('Alpha', 64, 32); a = np.ones((32, 64, 4), np.float32); a[:, :32, :3] = 0; i.pixels.foreach_set(a.ravel())
+    st().alpha = i; st().size = 100; x, y = center(); yield from ui.drag([(x, y), (x, y)]); m = np.abs(pos() - p).max(1) > 1e-6; assert m.any() and p[m][:, 0].min() > -.05, p[m][:, 0].min(); op('undo')
+    a[:, :, :3] = 1; i.pixels.foreach_set(a.ravel()); i.update(); yield from ui.drag([(x, y), (x, y)]); assert p[np.abs(pos() - p).max(1) > 1e-6][:, 0].min() < -.1, 'changed images are taken over'; op('undo')
+    bpy.data.images.remove(i); yield from ui.drag([(x, y), (x, y)]); assert cur().alpha is None
+
+
+def test_silhouette():
+    fresh(12, 3); front_view(5); W = view3d()['region']; plain = pixels('silhouette_off'); st().silhouette = True
+    boxes = set()
+    for c in ('BL', 'BR', 'TL', 'TR'):
+        st().silhouette_corner = c; redraw(); a = pixels('silhouette_' + c)
+        with bpy.context.temp_override(**view3d()): x, y, w, h = mod('session').silhouette_box(bpy.context, st())
+        boxes.add((x, y)); k = a.shape[1] / view3d()['window'].width; r = a[int((W.y + y) * k) + 2:int((W.y + y + h) * k) - 2, int((W.x + x) * k) + 2:int((W.x + x + w) * k) - 2]
+        dark = (r.max(2) < .05).mean(); assert .02 < dark < .9 and (r.min(2) > .5).mean() > .1, (c, dark)
+        cy, cx = int((W.y + W.height / 2) * k), int((W.x + W.width / 2) * k); assert np.abs(a[cy - 40:cy + 40, cx - 40:cx + 40] - plain[cy - 40:cy + 40, cx - 40:cx + 40]).max() < .02, 'the view itself stays the same'
+    assert len(boxes) == 4; ui = UI(); p = pos(); yield from ui.drag(line()); assert (pos() != p).any(); st().silhouette = False
+
+
 run(run_tests([v for k, v in list(globals().items()) if k.startswith('test_') and callable(v)]))

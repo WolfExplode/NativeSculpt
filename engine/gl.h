@@ -7,9 +7,6 @@
 // worker threads.
 #pragma once
 #include "common.h"
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
 
 struct GLDevice {
   using Sync = void *;
@@ -28,6 +25,7 @@ struct GLDevice {
   void(APIENTRY *deleteArrays)(int, const unsigned *) = nullptr;
   void(APIENTRY *bindArray)(unsigned) = nullptr;
   void(APIENTRY *enableAttrib)(unsigned, unsigned) = nullptr;
+  void(APIENTRY *disableAttrib)(unsigned, unsigned) = nullptr;
   void(APIENTRY *attribFormat)(unsigned, unsigned, int, unsigned, unsigned char, unsigned) = nullptr;
   void(APIENTRY *attribBinding)(unsigned, unsigned, unsigned) = nullptr;
   void(APIENTRY *arrayVbo)(unsigned, unsigned, unsigned, intptr_t, int) = nullptr;
@@ -66,6 +64,7 @@ struct GLDevice {
           get(deleteSync, "glDeleteSync") &&
           get(createArrays, "glCreateVertexArrays") && get(deleteArrays, "glDeleteVertexArrays") &&
           get(bindArray, "glBindVertexArray") && get(enableAttrib, "glEnableVertexArrayAttrib") &&
+          get(disableAttrib, "glDisableVertexArrayAttrib") &&
           get(attribFormat, "glVertexArrayAttribFormat") && get(attribBinding, "glVertexArrayAttribBinding") &&
           get(arrayVbo, "glVertexArrayVertexBuffer") && get(arrayIbo, "glVertexArrayElementBuffer") &&
           get(multiDraw, "glMultiDrawElementsBaseVertex")))
@@ -142,6 +141,14 @@ struct GLDevice {
     arrayVbo(vao, 0, vbo, 0, 16);
     arrayIbo(vao, ibo);
     multiDraw(0x0004, count, wide ? 0x1405 : 0x1403, start, n, base);
+  }
+  // Colors for the next draws, attribute 1.
+  void colors(unsigned vbo) {
+    if (!vbo) return disableAttrib(vao, 1);  // no memory for them: the default is no group
+    enableAttrib(vao, 1);
+    attribFormat(vao, 1, 4, 0x1401, 1, 0);
+    attribBinding(vao, 1, 1);
+    arrayVbo(vao, 1, vbo, 0, 4);
   }
   void endDraw() {
     bindArray((unsigned)oldVao);

@@ -64,6 +64,7 @@ class Session:
         self.last_edit = self.last_flush = time.monotonic()
         self.stroking = False  # the mouse is busy: no writing back, no other operators
         self.gesture = False
+        self.alpha = None  # what the engine's alpha was made from
         self.world = obj.matrix_world.copy()
         self.renderer = draw.Renderer(self.eng)
         self.hide()
@@ -252,6 +253,14 @@ class Session:
     def delete_hidden(self):
         return self._cut(self.eng.delete_hidden)
 
+    def use_alpha(self, image):
+        """Give the engine the image as an alpha, unless it has it already."""
+        key = None if image is None else (image.session_uid, tuple(image.size), image.filepath, image.is_dirty)
+        if key == self.alpha and not (image and image.is_dirty):
+            return
+        self.eng.set_alpha(None if image is None else meshio.alpha(image))
+        self.alpha = key
+
     def morph_here(self):
         i = self.eng.info
         return i['morph_level'] == i['level']
@@ -364,6 +373,21 @@ def syncing():
 
 # ---------------------------------------------------------------------- callbacks
 
+def silhouette_box(ctx, st):
+    """Region pixels of the silhouette, clear of the panels that lie over the view."""
+    W, H = ctx.region.width, ctx.region.height
+    k = st.silhouette_size / 100
+    w, h, gap = max(16, int(W * k)), max(16, int(H * k)), 12
+    side = {'TOOLS': 0, 'UI': 0, 'HEADER': 0, 'TOOL_HEADER': 0, 'ASSET_SHELF': 0}
+    if ctx.preferences.system.use_region_overlap:
+        for r in ctx.area.regions:
+            if r.type in side and r.width > 1 and r.height > 1:
+                side[r.type] = r.width if r.type in {'TOOLS', 'UI'} else r.height
+    x = side['TOOLS'] + gap if st.silhouette_corner[1] == 'L' else W - side['UI'] - w - gap
+    y = side['ASSET_SHELF'] + gap if st.silhouette_corner[0] == 'B' else H - side['HEADER'] - side['TOOL_HEADER'] - h - gap
+    return max(0, x), max(0, y), w, h
+
+
 def on_draw():
     s = current
     if s is None or s.orphan:
@@ -376,8 +400,12 @@ def on_draw():
     r = ctx.region_data
     s.renderer.spare = 0 if s.stroking else draw.SPARE
     try:
-        s.renderer.draw(r.perspective_matrix, r.view_matrix, s.world, ctx.scene.native_sculpt.color,
-                        (ctx.region.width, ctx.region.height))
+        st = ctx.scene.native_sculpt
+        s.renderer.draw(r.perspective_matrix, r.view_matrix, s.world, st.color, (ctx.region.width, ctx.region.height),
+                        st.show_groups)
+        if st.silhouette:
+            s.renderer.silhouette(r.perspective_matrix, s.world, r.view_matrix, silhouette_box(ctx, st),
+                                  (0.0, 0.0, 0.0), (0.8, 0.8, 0.8))
         # Bring the rest to the graphics card while nothing else happens, so turning the view is smooth.
         if s.renderer.waiting and not s.stroking and not bpy.app.timers.is_registered(redraw):
             bpy.app.timers.register(redraw, first_interval=0.005)

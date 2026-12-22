@@ -14,6 +14,7 @@ e = T.make(co, q)
 for i in range(5): t(f'divide to level {i+1}', e.divide)
 print(e.info)
 e.set_view(T.MVP, 1080, 1080); n = e.info['chunks']; e.update_draw(n)
+e.morph_store()
 for b in T.E.BRUSHES:
     for size in (20, 75):
         e.stroke_begin(b, size=size, strength=.5); pts = np.linspace(400, 700, 60); r = []; c = []

@@ -2,10 +2,11 @@
 """Chunked viewport drawing through Blender's gpu module."""
 import gpu
 import numpy as np
+from mathutils import Matrix
 
 from .engine import lib
 
-_shader = None
+_shaders = {}  # SCULPT; GROUPS: with polygroup colors; SHADE: all black
 _format = None
 SPARE = 256  # about 34 MB
 
@@ -21,6 +22,7 @@ void main()
   }
   nor = vec3(dot(row0.xyz, n), dot(row1.xyz, n), dot(row2.xyz, n));
   mask = (float((b >> 23u) & 0xffu) - 1.0) / 253.0;
+  tone = TINT;
   gl_Position = mvp * vec4(data.xyz, 1.0);
 }
 '''
@@ -35,7 +37,7 @@ void main()
   float fill = max(dot(n, normalize(vec3(0.8, -0.1, 0.45))), 0.0);
   float h = max(dot(n, normalize(vec3(-0.25, 0.35, 1.0))), 0.0);
   // The overlay buffer is linear.
-  vec3 base = pow(color.rgb, vec3(2.2));
+  vec3 base = pow(mix(tone.rgb, color.rgb, tone.a), vec3(2.2));
   vec3 c = base * (0.10 + 1.05 * key + vec3(0.13, 0.17, 0.24) * fill) + 0.10 * pow(h, 20.0);
   c *= mix(0.45, 1.0, smoothstep(0.0, 0.6, n.z));
   c *= mix(1.0, 0.22, clamp(mask, 0.0, 1.0));
@@ -44,25 +46,28 @@ void main()
 '''
 
 
-def shader():
-    global _shader, _format
-    if _shader is None:
+def shader(kind='SCULPT'):
+    global _format
+    if kind not in _shaders:
         info = gpu.types.GPUShaderCreateInfo()
         info.push_constant('MAT4', 'mvp')
         for r in ('row0', 'row1', 'row2', 'color'):
             info.push_constant('VEC4', r)
         info.vertex_in(0, 'VEC4', 'data')
+        if kind == 'GROUPS':
+            info.vertex_in(1, 'VEC4', 'tint')
         io = gpu.types.GPUStageInterfaceInfo('native_sculpt_iface')
         io.smooth('VEC3', 'nor')
         io.smooth('FLOAT', 'mask')
+        io.smooth('VEC4', 'tone')
         info.vertex_out(io)
         info.fragment_out(0, 'VEC4', 'out_color')
-        info.vertex_source(VERT)
-        info.fragment_source(FRAG)
-        _shader = gpu.shader.create_from_info(info)
+        info.vertex_source(VERT.replace('TINT', 'tint' if kind == 'GROUPS' else 'vec4(1.0)'))
+        info.fragment_source('void main() { out_color = vec4(color.rgb, 1.0); }' if kind == 'SHADE' else FRAG)
+        _shaders[kind] = gpu.shader.create_from_info(info)
         _format = gpu.types.GPUVertFormat()
         _format.attr_add(id='data', comp_type='F32', len=4, fetch_mode='FLOAT')
-    return _shader
+    return _shaders[kind]
 
 
 class LevelBuffers:
@@ -93,7 +98,7 @@ class Renderer:
         self.spare = SPARE  # chunks out of view to upload per redraw; 0 while a stroke needs the time
         self.waiting = 0
         self.native = gpu.platform.backend_type_get() == 'OPENGL'  # the engine draws by itself
-        self.probe = None
+        self.probe = {}
         self.warm = None
         if gpu.platform.backend_type_get() == 'VULKAN':
             self.warm = gpu.types.GPUOffScreen(4, 4)
@@ -103,7 +108,7 @@ class Renderer:
 
     def free(self):
         self.levels = {}
-        self.warm = self.probe = None
+        self.warm, self.probe = None, {}
         self.warm_ring = []
         lib().ns_gl_free()
 
@@ -171,9 +176,10 @@ class Renderer:
                 for c in chunks.tolist():
                     b.batches[-1][c].draw(sh)
 
-    def draw(self, persp, view, world, color, size):
+    def draw(self, persp, view, world, color, size, groups=False):
         """persp, view: Blender matrices of the region. world: object matrix. size: region pixels."""
-        sh = shader()
+        groups = groups and self.native and bool(self.eng.info['grouped'])
+        sh = shader('GROUPS' if groups else 'SCULPT')
         mvp = persp @ world
         nm = (view.to_3x3() @ world.to_3x3().inverted_safe().transposed())
         inv = (view @ world).inverted_safe()
@@ -187,20 +193,68 @@ class Renderer:
         for i in range(3):
             sh.uniform_float(f'row{i}', (*nm[i], 0.0))
         sh.uniform_float('color', (*color, 1.0))
-        if not (self.native and self.draw_native(sh, mvp, cam, size)):
+        if not (self.native and self.draw_native(sh, mvp, cam, size, groups)):
+            sh = self.plain(sh, groups, mvp, nm, color)
             self.draw_batches(sh, mvp, cam, size)
         gpu.state.depth_mask_set(False)
         gpu.state.depth_test_set('NONE')
 
-    def draw_native(self, sh, mvp, cam, size):
-        if self.probe is None:
-            vbo = gpu.types.GPUVertBuf(_format, 3)
-            vbo.attr_fill('data', np.zeros((3, 4), np.float32))
-            self.probe = gpu.types.GPUBatch(type='TRIS', buf=vbo)
+    def plain(self, sh, groups, mvp, nm, color):
+        """The shader without polygroup colors, which only the engine can draw."""
+        if not groups:
+            return sh
+        sh = shader()
+        sh.bind()
+        sh.uniform_float('mvp', mvp)
+        for i in range(3):
+            sh.uniform_float(f'row{i}', (*nm[i], 0.0))
+        sh.uniform_float('color', (*color, 1.0))
+        return sh
+
+    def silhouette(self, persp, world, view, box, color, back):
+        """Draw the sculpt in one color into a part of the region: x, y, width, height."""
+        mvp, inv = persp @ world, (view @ world).inverted_safe()
+        cam = (*inv.translation, 1.0) if persp[3][:3] != (0.0, 0.0, 0.0) else (*inv.to_3x3().col[2].normalized(), 0.0)
+        old = gpu.state.viewport_get()
+        gpu.state.depth_test_set('NONE')
+        gpu.state.depth_mask_set(False)
+        gpu.state.face_culling_set('NONE')
+        gpu.state.blend_set('NONE')
+        sh = shader('SHADE')
+        try:
+            gpu.state.viewport_set(*box)
+            sh.bind()
+            quad = np.array([(-1, -1, 0, 0), (1, -1, 0, 0), (1, 1, 0, 0), (-1, -1, 0, 0), (1, 1, 0, 0), (-1, 1, 0, 0)], np.float32)
+            vbo = gpu.types.GPUVertBuf(_format, 6)
+            vbo.attr_fill('data', quad)
+            sh.uniform_float('mvp', Matrix.Identity(4))
+            sh.uniform_float('color', (*back, 1.0))
+            gpu.types.GPUBatch(type='TRIS', buf=vbo).draw(sh)
+            sh.uniform_float('mvp', mvp)
+            sh.uniform_float('color', (*color, 1.0))
+            kept = self.uploaded, self.waiting, self.spare
+            self.spare = 0
+            if not (self.native and self.draw_native(sh, mvp, cam, box[2:])):
+                self.draw_batches(sh, mvp, cam, box[2:], box)
+            self.uploaded, self.waiting, self.spare = kept
+        finally:
+            gpu.state.viewport_set(*old)
+
+    def draw_native(self, sh, mvp, cam, size, groups=False):
+        if groups not in self.probe:
+            f = _format
+            if groups:
+                f = gpu.types.GPUVertFormat()
+                for name in ('data', 'tint'):
+                    f.attr_add(id=name, comp_type='F32', len=4, fetch_mode='FLOAT')
+            vbo = gpu.types.GPUVertBuf(f, 3)
+            for name in ('data', 'tint')[:1 + groups]:
+                vbo.attr_fill(name, np.zeros((3, 4), np.float32))
+            self.probe[groups] = gpu.types.GPUBatch(type='TRIS', buf=vbo)
         # Blender applies shader, framebuffer and state only when something is drawn with it, so draw
         # a triangle without area first.
-        self.probe.draw(sh)
-        n, self.waiting = self.eng.gl_draw(mvp, cam, *size, self.spare)
+        self.probe[groups].draw(sh)
+        n, self.waiting = self.eng.gl_draw(mvp, cam, *size, self.spare, groups)
         if n < 0:
             print('NativeSculpt: drawing through Python instead:', lib().ns_error().decode() or 'OpenGL 4.5 is missing')
             self.native = False
@@ -208,9 +262,10 @@ class Renderer:
         self.uploaded = n
         return True
 
-    def draw_batches(self, sh, mvp, cam, size):
+    def draw_batches(self, sh, mvp, cam, size, box=None):
+        """box: viewport to draw into, which drawing offscreen for an upload resets."""
         b = self.update()
-        if self.warm:
+        if self.warm and not box:
             self.keep_warm()
             sh.bind()
         vis, lod = self.eng.visible(mvp, cam, *size, len(b.counts))
@@ -218,6 +273,8 @@ class Renderer:
         if len(need):
             self.upload(b, need)
             b.pending[need] = False
+            if box:
+                gpu.state.viewport_set(*box)
             sh.bind()
         else:
             self.uploaded = 0

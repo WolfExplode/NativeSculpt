@@ -1,5 +1,6 @@
 // NativeSculpt - GPL-3.0-or-later
 #pragma once
+#define _CRT_SECURE_NO_WARNINGS
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -15,6 +16,15 @@
 #include <thread>
 #include <vector>
 #include <immintrin.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#undef near
+#undef far
 
 struct V3 {
   float x, y, z;
@@ -35,7 +45,151 @@ inline V3 norm(V3 a, V3 fallback = {0, 0, 1}) {
   return a * (1.0f / std::sqrt(l2));
 }
 
+// load3 reads one float past the vector: only for elements of a Buf.
+inline __m128 load3(const V3 &a) { return _mm_loadu_ps(&a.x); }
+inline __m128 set3(V3 a) { return _mm_set_ps(0, a.z, a.y, a.x); }
+inline V3 get3(__m128 a) {
+  alignas(16) float f[4];
+  _mm_store_ps(f, a);
+  return {f[0], f[1], f[2]};
+}
+
 // Uninitialized heap array: large std::vector buffers would be zeroed serially.
+// Memory for the per-chunk buffers of undo steps and layers. A whole-mesh stroke on a dense mesh makes
+// and drops tens of thousands of blocks of ~100 KB; the system heap gives each one back to Windows on
+// its own, which takes seconds. Here they come from 16 MB slabs, and emptied slabs are used again.
+class Blocks {
+  struct Slab {
+    Slab *prev = nullptr, *next = nullptr;  // among the slabs of its class that have room
+    char *base = nullptr;
+    void *freed = nullptr;  // blocks given back, linked through their first bytes
+    int cls = 0, live = 0, carved = 0;
+  };
+  struct Class {
+    std::mutex m;
+    Slab *room = nullptr;
+  };
+  static constexpr size_t SLAB = 16 << 20, LOW = 8 << 10, HIGH = 1 << 20, KEEP = 2048ull << 20;
+  static constexpr int STEPS = 8, CLASSES = 7 * STEPS + 1;  // 8 sizes from each power of two to the next
+  static constexpr size_t HEAD = 16;                        // before each buffer: its slab, or null
+  Class cls[CLASSES];
+  std::mutex em;
+  std::vector<Slab *> empty;
+
+  static size_t blockSize(int c) { return (LOW + LOW / STEPS * (c % STEPS)) << (c / STEPS); }
+  static int classOf(size_t b) {
+    int o = 0;
+    while ((LOW << (o + 1)) <= b) o++;
+    size_t step = (LOW << o) / STEPS;
+    return o * STEPS + (int)((b - (LOW << o) + step - 1) / step);
+  }
+  static void link(Class &k, Slab *s) {
+    s->prev = nullptr;
+    s->next = k.room;
+    if (k.room) k.room->prev = s;
+    k.room = s;
+  }
+  static void unlink(Class &k, Slab *s) {
+    (s->prev ? s->prev->next : k.room) = s->next;
+    if (s->next) s->next->prev = s->prev;
+    s->prev = s->next = nullptr;
+  }
+  static void drop(Slab *s) {
+    VirtualFree(s->base, 0, MEM_RELEASE);
+    delete s;
+  }
+  Slab *newSlab() {
+    {
+      std::lock_guard<std::mutex> g(em);
+      if (!empty.empty()) {
+        Slab *s = empty.back();
+        empty.pop_back();
+        return s;
+      }
+    }
+    char *b = (char *)VirtualAlloc(nullptr, SLAB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!b) return nullptr;
+    Slab *s = new (std::nothrow) Slab;
+    if (!s) VirtualFree(b, 0, MEM_RELEASE);
+    else s->base = b;
+    return s;
+  }
+  static void *mark(void *b, Slab *s) {
+    *(Slab **)b = s;
+    return (char *)b + HEAD;
+  }
+
+public:
+  // Null when out of memory.
+  void *get(size_t bytes, bool zero) {
+    size_t b = bytes + HEAD;
+    if (b < LOW || b > HIGH) {
+      void *m = zero ? std::calloc(b, 1) : std::malloc(b);
+      return m ? mark(m, nullptr) : nullptr;
+    }
+    int c = classOf(b);
+    size_t size = blockSize(c);
+    void *r;
+    Slab *s;
+    {
+      std::lock_guard<std::mutex> g(cls[c].m);
+      s = cls[c].room;
+      if (!s) {
+        if (!(s = newSlab())) return nullptr;
+        s->cls = c;
+        s->live = s->carved = 0;
+        s->freed = nullptr;
+        link(cls[c], s);
+      }
+      if (s->freed) {
+        r = s->freed;
+        s->freed = *(void **)r;
+      } else r = s->base + size * s->carved++;
+      s->live++;
+      if (!s->freed && size * (s->carved + 1) > SLAB) unlink(cls[c], s);
+    }
+    r = mark(r, s);
+    if (zero) std::memset(r, 0, bytes);
+    return r;
+  }
+  void put(void *p) noexcept {
+    if (!p) return;
+    void *b = (char *)p - HEAD;
+    Slab *s = *(Slab **)b;
+    if (!s) return std::free(b);
+    Class &k = cls[s->cls];
+    {
+      std::lock_guard<std::mutex> g(k.m);
+      bool full = !s->freed && blockSize(s->cls) * (s->carved + 1) > SLAB;
+      *(void **)b = s->freed;
+      s->freed = b;
+      if (full) link(k, s);
+      if (--s->live) return;
+      unlink(k, s);
+    }
+    {
+      std::lock_guard<std::mutex> g(em);
+      if (empty.size() < KEEP / SLAB && empty.size() < empty.capacity()) return empty.push_back(s);
+    }
+    drop(s);
+  }
+  // Give the unused slabs back to Windows.
+  void trim() {
+    std::vector<Slab *> d;
+    d.reserve(KEEP / SLAB);
+    {
+      std::lock_guard<std::mutex> g(em);
+      d.swap(empty);
+    }
+    for (Slab *s : d) drop(s);
+  }
+  Blocks() { empty.reserve(KEEP / SLAB); }
+};
+inline Blocks &blocks() {
+  static Blocks *b = new Blocks;  // never destroyed: buffers may outlive it at exit
+  return *b;
+}
+
 template <class T> struct Buf {
   T *p = nullptr;
   size_t n = 0;
@@ -49,28 +203,29 @@ template <class T> struct Buf {
     std::swap(n, o.n);
     return *this;
   }
-  ~Buf() { std::free(p); }
+  ~Buf() { blocks().put(p); }
+  static constexpr size_t PAD = 16;  // so the last element can be read as a whole SIMD register
   void alloc(size_t c) {
-    std::free(p);
+    blocks().put(p);
     p = nullptr;
     n = 0;
     if (c) {
-      p = (T *)std::malloc(c * sizeof(T));
+      p = (T *)blocks().get(c * sizeof(T) + PAD, false);
       if (!p) throw std::bad_alloc();
     }
     n = c;
   }
   void zalloc(size_t c) {
-    std::free(p);
+    blocks().put(p);
     p = nullptr;
     n = 0;
     if (c) {
-      p = (T *)std::calloc(c, sizeof(T));
+      p = (T *)blocks().get(c * sizeof(T) + PAD, true);
       if (!p) throw std::bad_alloc();
     }
     n = c;
   }
-  void clear() { std::free(p); p = nullptr; n = 0; }
+  void clear() { blocks().put(p); p = nullptr; n = 0; }
   bool empty() const { return n == 0; }
   size_t size() const { return n; }
   size_t bytes() const { return n * sizeof(T); }
@@ -92,6 +247,7 @@ class Pool {
   void (*fn)(void *, int) = nullptr;
   void *ctx = nullptr;
   bool busy = false;
+  int asleep = 0;  // guarded by m
 
   void work() {
     for (;;) {
@@ -105,6 +261,7 @@ class Pool {
 public:
   Pool() {
     int n = std::max(1, (int)std::thread::hardware_concurrency() - 2);
+    if (const char *t = std::getenv("NS_THREADS")) n = std::max(1, std::atoi(t));  // tests that run side by side
     n = std::min(n, 32);
     for (int t = 0; t < n - 1; t++)
       threads.emplace_back([this] {
@@ -115,7 +272,9 @@ public:
           for (int s = 0; s < 2000 && !news() && !quit; s++) _mm_pause();
           if (!news()) {
             std::unique_lock<std::mutex> l(m);
+            asleep++;
             cv.wait(l, [&] { return quit || news(); });
+            asleep--;
           }
           if (quit) return;
           uint64_t j = job.load();
@@ -143,6 +302,7 @@ public:
       return;
     }
     busy = true;
+    int wake, tasks = (n + g - 1) / g - 1;  // this thread takes one itself
     {
       std::lock_guard<std::mutex> l(m);
       fn = [](void *c, int i) { (*(std::remove_reference_t<F> *)c)(i); };
@@ -151,8 +311,10 @@ public:
       grain = g;
       next = 0;
       job = ((job.load() >> 17) + 1) << 17 | OPEN;
+      wake = asleep;
     }
-    cv.notify_all();
+    if (tasks >= wake) { if (wake) cv.notify_all(); }
+    else for (int i = 0; i < tasks; i++) cv.notify_one();
     work();
     job.fetch_and(~OPEN);
     while (job.load(std::memory_order_acquire) & INSIDE) _mm_pause();

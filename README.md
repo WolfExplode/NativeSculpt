@@ -5,7 +5,8 @@ forking Blender. On a 10.3M-vertex mesh its Draw brush takes about 3 ms per fram
 own takes 23-28 ms. At 100M vertices a typical sculpting frame takes about 5 ms on a Ryzen 9 7900X with 64 GB
 and an RTX 3090 ([BENCHMARKS.md](BENCHMARKS.md)).
 
-It has ZBrush-style subdivision levels, morph targets, sculpt layers, masks, hiding, trimming and shortcuts. It is new and has only
+It has ZBrush-style subdivision levels, morph targets, sculpt layers, masks, polygroups, hiding, trimming and shortcuts,
+and the controls of the BBrush add-on. What comes next is in [ROADMAP.md](ROADMAP.md). It is new and has only
 been tested by scripts, so keep backups of important files.
 
 ## Install
@@ -24,27 +25,49 @@ Select a mesh, press **N**, open the **NativeSculpt** tab and press **Start Scul
 | Input | Action |
 |---|---|
 | Left drag | Sculpt. On empty space: rotate the view |
-| Shift + drag | Smooth |
+| Shift + drag | The Shift brush: Smooth, unless you choose another |
 | Alt + drag | Invert the brush |
 | Ctrl + drag, Ctrl+Alt + drag | Paint mask, erase mask |
-| Ctrl + drag / click on empty space | Clear / invert mask |
+| Ctrl + drag from empty space | Mask with a rectangle (Alt: unmask). Clears the mask when it misses the sculpt |
+| Ctrl + click on empty space | Invert mask |
+| Ctrl + click on the sculpt, with Alt | Blur, sharpen mask |
+| Ctrl+W | New polygroup from the mask, or without a mask from what is visible |
+| Ctrl + plus / minus | Grow / shrink mask |
 | Ctrl+Shift + drag | The chosen hide or cut tool (see below). Alt reverses it, Space moves the shape, Esc cancels |
 | Ctrl+Shift + drag / click on empty space | Invert what is hidden / show everything |
-| Ctrl+Shift + click on the sculpt | Isolate that connected part, or hide it when something is hidden already |
+| Ctrl+Shift + click on the sculpt | Isolate that polygroup, or hide it when something is hidden already |
 | Ctrl+Shift+A, Ctrl+Shift+I | Show everything, invert what is hidden |
 | D, Shift+D | Higher, lower subdivision level |
 | Ctrl+D | Divide (add a level) |
 | S or F | Brush size: move, then click |
 | U or Shift+F | Strength: move, then click |
+| Shift + wheel | Size of the Shift brush |
+| Ctrl + wheel, Ctrl + right drag | Size of the mask brush |
 | X | X symmetry on or off |
 | Ctrl+I | Invert mask |
-| 1 to 8 | Clay, Draw, Move, Inflate, Crease, Smooth, Mask, Morph |
+| 1 to 9, 0 | Clay, Draw, Move, Inflate, Crease, Smooth, Mask, Morph, Clay Buildup, Trim Dynamic |
+| Shift + number, Shift + click on a brush | Choose the Shift brush |
 | Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y | Undo, redo sculpt steps |
 | Esc or right click during a stroke | Cancel the stroke |
 | Tab | Finish and enter Edit Mode |
 
 **Layers:** `+` adds a layer and records into it. The dot switches recording, the slider sets the
 strength, the eye hides the layer. The bottom button merges a layer down, or into the base sculpt.
+
+**Brushes:** besides the usual ones there are **Clay Buildup**, **Flatten** (hPolish), **Trim Dynamic**, **Pinch**,
+**Snake Hook** and **Layer**, which raises by one even height per stroke.
+
+- **Alpha** shapes Draw, Clay, Clay Buildup, Inflate and Layer with a gray image. White is full strength.
+- **Lazy Mouse** pulls the brush on a string of that length, for steady lines. Move and Snake Hook ignore it.
+- **Shift Size** and **Mask Size** at 0 follow the brush size.
+
+**Mask:** **Rect** and **Lasso** in the Mask panel make Ctrl+drag draw that shape on the sculpt too. Shapes mask all the way through.
+
+**Polygroups:** **Group** does the same as Ctrl+W, **Auto Groups** gives every connected part its own. They follow
+subdivision levels and cuts, and are saved in the file. While only one group is visible, Ctrl+Shift+click uses
+connected parts instead.
+
+**Silhouette** shows the outline of the sculpt in a corner of the view.
 
 **Hide and cut:** pick what Ctrl+Shift+drag does in the **Hide and Cut** panel or the tool header.
 
@@ -113,7 +136,9 @@ Sculpting**. Without it Blender keeps and draws its own copy of the whole mesh, 
 - After a cut the shading is smoothed over the sharp edge, along one row of faces.
 - After a cut at 41M vertices, the next write to Blender takes about 7 s once.
 - Cuts through the open border of a mesh stay open there.
-- Not included from ZBrush: polygroups (Ctrl+Shift+click uses connected parts), curves with several points, Project Morph and MorphDist, smooth UVs (Suv), Freeze Subdivision Levels, and
+- Polygroup colors need the OpenGL backend. A closed cut gets the polygroup of one of its edges.
+- Polygroups are not turned into Blender's face sets.
+- Not included from ZBrush: ZRemesher, DynaMesh, painting, several sculpts at once, curves with several points, Project Morph and MorphDist, smooth UVs (Suv), Freeze Subdivision Levels, and
   dividing only the unmasked part. Divide always adds a level to the whole mesh.
 - UVs of divided levels are interpolated from level 1. After Reconstruct Subdiv, UVs that did not follow the
   coarser mesh evenly shift slightly.
@@ -124,6 +149,7 @@ Sculpting**. Without it Blender keeps and draws its own copy of the whole mesh, 
   modifiers, shadows or anti-aliasing.
 - Pen pressure is tested in the engine only, not with a real tablet.
 - On objects with uneven scale the brush is stretched with the object.
+- Sculpts with polygroups cannot restore their levels in versions before 0.6.
 - Files saved with 0.2 cannot restore their levels in 0.1. Files from 0.1 open in 0.2 and later.
 
 ## Development
@@ -131,8 +157,9 @@ Sculpting**. Without it Blender keeps and draws its own copy of the whole mesh, 
 - `pwsh scripts/build.ps1 [-Clean]`: build the engine (Visual Studio 2022, CMake)
 - `python tests/test_engine.py`: engine tests (numpy)
 - `sh scripts/blender.sh tests/test_blender.py`: safety and control tests in a real window. Set `NS_OUT` and
-  `NS_PROFILE` to different folders to run several parts at once
+  `NS_PROFILE` to different folders to run several parts at once, with `-- part=1/3` and so on
 - `sh scripts/blender.sh tests/bench_cut.py`: times hiding and cutting
+- `python tests/bench_tools.py 64 6`: times masking and polygroups at 100M vertices
 - `sh scripts/verify_release.sh`: clean build, package, install in an empty profile, run everything
 
 The tests use their own Blender profile in `.testprofile/`.

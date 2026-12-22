@@ -5,7 +5,9 @@ import os
 
 import numpy as np
 
-BRUSHES = ('DRAW', 'CLAY', 'SMOOTH', 'MOVE', 'INFLATE', 'CREASE', 'MASK', 'MORPH')
+BRUSHES = ('DRAW', 'CLAY', 'SMOOTH', 'MOVE', 'INFLATE', 'CREASE', 'MASK', 'MORPH',
+           'BUILDUP', 'FLATTEN', 'TRIM', 'PINCH', 'HOOK', 'LAYER')
+MASK_OPS = ('CLEAR', 'INVERT', 'FILL', 'GROW', 'SHRINK', 'BLUR', 'SHARPEN')
 FALLOFFS = ('SMOOTH', 'SPHERE', 'SHARP', 'LINEAR')
 
 
@@ -36,7 +38,7 @@ def lib():
             'ns_serialize': (i64, vp, vp), 'ns_deserialize': (vp, vp, i64),
             'ns_info': (None, vp, vp), 'ns_set_undo_limit': (None, vp, i64),
             'ns_chunk_sizes': (None, vp, vp), 'ns_lod_build': (i, vp, i, vp), 'ns_lod_copy': (None, vp), 'ns_lods': (i, vp),
-            'ns_gl_draw': (i, vp, vp, vp, f, f, i, vp), 'ns_gl_free': (None,), 'ns_gl_release': (None,),
+            'ns_gl_draw': (i, vp, vp, vp, f, f, i, i, vp), 'ns_gl_free': (None,), 'ns_gl_release': (None,),
             'ns_update_draw': (i, vp, vp), 'ns_fill_verts': (None, vp, vp, i, vp, vp),
             'ns_visible': (i, vp, vp, vp, f, f, vp, vp), 'ns_bounds': (None, vp, vp),
             'ns_view': (None, vp, vp, vp, f, f), 'ns_raycast': (i, vp, f, f, vp),
@@ -57,12 +59,13 @@ def lib():
             'ns_edge_count': (i64, vp), 'ns_get_topology': (None, vp, vp, vp, vp, vp),
             'ns_corner_attr': (i, vp, vp, i, vp), 'ns_copy': (None, vp, vp, i64), 'ns_hash': (C.c_uint64, vp, i64),
             'ns_ptr_positions': (vp, vp), 'ns_ptr_normals': (vp, vp), 'ns_ptr_mask': (vp, vp), 'ns_test_whole': (None, i),
+            'ns_mask_shape': (i, vp, vp, i, i, i), 'ns_group': (i, vp, i), 'ns_groups': (i, vp, vp), 'ns_alpha': (i, vp, vp, i),
         }
         for name, (res, *args) in sigs.items():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 4:
+        if d.ns_abi() != 5:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d
@@ -90,13 +93,13 @@ class Engine:
     """One sculpt session. Array arguments may be numpy arrays or raw addresses."""
 
     INFO = ('levels', 'level', 'verts', 'faces', 'chunks', 'undo', 'redo', 'layers', 'recording',
-            'active', 'version', 'memory', 'undo_memory', 'corners', 'stack', 'morph_level', 'hidden')
+            'active', 'version', 'memory', 'undo_memory', 'corners', 'stack', 'morph_level', 'hidden', 'grouped')
 
     def __init__(self, handle):
         if not handle:
             raise EngineError(lib().ns_error().decode())
         self.h = handle
-        self._info = np.zeros(17, np.int64)
+        self._info = np.zeros(len(self.INFO), np.int64)
 
     @classmethod
     def create(cls, co, nv, corner_vert, face_off, nf, tris=None, tri_face=None):
@@ -164,11 +167,11 @@ class Engine:
         k = lib().ns_visible(self.h, m.ctypes.data, c.ctypes.data, width, height, a.ctypes.data, b.ctypes.data)
         return a[:k], b[:k]
 
-    def gl_draw(self, mvp, cam, width, height, spare=0):
+    def gl_draw(self, mvp, cam, width, height, spare=0, tint=False):
         """Draw the current level with the bound shader and upload up to `spare` chunks out of view.
-        Returns the number of uploaded chunks, -1 if not possible, and how many are still waiting."""
+        tint: also give the shader the polygroup colors, as attribute 1. Returns the number of uploaded chunks, -1 if not possible, and how many are still waiting."""
         m, c, left = np.array(mvp, np.float32), np.array(cam, np.float32), C.c_int()
-        return lib().ns_gl_draw(self.h, m.ctypes.data, c.ctypes.data, width, height, spare, C.addressof(left)), left.value
+        return lib().ns_gl_draw(self.h, m.ctypes.data, c.ctypes.data, width, height, spare, tint, C.addressof(left)), left.value
 
     def bounds(self):
         a = np.empty(6, np.float32)
@@ -244,7 +247,31 @@ class Engine:
         self._check(lib().ns_delete_higher(self.h))
 
     def mask(self, op):
-        self._check(lib().ns_mask_op(self.h, ('CLEAR', 'INVERT', 'FILL').index(op)))
+        self._check(lib().ns_mask_op(self.h, MASK_OPS.index(op)))
+
+    def mask_shape(self, pts, on=True, sym=False):
+        """Mask or unmask what lies in the outline. None when it misses, otherwise whether anything changed."""
+        a = np.array(pts, np.float32).reshape(-1, 2)
+        r = self._check(lib().ns_mask_shape(self.h, a.ctypes.data, len(a), on, sym))
+        return None if r == 2 else bool(r)
+
+    # ---- polygroups
+    def group_new(self):
+        """Group the masked faces and clear the mask, or without a mask the visible faces."""
+        return bool(self._check(lib().ns_group(self.h, 0)))
+
+    def group_parts(self): return bool(self._check(lib().ns_group(self.h, 1)))
+    def group_clear(self): return bool(self._check(lib().ns_group(self.h, 2)))
+
+    def groups(self):
+        """Polygroup per face of the current level, or None."""
+        a = np.empty(self.info['faces'], np.uint16)
+        return a if lib().ns_groups(self.h, a.ctypes.data) else None
+
+    def set_alpha(self, a=None):
+        """Square array of 0..1, rows from the bottom, that shapes the brushes which build up. None: no alpha."""
+        a = np.ascontiguousarray(a if a is not None else np.empty((0, 0)), np.float32)
+        self._check(lib().ns_alpha(self.h, a.ctypes.data, len(a)))
 
     # ---- hiding. Points are region pixels; two of them make a line that acts on its left side.
     def _hide(self, op, pts=(), sym=False):

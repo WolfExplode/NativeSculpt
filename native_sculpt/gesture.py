@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Ctrl+Shift: hide, trim and slice with shapes drawn on the screen, as in ZBrush."""
+"""Ctrl+Shift: hide, trim and slice with shapes drawn on the screen, as in ZBrush. Ctrl: mask with them."""
 import math
 
 import bpy
 import gpu
-from bpy.props import EnumProperty
+from bpy.props import BoolProperty, EnumProperty
 from gpu_extras.batch import batch_for_shader
 from mathutils.geometry import tessellate_polygon
 
@@ -30,6 +30,7 @@ class NS_OT_gesture(NeedsSession, bpy.types.Operator):
     bl_idname = 'native_sculpt.gesture'
     bl_label = 'Hide or Cut'
     bl_description = 'Ctrl+Shift+drag: use the chosen hide or cut tool'
+    mask: BoolProperty(options={'SKIP_SAVE'})
 
     @classmethod
     def poll(cls, context):
@@ -40,7 +41,8 @@ class NS_OT_gesture(NeedsSession, bpy.types.Operator):
         self.region, self.area = context.region, context.area
         s.renderer.update()  # raycasts need current bounds
         self.view(context)
-        self.tool = context.scene.native_sculpt.cut_tool
+        st = context.scene.native_sculpt
+        self.tool = st.cut_tool if not self.mask else 'MASK_LASSO' if st.mask_tool == 'LASSO' else 'MASK_RECT'
         self.what, self.shape = self.tool.split('_')
         self.last = p = (event.mouse_region_x, event.mouse_region_y)
         self.start, self.pts = p, [p]
@@ -61,7 +63,7 @@ class NS_OT_gesture(NeedsSession, bpy.types.Operator):
         self.alt = event.alt
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
             self.move(event.mouse_region_x, event.mouse_region_y)
-            why = why_not_cut(self.s) if self.dragged and self.what != 'SELECT' else None
+            why = why_not_cut(self.s) if self.dragged and self.what in {'TRIM', 'SLICE'} else None
             if why:
                 self.close()
                 self.report({'WARNING'}, why)
@@ -110,6 +112,14 @@ class NS_OT_gesture(NeedsSession, bpy.types.Operator):
         self.view(context)
         sym = context.scene.native_sculpt.symmetry_x
         try:
+            if self.what == 'MASK':
+                if not self.dragged:
+                    # On the sculpt a click blurs the mask, or sharpens it with Alt. Beside it, it inverts.
+                    e.mask('INVERT' if e.raycast(*self.start) is None else 'SHARPEN' if self.alt else 'BLUR')
+                elif e.mask_shape(self.pts, not self.alt, sym) is None:
+                    e.mask('CLEAR')
+                done(s)
+                return {'FINISHED'}
             if not self.dragged:
                 if e.hide_click(*self.start) is None:
                     e.show_all()

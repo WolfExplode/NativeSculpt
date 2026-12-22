@@ -672,9 +672,9 @@ struct Cutter {
       pfor(nb, 1, [&](int b) {
         int f0 = b * BLK, f1 = std::min(B.nf, f0 + BLK);
         Block &k = n[b];
-        for (int f = f0; f < f1; f++) if (st[f] == P.cls) { k.f++; int c = B.fend(f) - B.fbeg(f); k.c += c; if (c != 4) q4 = false; }
+        for (int f = f0; f < f1; f++) if (st[f] == P.cls) { k.f++; int c = B.fend(f) - B.fbeg(f); k.c += c; if (c != 4 && q4) q4 = false; }
         k.loop = std::lower_bound(P.loop.begin(), P.loop.end(), f0, [](const Loop &l, int f) { return l.face < f; }) - P.loop.begin();
-        for (size_t i = k.loop; i < P.loop.size() && P.loop[i].face < f1; i++) { k.f++; k.c += P.loop[i].v.size(); if (P.loop[i].v.size() != 4) q4 = false; }
+        for (size_t i = k.loop; i < P.loop.size() && P.loop[i].face < f1; i++) { k.f++; k.c += P.loop[i].v.size(); if (P.loop[i].v.size() != 4 && q4) q4 = false; }
       });
       quads = quads && q4;
       for (auto &k : n) { int64_t f = k.f, c = k.c; k.f = nf; k.c = nc; nf += f; nc += c; }
@@ -693,7 +693,9 @@ struct Cutter {
     X.fv.alloc(nc);
     if (!quads) { X.foff.alloc(nf + 1); X.foff[nf] = (int)nc; }
     bool tris = !B.tri.empty();
-    Buf<int> from(maps || tris ? nf : 0);  // old face, or -2 - old face when the shape is new
+    Buf<uint16_t> og;  // polygroups of the old mesh
+    if (s.grp) og = s.groupsAt(0);
+    Buf<int> from(maps || tris || s.grp ? nf : 0);  // old face, or -2 - old face when the shape is new
     std::vector<std::pair<int, int>> fresh;  // corners at new vertices: corner, old face
     for (size_t p = 0; p < parts.size(); p++) {
       auto &P = parts[p];
@@ -756,6 +758,18 @@ struct Cutter {
         } else for (int c = X.fbeg(f) + 1; c + 1 < X.fend(f); c++) for (int v : {X.fbeg(f), c, c + 1}) X.tri.push_back(X.fv[v]);
         X.trio[f + 1] = (int)X.tri.size() / 3;
       }
+    }
+    if (s.grp) {  // the second part of a slice gets groups of its own
+      t->grp = std::make_shared<Groups>();
+      t->grp->F.alloc(nf);
+      int64_t second = parts.size() > 1 ? at[1][0].f : nf;
+      int top = parts.size() > 1 ? Session::topGroup(og) + 1 : 0;
+      pblocks(nf, 65536, [&](int64_t a, int64_t b) {
+        for (int64_t f = a; f < b; f++) {
+          int g = og[from[f] >= 0 ? from[f] : -2 - from[f]];
+          t->grp->F[f] = (uint16_t)(f < second ? g : (g + top) % 65536);
+        }
+      });
     }
     from.clear();
     int64_t all = total * (int64_t)parts.size();

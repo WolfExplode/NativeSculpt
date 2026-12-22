@@ -138,6 +138,7 @@ class NS_OT_stroke(bpy.types.Operator):
         if event.ctrl and event.shift:
             bpy.ops.native_sculpt.gesture('INVOKE_DEFAULT')
             return {'FINISHED'}
+        self.ctrl, self.sized = event.ctrl, 0
         rg, rd = context.region, context.region_data
         self.eng = s.eng
         self.region_ptr = rg
@@ -145,44 +146,61 @@ class NS_OT_stroke(bpy.types.Operator):
         self.eng.set_view(rd.perspective_matrix @ s.obj.matrix_world, rg.width, rg.height)
         x, y = event.mouse_region_x, event.mouse_region_y
         self.start = (x, y)
-        self.empty = self.eng.raycast(x, y) is None
-        if self.empty and not event.ctrl:
+        self.lazy, self.length = (x, y), 0
+        empty = self.eng.raycast(x, y) is None
+        if event.ctrl and (empty or st.mask_tool != 'BRUSH'):
+            bpy.ops.native_sculpt.gesture('INVOKE_DEFAULT', mask=True)
+            return {'FINISHED'}
+        if empty:
             return bpy.ops.view3d.rotate('INVOKE_DEFAULT') and {'FINISHED'}
-        brush, strength, invert = st.brush, st.strength, event.alt
+        brush, strength, size, invert = st.brush, st.strength, st.size, event.alt
         if event.ctrl:
-            brush, strength = 'MASK', 1.0
+            brush, strength, size = 'MASK', 1.0, st.mask_size or size
         elif event.shift:
-            brush, strength, invert = 'SMOOTH', st.smooth_strength, False
+            brush, strength, size = st.shift_brush, st.smooth_strength, st.shift_size or size
+        invert = invert and brush != 'SMOOTH'
+        if brush not in {'MOVE', 'HOOK'}:  # those have to stay under the pointer
+            self.length = st.lazy
         if brush == 'MORPH' and not s.morph_here():
             l = self.eng.info['morph_level']
             self.report({'WARNING'}, 'Store a morph target first' if l < 0 else f'The morph target belongs to level {l + 1}')
             return {'CANCELLED'}
-        if not self.empty:
-            tablet = event.is_tablet
-            self.eng.stroke_begin(brush, st.size, strength, invert, st.symmetry_x, st.falloff, st.spacing,
-                                  float(tablet and st.pressure_size), float(tablet and st.pressure_strength))
-            s.stroking = True
-            self.sample(event)
+        s.use_alpha(st.alpha)
+        tablet = event.is_tablet
+        self.eng.stroke_begin(brush, size, strength, invert, st.symmetry_x, st.falloff, st.spacing,
+                              float(tablet and st.pressure_size), float(tablet and st.pressure_strength))
+        s.stroking = True
+        self.sample(event)
         context.window_manager.modal_handler_add(self)
         rg.tag_redraw()
         return {'RUNNING_MODAL'}
 
     def sample(self, event):
-        self.eng.stroke_sample(event.mouse_region_x, event.mouse_region_y, event.pressure if event.is_tablet else 1.0)
+        x, y = event.mouse_region_x, event.mouse_region_y
+        a, b = self.lazy
+        d = math.dist((x, y), (a, b))
+        if self.length:  # the brush hangs on a string and only follows when that is tight
+            k = max(0.0, 1 - self.length / d) if d else 0.0
+            if not k and d:
+                return
+            x, y = a + (x - a) * k, b + (y - b) * k
+        self.lazy = x, y
+        self.sized = max(self.sized, math.dist(self.start, (event.mouse_region_x, event.mouse_region_y)))
+        self.eng.stroke_sample(x, y, event.pressure if event.is_tablet else 1.0)
 
     def modal(self, context, event):
         s = session.current
         if s is None or s.eng is not self.eng:
             return {'CANCELLED'}
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
-            if not self.empty:
-                self.sample(event)
-                self.region_ptr.tag_redraw()
+            self.sample(event)
+            self.region_ptr.tag_redraw()
             return {'RUNNING_MODAL'}
         if event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
-            if self.empty:
-                moved = math.dist(self.start, (event.mouse_region_x, event.mouse_region_y))
-                self.eng.mask('CLEAR' if moved > 5 else 'INVERT')
+            if self.ctrl and self.sized <= 5 and math.dist(self.start, (event.mouse_region_x, event.mouse_region_y)) <= 5:
+                # A click with Ctrl blurs the mask, or sharpens it with Alt.
+                self.eng.stroke_end(True)
+                self.eng.mask('SHARPEN' if event.alt else 'BLUR')
             return self.finish(context, False)
         if event.type in {'ESC', 'RIGHTMOUSE'} and event.value == 'PRESS':
             return self.finish(context, True)
@@ -190,8 +208,7 @@ class NS_OT_stroke(bpy.types.Operator):
 
     def finish(self, context, cancel):
         s = session.current
-        if not self.empty:
-            self.eng.stroke_end(cancel)
+        self.eng.stroke_end(cancel)
         s.stroking = False
         done(s)
         return {'CANCELLED'} if cancel else {'FINISHED'}
@@ -386,7 +403,15 @@ class NS_OT_morph(NeedsSession, bpy.types.Operator):
 class NS_OT_mask(NeedsSession, bpy.types.Operator):
     bl_idname = 'native_sculpt.mask'
     bl_label = 'Mask'
-    op: EnumProperty(items=[('CLEAR', 'Clear', ''), ('INVERT', 'Invert', ''), ('FILL', 'Fill', '')])
+    op: EnumProperty(items=[
+        ('CLEAR', 'Clear', 'Remove the mask'), ('INVERT', 'Invert', 'Exchange masked and free parts'),
+        ('FILL', 'Fill', 'Mask everything visible'), ('GROW', 'Grow', 'Widen the mask'),
+        ('SHRINK', 'Shrink', 'Narrow the mask'), ('BLUR', 'Blur', 'Soften the edge of the mask'),
+        ('SHARPEN', 'Sharpen', 'Harden the edge of the mask')])
+
+    @classmethod
+    def description(cls, context, p):
+        return next(i.description for i in cls.bl_rna.properties['op'].enum_items if i.identifier == p.op)
 
     def execute(self, context):
         session.current.eng.mask(self.op)
@@ -438,13 +463,22 @@ class NS_OT_brush(NeedsSession, bpy.types.Operator):
     bl_idname = 'native_sculpt.brush'
     bl_label = 'Choose Brush'
     brush: EnumProperty(items=BRUSH_ITEMS)
+    shift: BoolProperty(options={'SKIP_SAVE'})
 
     @classmethod
     def description(cls, context, p):
-        return next(b[2] for b in BRUSH_ITEMS if b[0] == p.brush)
+        return next(b[2] for b in BRUSH_ITEMS if b[0] == p.brush) + '.\nShift+click: use it while holding Shift'
+
+    def invoke(self, context, event):
+        self.shift = event.shift
+        return self.execute(context)
 
     def execute(self, context):
-        context.scene.native_sculpt.brush = self.brush
+        st = context.scene.native_sculpt
+        if not self.shift:
+            st.brush = self.brush
+        elif self.brush != 'MASK':
+            st.shift_brush = self.brush
         session.redraw()
         return {'FINISHED'}
 
@@ -457,6 +491,48 @@ class NS_OT_toggle(NeedsSession, bpy.types.Operator):
         st = context.scene.native_sculpt
         st.symmetry_x = not st.symmetry_x
         session.redraw()
+        return {'FINISHED'}
+
+
+class NS_OT_group(NeedsSession, bpy.types.Operator):
+    bl_idname = 'native_sculpt.group'
+    bl_label = 'Polygroups'
+    op: EnumProperty(items=[
+        ('NEW', 'Group', 'Make a polygroup from the mask and clear the mask. Without a mask: from what is visible'),
+        ('PARTS', 'Auto Groups', 'Give every connected part its own polygroup'),
+        ('CLEAR', 'Remove', 'Forget all polygroups')])
+
+    @classmethod
+    def description(cls, context, p):
+        return next(i.description for i in cls.bl_rna.properties['op'].enum_items if i.identifier == p.op)
+
+    def execute(self, context):
+        s = session.current
+        try:
+            r = {'NEW': s.eng.group_new, 'PARTS': s.eng.group_parts, 'CLEAR': s.eng.group_clear}[self.op]()
+        except EngineError as x:
+            self.report({'WARNING'}, str(x))
+            return {'CANCELLED'}
+        if not r:
+            self.report({'INFO'}, 'Nothing to group' if self.op != 'CLEAR' else 'There are no polygroups')
+            return {'CANCELLED'}
+        done(s)
+        return {'FINISHED'}
+
+
+class NS_OT_other_size(NeedsSession, bpy.types.Operator):
+    bl_idname = 'native_sculpt.other_size'
+    bl_label = 'Size of the Shift or Mask Brush'
+    prop: EnumProperty(items=[('shift_size', 'Shift Size', ''), ('mask_size', 'Mask Size', '')])
+    step: IntProperty()
+
+    def execute(self, context):
+        st = context.scene.native_sculpt
+        old = getattr(st, self.prop) or st.size
+        by = max(1, round(old * 0.1))
+        setattr(st, self.prop, max(1, old + self.step * by))
+        if context.area:
+            context.area.tag_redraw()
         return {'FINISHED'}
 
 
@@ -485,7 +561,7 @@ class NativeSculptTool(bpy.types.WorkSpaceTool):
 
 
 CLASSES = (NS_OT_start, NS_OT_stop, NS_OT_recover, NS_OT_discard, NS_OT_stroke, NS_OT_undo, NS_OT_redo, NS_OT_divide,
-           NS_OT_level, NS_OT_delete_higher, NS_OT_delete_lower, NS_OT_reconstruct, NS_OT_cage, NS_OT_morph, NS_OT_mask, NS_OT_layer, NS_OT_brush, NS_OT_toggle)
+           NS_OT_level, NS_OT_delete_higher, NS_OT_delete_lower, NS_OT_reconstruct, NS_OT_cage, NS_OT_morph, NS_OT_mask, NS_OT_layer, NS_OT_brush, NS_OT_toggle, NS_OT_group, NS_OT_other_size)
 
 _keys = []
 _cursor = None
@@ -498,6 +574,31 @@ def _key(km, idname, type_, props=None, **mods):
     _keys.append((km, k))
 
 
+def cursor_size(st):
+    """Radius of the brush the held keys select."""
+    ctrl, shift = _held
+    return (st.mask_size if ctrl and not shift else st.shift_size if shift and not ctrl else 0) or st.size
+
+
+_held = (False, False)
+
+
+class NS_OT_held(NeedsSession, bpy.types.Operator):
+    bl_idname = 'native_sculpt.held'
+    bl_label = 'Show the Brush of the Held Keys'
+    bl_options = {'INTERNAL'}
+
+    def invoke(self, context, event):
+        global _held
+        _held = (event.ctrl, event.shift)
+        if context.area:
+            context.area.tag_redraw()
+        return {'PASS_THROUGH'}
+
+
+CLASSES += (NS_OT_held,)
+
+
 def draw_cursor(xy):
     s, c = session.current, bpy.context
     if s is None or s.orphan or s.gesture or c.mode != 'OBJECT' or c.region is None or c.region_data is None:
@@ -506,7 +607,7 @@ def draw_cursor(xy):
     if t is None or t.idname != TOOL:
         return
     st = c.scene.native_sculpt
-    r, n = st.size, 64
+    r, n = cursor_size(st), 64
     pts = [(xy[0] + r * math.cos(i * math.tau / n), xy[1] + r * math.sin(i * math.tau / n)) for i in range(n + 1)]
     sh = gpu.shader.from_builtin('UNIFORM_COLOR')
     gpu.state.blend_set('ALPHA')
@@ -538,8 +639,21 @@ def register():
         _key(km, 'native_sculpt.radial', 'F', {'prop': 'size'})
         _key(km, 'native_sculpt.radial', 'U', {'prop': 'strength'})
         _key(km, 'native_sculpt.radial', 'F', {'prop': 'strength'}, shift=True)
-        for i, b in enumerate(('CLAY', 'DRAW', 'MOVE', 'INFLATE', 'CREASE', 'SMOOTH', 'MASK', 'MORPH')):
-            _key(km, 'native_sculpt.brush', ('ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', 'EIGHT')[i], {'brush': b})
+        _key(km, 'native_sculpt.group', 'W', {'op': 'NEW'}, ctrl=True)
+        for k, op in (('EQUAL', 'GROW'), ('NUMPAD_PLUS', 'GROW'), ('MINUS', 'SHRINK'), ('NUMPAD_MINUS', 'SHRINK')):
+            _key(km, 'native_sculpt.mask', k, {'op': op}, ctrl=True)
+        for k, step in (('WHEELUPMOUSE', 1), ('WHEELDOWNMOUSE', -1)):
+            _key(km, 'native_sculpt.other_size', k, {'prop': 'shift_size', 'step': step}, shift=True)
+            _key(km, 'native_sculpt.other_size', k, {'prop': 'mask_size', 'step': step}, ctrl=True)
+        _key(km, 'native_sculpt.radial', 'RIGHTMOUSE', {'prop': 'mask_size', 'hold': True}, ctrl=True)
+        for k in ('LEFT_CTRL', 'RIGHT_CTRL', 'LEFT_SHIFT', 'RIGHT_SHIFT'):
+            for value in ('PRESS', 'RELEASE'):
+                i = km.keymap_items.new('native_sculpt.held', k, value, any=True)
+                _keys.append((km, i))
+        keys = ('ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', 'EIGHT', 'NINE', 'ZERO')
+        for k, b in zip(keys, ('CLAY', 'DRAW', 'MOVE', 'INFLATE', 'CREASE', 'SMOOTH', 'MASK', 'MORPH', 'BUILDUP', 'TRIM')):
+            _key(km, 'native_sculpt.brush', k, {'brush': b})
+            _key(km, 'native_sculpt.brush', k, {'brush': b}, shift=True)  # chooses the Shift brush
     if not bpy.app.background:
         _cursor = bpy.types.WindowManager.draw_cursor_add(draw_cursor, (), 'VIEW_3D', 'WINDOW')
 
@@ -561,11 +675,13 @@ class NS_OT_radial(NeedsSession, bpy.types.Operator):
     bl_idname = 'native_sculpt.radial'
     bl_label = 'Adjust Brush'
     bl_description = 'Drag left or right to change the brush'
-    prop: EnumProperty(items=[('size', 'Size', ''), ('strength', 'Strength', '')])
+    prop: EnumProperty(items=[('size', 'Size', ''), ('strength', 'Strength', ''), ('mask_size', 'Mask Size', '')])
+    hold: BoolProperty(options={'SKIP_SAVE'})  # done when the button is let go
 
     def invoke(self, context, event):
         self.st = context.scene.native_sculpt
         self.old = getattr(self.st, self.prop)
+        self.base = self.old or self.st.size
         self.x = event.mouse_x
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
@@ -573,14 +689,16 @@ class NS_OT_radial(NeedsSession, bpy.types.Operator):
     def modal(self, context, event):
         if event.type == 'MOUSEMOVE':
             d = event.mouse_x - self.x
-            if self.prop == 'size':
-                self.st.size = max(1, int(self.old + d))
+            if self.prop != 'strength':
+                setattr(self.st, self.prop, max(1, int(self.base + d)))
             else:
                 self.st.strength = self.old + d / 300
             if context.area:
-                context.area.header_text_set(f'{self.prop.title()}: {getattr(self.st, self.prop):.3g}   (click to confirm)')
+                context.area.header_text_set(f'{self.prop.replace("_", " ").title()}: {getattr(self.st, self.prop):.3g}'
+                                             + ('' if self.hold else '   (click to confirm)'))
                 context.area.tag_redraw()
-        elif event.type in {'LEFTMOUSE', 'RET'} and event.value == 'PRESS':
+        elif (event.type == 'RIGHTMOUSE' and event.value == 'RELEASE') if self.hold else (
+                event.type in {'LEFTMOUSE', 'RET'} and event.value == 'PRESS'):
             context.area.header_text_set(None)
             return {'FINISHED'}
         elif event.type in {'RIGHTMOUSE', 'ESC'} and event.value == 'PRESS':

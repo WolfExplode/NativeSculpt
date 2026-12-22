@@ -219,3 +219,28 @@ def write_blob(eng, blob, name):
 
 def read_blob(blob):
     return E.Engine.deserialize(positions(blob), len(blob.vertices) * 12)
+
+
+def alpha(image, limit=1024):
+    """Brightness of an image as a square array of 0..1, or None when it has no pixels."""
+    w, h = image.size
+    if not w or not h:
+        return None
+    a = np.empty(w * h * image.channels, np.float32)
+    image.pixels.foreach_get(a)
+    a = a.reshape(h, w, image.channels)
+    c = image.channels
+    g = a[..., :3] @ np.array([0.2126, 0.7152, 0.0722], np.float32) if c >= 3 else a[..., 0].copy()
+    if c in (2, 4):
+        g *= a[..., -1]
+    n = min(limit, max(w, h))
+    # Average what falls into one cell of a smaller image, repeat what a larger one needs.
+    k = max(1, -(-max(w, h) // n))
+    if k > 1:
+        g = np.pad(g, ((0, -h % k), (0, -w % k)), 'edge')
+        g = g.reshape(g.shape[0] // k, k, g.shape[1] // k, k).mean((1, 3))
+    m = max(g.shape)
+    out = np.zeros((m, m), np.float32)  # not square: centered
+    y, x = (m - g.shape[0]) // 2, (m - g.shape[1]) // 2
+    out[y:y + g.shape[0], x:x + g.shape[1]] = g
+    return np.clip(np.nan_to_num(out), 0, 1)

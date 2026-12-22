@@ -8,6 +8,7 @@
 #include "common.h"
 
 constexpr int CHUNK_FACES = 8192;
+constexpr int LODS = 4;  // index buffers: every face, then 4, 16 and 64 faces drawn as one
 
 struct Edge {
   int v0, v1, f0, f1;  // f1: -1 boundary, -2 non-manifold
@@ -23,6 +24,14 @@ struct Chunk {
   V3 axis{0, 0, 1};          // cone containing all face normals
   float cutoff = 1;          // sine of its half angle, 1 when wider than a hemisphere
   float edge = 0;            // mean face width
+};
+
+struct Box {
+  V3 lo, hi;
+  void add(const Box &b) {
+    lo = {std::min(lo.x, b.lo.x), std::min(lo.y, b.lo.y), std::min(lo.z, b.lo.z)};
+    hi = {std::max(hi.x, b.hi.x), std::max(hi.y, b.hi.y), std::max(hi.z, b.hi.z)};
+  }
 };
 
 struct Level {
@@ -48,12 +57,15 @@ struct Level {
   Buf<V3> P, N, D, inj;
   Buf<float> M;
   std::vector<Chunk> ch;
+  // Bounds again, close together in memory, and of every 32 chunks in a row: each dab asks for them.
+  std::vector<Box> box, group;
+  std::vector<uint8_t> regroup;  // groups with a changed chunk
   std::vector<uint8_t> draw;    // needs normals + upload
   std::vector<uint8_t> up;      // vertices changed since the last upload to OpenGL
   std::vector<uint8_t> dirtyD;  // D no longer matches P
   float edgeLen = 0;
   bool closed = false;
-  int lods = 1;  // coarser index buffers available: 1, 2 or 3
+  int lods = 1;  // index buffers available, up to LODS
 
   // P must be rebuilt from the level below. PART: only where `moved` says that level changed.
   enum { FRESH, ALL, PART };
@@ -230,6 +242,9 @@ struct Level {
     int n = (int)bounds.size() - 1;
     ch.clear();
     ch.resize(n);
+    box.assign(n, {});
+    group.assign((n + 31) / 32, {});
+    regroup.assign(group.size(), 1);
     Buf<int> maxv(n);
     pfor(n, 1, [&](int i) {
       Chunk &c = ch[i];
@@ -283,42 +298,90 @@ struct Level {
     for (int i = 1; i + 1 < n; i++) sum += cross(P[fv[s + i]] - o, P[fv[s + i + 1]] - o);
     return sum;
   }
+  // Calls f(first, last) for the groups of chunks that pass test(box).
+  template <class Test, class F> void eachGroup(Test &&test, F &&f) {
+    for (size_t g = 0; g < group.size(); g++) {
+      if (regroup[g]) {
+        regroup[g] = 0;
+        group[g] = box[g * 32];
+        for (size_t i = g * 32 + 1; i < std::min(ch.size(), g * 32 + 32); i++) group[g].add(box[i]);
+      }
+      if (test(group[g])) f((int)g * 32, (int)std::min(ch.size(), g * 32 + 32));
+    }
+  }
   void chunkBounds(int i) {
     Chunk &c = ch[i];
-    V3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
-    auto ext = [&](V3 p) {
-      lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
-      hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
-    };
+    __m128 lo = _mm_set1_ps(1e30f), hi = _mm_set1_ps(-1e30f);
+    auto ext = [&](const V3 &q) { __m128 p = load3(q); lo = _mm_min_ps(p, lo); hi = _mm_max_ps(p, hi); };
     for (int v = c.v0; v < c.v1; v++) ext(P[v]);
     for (int v : c.foreign) ext(P[v]);
-    c.lo = lo;
-    c.hi = hi;
+    c.lo = get3(lo);
+    c.hi = get3(hi);
+    box[i] = {c.lo, c.hi};
+    regroup[i / 32] = 1;
   }
   // Normals, bounds and facing of one chunk, from positions only.
   void chunkNormals(int i) {
     Chunk &c = ch[i];
     int f0 = c.f0, n = c.f1 - c.f0;
-    thread_local std::vector<V3> FN, sum;
-    FN.resize(n);
-    sum.assign(c.v1 - c.v0, V3{0, 0, 0});
-    V3 s{0, 0, 0};
+    int m = c.v1 - c.v0;
+    thread_local Buf<__m128> FN, sum;
+    if ((int)FN.n < n + 4) FN.alloc(n + 4);
+    if ((int)sum.n < m + 4) sum.alloc(m + 4);
+    std::memset(sum.p, 0, (m + 4) * sizeof(__m128));
+    __m128 s = _mm_setzero_ps();
     for (int f = 0; f < n; f++) {
-      V3 q = FN[f] = faceNormal(f0 + f);
-      s += q;
-      for (int k = fbeg(f0 + f), e2 = fend(f0 + f); k < e2; k++) if (fv[k] >= c.v0) sum[fv[k] - c.v0] += q;
+      __m128 q;
+      if (quads) {  // the same as faceNormal
+        const int *i4 = fv.p + (size_t)(f0 + f) * 4;
+        __m128 a = _mm_sub_ps(load3(P[i4[2]]), load3(P[i4[0]])), b = _mm_sub_ps(load3(P[i4[3]]), load3(P[i4[1]]));
+        constexpr int YZX = _MM_SHUFFLE(3, 0, 2, 1);
+        q = _mm_sub_ps(_mm_mul_ps(a, _mm_shuffle_ps(b, b, YZX)), _mm_mul_ps(_mm_shuffle_ps(a, a, YZX), b));
+        q = _mm_shuffle_ps(q, q, YZX);
+        for (int k = 0; k < 4; k++) if (i4[k] >= c.v0) sum[i4[k] - c.v0] = _mm_add_ps(sum[i4[k] - c.v0], q);
+      } else {
+        q = set3(faceNormal(f0 + f));
+        for (int k = fbeg(f0 + f), e2 = fend(f0 + f); k < e2; k++) if (fv[k] >= c.v0) sum[fv[k] - c.v0] = _mm_add_ps(sum[fv[k] - c.v0], q);
+      }
+      FN[f] = q;
+      s = _mm_add_ps(s, q);
     }
-    float area = 0, mn = 1;
-    c.axis = norm(s);
-    for (int f = 0; f < n; f++) {
-      float l = len(FN[f]);
-      area += l;
-      if (l > 0) mn = std::min(mn, dot(FN[f], c.axis) / l);
+    c.axis = norm(get3(s));
+    __m128 ax = _mm_set1_ps(c.axis.x), ay = _mm_set1_ps(c.axis.y), az = _mm_set1_ps(c.axis.z);
+    __m128 areas = _mm_setzero_ps(), least = _mm_set1_ps(1), zero = _mm_setzero_ps(), one = _mm_set1_ps(1);
+    for (int f = n; f < ((n + 3) & ~3); f++) FN[f] = zero;
+    for (int f = 0; f < n; f += 4) {
+      __m128 x = FN[f], y = FN[f + 1], z = FN[f + 2], w = FN[f + 3];
+      _MM_TRANSPOSE4_PS(x, y, z, w);
+      __m128 l = _mm_sqrt_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(x, x), _mm_mul_ps(y, y)), _mm_mul_ps(z, z)));
+      __m128 d = _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, ax), _mm_mul_ps(y, ay)), _mm_mul_ps(z, az));
+      __m128 some = _mm_cmpgt_ps(l, zero);
+      areas = _mm_add_ps(areas, l);
+      least = _mm_min_ps(least, _mm_blendv_ps(one, _mm_div_ps(d, _mm_blendv_ps(one, l, some)), some));
     }
+    alignas(16) float a4[4], m4[4];
+    _mm_store_ps(a4, areas);
+    _mm_store_ps(m4, least);
+    float area = a4[0] + a4[1] + a4[2] + a4[3], mn = std::min(std::min(m4[0], m4[1]), std::min(m4[2], m4[3]));
     c.cutoff = mn <= 0.05f ? 1.0f : std::sqrt(1 - mn * mn);
     c.edge = std::sqrt(0.5f * area / std::max(1, n));
-    for (auto &o : c.outer) sum[o.first - c.v0] += faceNormal(o.second);
-    for (int v = c.v0; v < c.v1; v++) N[v] = norm(sum[v - c.v0]);
+    for (auto &o : c.outer) sum[o.first - c.v0] = _mm_add_ps(sum[o.first - c.v0], set3(faceNormal(o.second)));
+    __m128 tiny = _mm_set1_ps(1e-37f);
+    int v = 0;
+    for (; v + 4 < m; v += 4) {  // stores reach into the next vertex, so the last ones are done singly
+      __m128 x = sum[v], y = sum[v + 1], z = sum[v + 2], w = sum[v + 3];
+      _MM_TRANSPOSE4_PS(x, y, z, w);
+      __m128 l2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, x), _mm_mul_ps(y, y)), _mm_mul_ps(z, z));
+      __m128 ok = _mm_cmpgt_ps(l2, tiny), i = _mm_div_ps(one, _mm_sqrt_ps(_mm_blendv_ps(one, l2, ok)));
+      x = _mm_and_ps(ok, _mm_mul_ps(x, i));
+      y = _mm_and_ps(ok, _mm_mul_ps(y, i));
+      z = _mm_blendv_ps(one, _mm_mul_ps(z, i), ok);
+      w = zero;
+      _MM_TRANSPOSE4_PS(x, y, z, w);
+      float *o = &N[c.v0 + v].x;
+      _mm_storeu_ps(o, x); _mm_storeu_ps(o + 3, y); _mm_storeu_ps(o + 6, z); _mm_storeu_ps(o + 9, w);
+    }
+    for (; v < m; v++) N[c.v0 + v] = norm(get3(sum[v]));
     chunkBounds(i);
   }
   void allNormals() {

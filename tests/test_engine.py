@@ -146,10 +146,10 @@ def test_draw_chunks_cover_mesh():
 
 
 def test_lods_and_culling():
-    e = fresh(5); n = e.info['chunks']; assert e.lods() == 3
+    e = fresh(5); n = e.info['chunks']; assert e.lods() == 4
     v = e.chunk_sizes(); off = np.concatenate([[0], np.cumsum(v)]).astype(np.int64)
     buf = np.empty((off[-1], 4), np.float32); e.fill_verts(np.arange(n, dtype=np.int32), off, buf)
-    for lod in (1, 2):
+    for lod in (1, 2, 3):
         tr, k = e.chunk_tris(lod); a = 0; to = np.concatenate([[0], np.cumsum(k)])
         for c in range(n):
             p = buf[off[c]:off[c + 1], :3][tr[to[c]:to[c + 1]]].astype(float)
@@ -181,7 +181,7 @@ def test_lod_mix_is_watertight():
 
 
 def test_every_brush_changes_and_undoes():
-    for b in ('DRAW', 'CLAY', 'MOVE', 'INFLATE', 'CREASE', 'SMOOTH'):
+    for b in ('DRAW', 'CLAY', 'MOVE', 'INFLATE', 'CREASE', 'SMOOTH', 'BUILDUP', 'FLATTEN', 'TRIM', 'PINCH', 'HOOK', 'LAYER'):
         e = fresh(3)
         if b == 'SMOOTH':
             e.positions()[:] += RNG.normal(0, .004, e.positions().shape).astype(np.float32)
@@ -192,7 +192,7 @@ def test_every_brush_changes_and_undoes():
         assert moved.any(), b
         assert np.abs(p1 - p0).max() < .6 and np.isfinite(p1).all(), b
         assert (p0[moved][:, 2] > 0).all(), b + ' touched the far side'
-        out = {'DRAW': 1, 'CLAY': 1, 'INFLATE': 1, 'CREASE': -1}.get(b)
+        out = {'DRAW': 1, 'CLAY': 1, 'INFLATE': 1, 'CREASE': -1, 'BUILDUP': 1, 'LAYER': 1}.get(b)
         if out:
             d = ((p1 - p0) * p0).sum(1)[moved].sum()
             assert d * out > 0, (b, d)
@@ -871,9 +871,144 @@ def test_cut_difficult_meshes():
         assert np.isfinite(e.positions()).all(); e.divide(); assert np.isfinite(e.positions()).all()
 
 
+def test_raycast_against_all_triangles():
+    """The quick ray test must find what testing every triangle finds."""
+    rng = np.random.default_rng(5); proj = np.array([[1.2, 0, 0, 0], [0, 1.2, 0, 0], [0, 0, -1.02, 1.9], [0, 0, -1, 2.2]])
+    far = MVP.copy(); far[0, 3] = 40; moved = np.array([40 * 1.5, 0, 0])
+    for m, shift in ((MVP, 0), (proj, 0), (far, moved)):
+        e = fresh(3); p0 = snap(e); e.sync_positions((p0 * (1 + .15 * np.sin(7 * p0[:, [1, 2, 0]])) - shift).astype(np.float32), 0); e.refresh(); e.set_view(m, 600, 600)
+        q = quads(e); P = e.positions().astype(float); T = P[np.concatenate([q[:, :3], q[:, [0, 2, 3]]])]; inv = np.linalg.inv(m); hits = 0
+        for x, y in rng.uniform(60, 540, (60, 2)):
+            a, b = (inv @ [x / 300 - 1, y / 300 - 1, z, 1] for z in (-1, .99)); o = a[:3] / a[3]; d = b[:3] / b[3] - o; d /= np.linalg.norm(d)
+            e1, e2, s = T[:, 1] - T[:, 0], T[:, 2] - T[:, 0], o - T[:, 0]; p = np.cross(d, e2); det = (e1 * p).sum(1); det[det == 0] = np.nan
+            u = (s * p).sum(1) / det; w = np.cross(s, e1); v = (w @ d) / det; t = (e2 * w).sum(1) / det; ok = (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 0); h = e.raycast(x, y)
+            if not ok.any(): continue  # rays along the very edge may differ
+            hits += 1; assert h is not None and np.linalg.norm(h[:3] - (o + d * t[ok].min())) < 2e-3 * max(1, np.abs(o).max() * .05), (x, y, h, o + d * t[ok].min())
+        assert hits > 20, hits
+
+
+# ---------------------------------------------------------------- 0.6: brushes, alpha, mask tools, polygroups
+
+def test_flatten_and_trim():
+    e = fresh(4); e.positions()[:] *= 1 + .02 * np.sin(e.positions()[:, :1] * 40); e.refresh(); p0 = snap(e)
+    near = np.hypot(p0[:, 0], p0[:, 1]) < .1; near &= p0[:, 2] > 0
+    def bumps(p): q = p[near]; a = np.c_[q[:, :2], np.ones(len(q))]; return np.std(q[:, 2] - a @ np.linalg.lstsq(a, q[:, 2], rcond=None)[0])
+    for b in ('FLATTEN', 'TRIM'):
+        stroke(e, b, ((290, 300), (310, 300)), 12, size=80, strength=1); p = snap(e); assert bumps(p) < bumps(p0) * .6, (b, bumps(p), bumps(p0))
+        if b == 'TRIM': assert ((p - p0) * p0).sum(1).max() < 1e-3, 'trim must not raise the surface'
+        e.undo(); assert (snap(e) == p0).all()
+
+
+def test_pinch_gathers():
+    e = fresh(4); p0 = snap(e); d = lambda p, on: np.abs(p[on][:, 1]).mean(); on = (np.abs(p0[:, 1]) < .08) & (np.abs(p0[:, 0]) < .1) & (p0[:, 2] > 0)
+    line = ((240, 300), (360, 300)); stroke(e, 'PINCH', line, 30, strength=1); assert d(snap(e), on) < d(p0, on) * .9; e.undo()
+    stroke(e, 'PINCH', line, 30, strength=1, invert=True); assert d(snap(e), on) > d(p0, on) * 1.02
+
+
+def test_layer_brush_has_one_height():
+    e = fresh(4); p0 = snap(e); h = lambda: np.linalg.norm(snap(e) - p0, axis=1).max()
+    stroke(e, 'LAYER', ((260, 300), (340, 300)), 10, strength=1); once = h()
+    e.undo(); e.stroke_begin('LAYER', size=40, strength=1)
+    for i in range(80): e.stroke_sample(300 + 40 * np.sin(i), 300)
+    e.stroke_end(); assert once * .8 < h() < once * 1.4, (once, h())
+
+
+def test_snake_hook_follows():
+    for sym in (False, True):
+        e = fresh(4); p0 = snap(e); stroke(e, 'HOOK', ((400, 400), (560, 560)), 20, size=50, strength=1, sym_x=sym); p = snap(e)
+        assert np.isfinite(p).all() and p[:, 0].max() > p0[:, 0].max() + .1, p[:, 0].max()
+        m = np.abs(p - p0).max(1) > 0; assert (p0[m][:, 0] < -.1).any() == sym
+        if sym: assert abs(p[:, 0].max() + p[:, 0].min()) < 1e-3
+        close(e.normals(), ref_normals(e), 5e-2); e.undo(); assert (snap(e) == p0).all()
+
+
+def test_alpha():
+    e = fresh(4); p0 = snap(e); a = np.zeros((32, 32), np.float32); a[16:, 16:] = 1  # upper right quarter only
+    e.set_alpha(a); stroke(e, 'DRAW', ((300, 300), (300, 300)), 1, size=100, strength=1); m = np.abs(snap(e) - p0).max(1) > 1e-6
+    assert m.any() and p0[m][:, 0].min() > -.03 and p0[m][:, 1].min() > -.03; e.undo()
+    stroke(e, 'DRAW', ((400, 300), (400, 300)), 1, size=60, strength=1, sym_x=True); m = np.abs(snap(e) - p0).max(1) > 1e-6; x = np.sort(p0[m][:, 0]); assert abs(x[0] + x[-1]) < 1e-3; e.undo()
+    stroke(e, 'SMOOTH', strength=1); e.undo(); e.set_alpha(None); stroke(e, 'DRAW', ((300, 300), (300, 300)), 1, size=100); assert p0[np.abs(snap(e) - p0).max(1) > 0][:, 0].min() < -.1
+
+
+def test_mask_shape():
+    e = fresh(3); p = snap(e); box = lambda x0, y0, x1, y1: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    assert e.mask_shape(box(310, 250, 420, 350)); m = e.mask_values().copy(); on = m == 1
+    s = p * 200 + 300; want = (s[:, 0] > 310) & (s[:, 0] < 420) & (s[:, 1] > 250) & (s[:, 1] < 350); assert (on == want).mean() > .999 and set(np.unique(m)) == {0, 1}
+    assert e.mask_shape(box(310, 250, 420, 350)) is False and e.mask_shape(box(1, 1, 20, 20)) is None and e.info['undo'] == 4
+    assert e.mask_shape(box(350, 200, 500, 400), False); assert e.mask_values().sum() < m.sum(); e.undo(); assert (e.mask_values() == m).all(); e.undo(); assert not e.has_mask()
+    e.mask_shape(box(350, 250, 420, 350), True, True); m = e.mask_values(); assert m[p[:, 0] < 0].sum() == m[p[:, 0] > 0].sum() > 0
+    e.mask('CLEAR'); e.hide_shape([(300, 0), (600, 0), (600, 600), (300, 600)], True); e.mask_shape(box(200, 200, 400, 400)); assert e.mask_values()[p[:, 0] < -.1].max() == 0, 'hidden parts stay free'
+
+
+def test_mask_filters():
+    e = fresh(4); e.mask_shape([(260, 260), (340, 260), (340, 340), (260, 340)]); m = e.mask_values().copy()
+    def after(op): e.mask(op); r = e.mask_values().copy(); e.undo(); assert (e.mask_values() == m).all(), op; return r
+    g, s, b = after('GROW'), after('SHRINK'), after('BLUR'); assert (g >= m).all() and g.sum() > m.sum() and (s <= m).all() and s.sum() < m.sum()
+    assert ((b > 0) & (b < 1)).any() and b.min() >= 0 and b.max() <= 1; n = e.info['undo']; e.mask('SHARPEN'); assert e.info['undo'] == n, 'nothing to sharpen'
+    e.mask('BLUR'); soft = ((e.mask_values() > .05) & (e.mask_values() < .95)).sum(); e.mask('SHARPEN'); assert ((e.mask_values() > .05) & (e.mask_values() < .95)).sum() < soft
+    # Growing by one ring, against a plain calculation.
+    e = fresh(1); q = quads(e); v = q[5][0]; e.mask_values()[v] = 1; e.mask('GROW'); want = {int(v)}
+    for f in q:
+        for j in range(4):
+            if f[j] == v: want |= {int(f[j - 1]), int(f[(j + 1) % 4])}
+    assert set(np.nonzero(e.mask_values())[0].tolist()) == want
+
+
+def quads(e):
+    i = e.info; a = [np.empty(n, np.int32) for n in (i['corners'], i['corners'], 2 * e.edge_count(), i['faces'])]
+    e.topology(*a); return a[0].reshape(-1, 4)
+
+
+HALF = [(300, 0), (600, 0), (600, 600), (300, 600)]
+def centers(e): q = quads(e); return snap(e)[q].mean(1)
+
+
+def test_polygroups():
+    e = fresh(3); assert e.groups() is None and not e.info['grouped'] and not e.group_clear()
+    e.mask_shape(HALF); n = e.info['undo']; assert e.group_new(); assert e.info['undo'] == n + 1 and not e.has_mask(), 'grouping clears the mask in the same step'
+    g = e.groups(); x = centers(e)[:, 0]; assert (g[x > .05] == 1).all() and (g[x < -.05] == 0).all()
+    e.undo(); assert e.groups() is None and e.has_mask(); e.redo(); assert (e.groups() == g).all() and not e.has_mask()
+    assert e.hide_click(400, 300); assert e.info['hidden'] == (g == 0).sum()  # isolates the group
+    e.show_all(); e.hide_click(200, 300); assert e.info['hidden'] == (g == 1).sum(); assert e.group_new(); assert set(np.unique(e.groups())) == {1, 2}; e.show_all()
+    # Levels: finer ones inherit, coarser ones follow, and grouping on a low level keeps the rest.
+    g = e.groups().copy(); e.divide(); assert (e.groups() == np.repeat(g, 4)).all(); e.set_level(1); c = e.groups().copy(); assert len(c) == e.info['faces'] and (c == g.reshape(-1, 16)[:, 0]).all()
+    e.mask_shape([(0, 300), (600, 300), (600, 600), (0, 600)]); e.group_new(); low = e.groups().copy(); assert set(np.unique(low)) == {1, 2, 3}; e.set_level(4); assert (e.groups().reshape(-1, 64) == low[:, None]).mean() > .99
+    top = e.groups().copy(); e.set_level(2); e.delete_higher(); assert (e.groups() == top.reshape(-1, 16)[:, 0]).all(); e.undo(); e.set_level(4); assert (e.groups() == top).all()
+    b = np.empty(e.serialized_size(), np.uint8); e.serialize(b); f = E.Engine.deserialize(b, len(b)); assert (f.groups() == top).all() and f.info['grouped']
+    e.set_level(2); g2 = e.groups().copy(); e.delete_lower(); assert (e.groups() == g2).all(); e.set_level(2); assert (e.groups() == top).all()
+    e.undo(); e.set_level(4); assert (e.groups() == top).all(); e.group_clear(); assert e.groups() is None; e.undo(); assert (e.groups() == top).all()
+
+
+def test_polygroups_reconstruct():
+    e = single(3); e.mask_shape(HALF); e.group_new(); g = e.groups().copy(); e.reconstruct()
+    assert e.info['levels'] == 2; y = centers(e)[:, 0]; h = e.groups(); assert (h == 1).sum() == (g == 1).sum() and (h[y > .05] == 1).all() and (h[y < -.05] == 0).all(); e.undo(); assert (e.groups() == g).all()
+
+
+def test_polygroups_cut():
+    e = single(3); e.mask_shape(HALF); e.group_new(); assert e.cut([(0, 300), (600, 306)], 'KEEP'); c = centers_any(e); g = e.groups(); up = c[:, 1] > .05  # the cap has one group
+    assert (g[up & (c[:, 0] > .05)] == 1).all() and (g[up & (c[:, 0] < -.05)] == 0).all()
+    e.undo(); assert len(e.groups()) == e.info['faces']; assert e.cut([(0, 300), (600, 306)], 'SLICE'); g = e.groups(); c = centers_any(e); assert set(np.unique(g)) == {0, 1, 2, 3}
+    up = c[:, 1] > .05; down = c[:, 1] < -.05; assert not set(np.unique(g[up])) & set(np.unique(g[down]))
+    e.group_parts(); assert set(np.unique(e.groups())) == {1, 2}; view(e); assert e.hide_click(300, 400) and 0 < e.info['hidden'] < e.info['faces']
+
+
+def centers_any(e):
+    cv, off = e.base_topology(); o = np.empty((e.info['verts'], 3), np.float32); e.get_positions(o); return np.add.reduceat(o[cv], off[:-1]) / np.diff(off)[:, None]
+
+
 def main():
     names = [n for n in globals() if n.startswith('test_')]
     pick = sys.argv[1:]
+    if not pick:  # six processes, each with every sixth test
+        import subprocess
+        ps = [subprocess.Popen([sys.executable, __file__, *names[i::6]], env={**os.environ, 'NS_THREADS': '4'}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for i in range(6)]
+        out = [p.communicate()[0] for p in ps]
+        bad = sum(p.returncode != 0 for p in ps)
+        print('\n'.join(l for o in out for l in o.splitlines() if not l.startswith('ENGINE TESTS')))
+        ran = sum(l.startswith(('PASS', 'FAIL')) for o in out for l in o.splitlines())
+        bad = bad or ran != len(names)
+        print(f'ENGINE TESTS: {"FAILED" if bad else "all passed"} ({ran} of {len(names)} ran)')
+        return bad
     bad = 0
     for n in names:
         if pick and n not in pick: continue

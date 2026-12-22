@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "native_sculpt"
-version = "0.5.0"
+version = "0.6.1"
 name = "NativeSculpt"
 tagline = "Fast sculpting of dense meshes with a native engine"
 maintainer = "WolfExplode"

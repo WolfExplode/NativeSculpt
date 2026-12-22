@@ -123,7 +123,9 @@ def run(gen, delay=1.0):
 def run_tests(tests):
     def g():
         bad = 0; pick = [a for a in ARGS if a.startswith('test_')]
-        for t in tests:
+        part = next((a[5:].split('/') for a in ARGS if a.startswith('part=')), None)  # part=1/3: every third test
+        mine = tests[int(part[0]) - 1::int(part[1])] if part else tests
+        for t in mine:
             if pick and t.__name__ not in pick: continue
             a = time.perf_counter()
             try:
