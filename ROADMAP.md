@@ -29,8 +29,8 @@ is not slower than before.
 - Works in the real Sculpt Mode, with one undo history and Blender's brushes, tools, menus and shortcuts
 - Wireframe that shows the level the screen has room for
 - Mirror on Y and Z, custom falloff curves, lights and color of Solid shading
-- Polygroups are Blender's face sets, in the mesh
-- Next: the Draw Face Sets brush, matcaps, Auto-Smooth, hidden parts saved in the file
+- Polygroups are Blender's face sets, in the mesh, with Blender's brush for them
+- Next: matcaps, Auto-Smooth, hidden parts saved in the file
 
 **Later: whole-surface speed and memory**
 - Layer strength over a whole 94M mesh: 319 ms drawn, target 100 ms

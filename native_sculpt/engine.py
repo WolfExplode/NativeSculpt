@@ -6,7 +6,7 @@ import os
 import numpy as np
 
 BRUSHES = ('DRAW', 'CLAY', 'SMOOTH', 'MOVE', 'INFLATE', 'CREASE', 'MASK', 'MORPH',
-           'BUILDUP', 'FLATTEN', 'TRIM', 'PINCH', 'HOOK', 'LAYER')
+           'BUILDUP', 'FLATTEN', 'TRIM', 'PINCH', 'HOOK', 'LAYER', 'FACE_SET')
 MASK_OPS = ('CLEAR', 'INVERT', 'FILL', 'GROW', 'SHRINK', 'BLUR', 'SHARPEN')
 FALLOFFS = ('SMOOTH', 'SPHERE', 'SHARP', 'LINEAR', 'TABLE')
 TABLE = 257  # values of a falloff given as an array, from the rim to the centre
@@ -70,7 +70,7 @@ def lib():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 11:
+        if d.ns_abi() != 12:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d

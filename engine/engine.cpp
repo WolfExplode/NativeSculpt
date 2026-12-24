@@ -14,7 +14,7 @@ static thread_local std::string g_err;
 static bool g_whole = false;  // tests: recalculate whole levels, never only what changed
 
 enum BrushType { B_DRAW, B_CLAY, B_SMOOTH, B_MOVE, B_INFLATE, B_CREASE, B_MASK, B_MORPH,
-                 B_BUILDUP, B_FLATTEN, B_TRIM, B_PINCH, B_HOOK, B_LAYER, B_COUNT };
+                 B_BUILDUP, B_FLATTEN, B_TRIM, B_PINCH, B_HOOK, B_LAYER, B_FACE_SET, B_COUNT };
 enum Falloff { F_SMOOTH, F_SPHERE, F_SHARP, F_LINEAR, F_TABLE };
 
 using ChunkData = std::vector<Buf<V3>>;  // per chunk, empty when untouched
@@ -62,6 +62,8 @@ struct UChunk {
   Buf<float> M;
   Buf<V3> L;
   bool hasL = false;
+  Buf<uint16_t> G;  // PAINT: polygroups, from g0 on in Groups::F
+  size_t g0 = 0;
 };
 // Faces the user has hidden, per face of the level they were hidden on. Never changed once made.
 struct Hide {
@@ -69,7 +71,8 @@ struct Hide {
   Buf<uint8_t> F;
 };
 // Polygroups, numbered like Blender's face sets: a number per face of one level. Finer levels inherit it, coarser
-// ones take that of their first part. Faces in no other group have 1, Blender's white default. Never changed once made.
+// ones take that of their first part. Faces in no other group have 1, Blender's white default. Only the brush changes
+// them once made, and undo takes that back before it gets to any other state.
 struct Groups {
   int level = 0;
   Buf<uint16_t> F;
@@ -98,7 +101,7 @@ struct Undo {
   // FIT: positions of a coarse level that changed without changing the level above it.
   // SWITCH: surface and morph target traded places; doing it again reverts it.
   // STACK: `stack` holds the other set of levels. Records on the far side of one use its numbering.
-  enum Kind { STROKE, LAYERS, LEVEL, FIT, STACK, SWITCH, HIDE, GROUPS } kind = STROKE;
+  enum Kind { STROKE, LAYERS, LEVEL, FIT, STACK, SWITCH, HIDE, GROUPS, PAINT } kind = STROKE;
   int level = 0;
   std::vector<UChunk> uc;
   std::vector<int> redraw;
@@ -122,7 +125,7 @@ struct Undo {
   std::shared_ptr<Groups> grp;  // GROUPS: the other state
   size_t bytes() const {
     size_t s = 0;
-    for (auto &u : uc) s += u.P.bytes() + u.M.bytes() + u.L.bytes();
+    for (auto &u : uc) s += u.P.bytes() + u.M.bytes() + u.L.bytes() + u.G.bytes();
     if (lvl) s += lvl->bytes();
     if (stack) for (auto &l : stack->lv) s += l->bytes();
     if (mt) s += mt->P.bytes();
@@ -202,6 +205,10 @@ struct Session : Stack {
   V3 right{1, 0, 0};              // screen direction, for the alpha
   Buf<float> alpha;               // alphaN x alphaN, rows from the bottom; empty for none
   int alphaN = 0;
+  int paintId = 0;                // polygroup brush: the group it paints, 0 before the first dab
+  std::shared_ptr<Groups> paintOld;  // what grp was, when paintNew
+  bool paintNew = false;
+  std::vector<uint8_t> dabHit;    // per chunk, all 0 between dabs
 
   Level &L() { return *lv[cur]; }
   int nl() const { return (int)lv.size(); }
@@ -810,6 +817,10 @@ struct Session : Stack {
       if (hide && hide->level >= nl()) hide = hideAt(nl() - 1);
     } else if (u.kind == Undo::GROUPS) {
       std::swap(grp, u.grp);
+    } else if (u.kind == Undo::PAINT) {
+      pfor((int)u.uc.size(), 1, [&](int i) { UChunk &k = u.uc[i]; std::swap_ranges(k.G.p, k.G.p + k.G.n, grp->F.p + k.g0); });
+      if (gv.src == grp && gv.lv == lv[cur] && u.level == cur && grp->level == cur) for (auto &k : u.uc) gv.repaint(k.c);
+      else gv.lv = nullptr;
     } else if (u.kind == Undo::STACK) {
       std::swap(static_cast<Stack &>(*this), *u.stack);
     } else if (u.kind == Undo::LAYERS) {
@@ -1152,6 +1163,79 @@ struct Session : Stack {
     u.M.alloc(k.v1 - k.v0);
     std::memcpy(u.M.p, L().M.p + k.v0, u.M.bytes());
   }
+  // The polygroup brush, with the rule of Blender's: a face changes when enough of the brush reaches its centre.
+  void paintDab(const std::vector<int> &cs, const Dab *d, int nd) {
+    Level &B = L();
+    const uint16_t *now = groups();
+    const HideView *H = hidden();
+    bool fine = grp->level > cur;
+    uint16_t id = (uint16_t)paintId;
+    pfor((int)cs.size(), 1, [&](int i) {
+      Chunk &k = B.ch[cs[i]];
+      UChunk &u = rec.uc[slot[cs[i]]];
+      for (int f = k.f0; f < k.f1; f++) {
+        if (now[f] == id && !fine) continue;
+        if (H && H->F[f]) continue;
+        int a = B.fbeg(f), b = B.fend(f);
+        V3 c{0, 0, 0};
+        float m = 0, best = 0, in = 1.0f / (b - a);
+        for (int j = a; j < b; j++) { c += B.P[B.fv[j]]; m += B.M[B.fv[j]]; }
+        c = c * in;
+        for (int q = 0; q < nd; q++) {
+          float l2 = len2(c - d[q].c);
+          if (l2 < d[q].r * d[q].r) best = std::max(best, fall(bp.falloff, 1 - std::sqrt(l2) / d[q].r) * d[q].s * d[q].s);
+        }
+        if (best * (1 - m * in) <= 0.05f) continue;
+        auto [x, y] = children(cur, grp->level, f);
+        if (std::all_of(grp->F.p + x, grp->F.p + y, [&](uint16_t g) { return g == id; })) continue;
+        if (u.G.empty()) {
+          u.g0 = (size_t)children(cur, grp->level, k.f0).first;
+          u.G.alloc((size_t)children(cur, grp->level, k.f1 - 1).second - u.g0);
+          std::memcpy(u.G.p, grp->F.p + u.g0, u.G.bytes());
+        }
+        std::fill(grp->F.p + x, grp->F.p + y, id);
+        if (fine) gv.own[f] = id;
+        dabHit[cs[i]] = 1;
+      }
+    });
+    for (int c : cs) if (dabHit[c]) { dabHit[c] = 0; gv.repaint(c); }
+  }
+  // face: where the stroke begins. A new group, or inverted the one that is there.
+  void paintBegin(int face) {
+    const uint16_t *g = groups();
+    paintId = bp.invert ? (g ? g[face] : 1) : std::min(nextGroup(), 65535);
+    if (!grp || grp->level < cur) {  // needs one number per face of this level
+      auto r = regrouped([](int) { return -1; });
+      paintOld = std::move(grp);
+      grp = std::move(r);
+      paintNew = true;
+    }
+    dabHit.assign(L().ch.size(), 0);
+  }
+  int paintEnd(bool cancel) {
+    std::vector<UChunk> keep;
+    for (auto &u : rec.uc) if (!u.G.empty()) keep.push_back(std::move(u));
+    rec.uc = std::move(keep);
+    rec.kind = Undo::PAINT;
+    int n = (int)rec.uc.size();
+    if (cancel && n) swapUndo(rec);
+    if (cancel || !n) { if (paintNew) grp = std::move(paintOld); }
+    else {
+      if (paintNew) {
+        Undo u;
+        u.kind = Undo::GROUPS;
+        u.grp = std::move(paintOld);
+        push(std::move(u));
+        rec.chain = true;
+      }
+      push(std::move(rec));
+      version++;
+    }
+    paintOld = nullptr;
+    paintNew = false;
+    rec = Undo();
+    return cancel ? 0 : n;
+  }
   void markDraw(const std::vector<int> &cs) {
     Level &B = L();
     for (int c : cs) {
@@ -1211,6 +1295,7 @@ struct Session : Stack {
     std::vector<int> cs = chunksIn(d, nd);
     if (cs.empty()) return;
     int type = bp.type;
+    if (type == B_FACE_SET) { prepareTouch(cs); paintDab(cs, d, nd); return; }
     if (type != B_INFLATE && type != B_SMOOTH && type != B_MASK && type != B_MORPH) {
       V3 ac, an;
       areaSample(cs, d[0], ac, an);
@@ -1479,6 +1564,7 @@ struct Session : Stack {
     grab = Hit();
     grabChunks.clear();
     layW.clear();
+    paintId = 0;
     return true;
   }
   void setView(const float *m, const float *inv, float W, float H) {
@@ -1499,6 +1585,7 @@ struct Session : Stack {
     if (!(r > 0) || !std::isfinite(r)) return false;
     V3 q = vp.persp(hit.p);
     right = ivp.persp({q.x + 2 * bp.size / w, q.y, q.z}) - hit.p;
+    if (bp.type == B_FACE_SET && !paintId) paintBegin(hit.face);
     applyDab(hit.p, hit.n, r, s);
     dabs++;
     return true;
@@ -1568,6 +1655,7 @@ struct Session : Stack {
   int strokeEnd(bool cancel) {
     if (!active) return 0;
     active = false;
+    if (bp.type == B_FACE_SET) return paintEnd(cancel);
     Level &B = L();
     Layer *y = bp.type == B_MASK ? nullptr : recording();
     // Drop chunks that were only tested.
@@ -1944,6 +2032,11 @@ struct Session : Stack {
     Buf<uint16_t> own;
     const uint16_t *F = nullptr;
     int serial = 0;
+    std::vector<int> painted;  // chunks with changed faces that still have their old colors
+    void repaint(int c) {
+      if (painted.size() > 1000000) { painted.clear(); serial++; }  // not drawn for long: color all again
+      painted.push_back(c);
+    }
   } gv;
   Buf<uint16_t> groupsAt(int l) const {
     Buf<uint16_t> r((size_t)lv[l]->nf);
@@ -1967,6 +2060,7 @@ struct Session : Stack {
       gv.src = grp;
       gv.lv = lv[cur];
       gv.serial++;
+      gv.painted.clear();
       gv.own.clear();
       if (grp->level != cur) gv.own = groupsAt(cur);
       gv.F = grp->level == cur ? grp->F.p : gv.own.p;
@@ -1982,6 +2076,15 @@ struct Session : Stack {
       while (k > o && !top.compare_exchange_weak(o, k)) {}
     });
     return top;
+  }
+  // Number of a new group: after the highest, or when that is the last there is, the first unused one. 65536: none left.
+  int nextGroup() const {
+    int id = 1 + (grp ? topGroup(grp->F) : 1);
+    if (id <= 65535) return id;
+    std::vector<uint8_t> used(65537, 0);
+    for (size_t i = 0; i < grp->F.n; i++) used[grp->F[i]] = 1;
+    for (id = 2; used[id]; id++) {}
+    return id;
   }
   void setGroups(std::shared_ptr<Groups> g) {
     Undo u;
@@ -2055,7 +2158,7 @@ struct Session : Stack {
   bool groupNew() {
     if (active) return false;
     Level &B = L();
-    int id = 1 + (grp ? topGroup(grp->F) : 1);
+    int id = nextGroup();
     if (id > 65535) throw std::runtime_error("too many face sets: use Face Sets from Loose Parts to number them again");
     const HideView *H = hidden();
     bool masked = B.hasMask();
@@ -2969,7 +3072,7 @@ template <class F> static auto guard(F &&f, decltype(f()) bad) -> decltype(f()) 
 }
 #define S(x) (*(Session *)(x))
 
-API int ns_abi() { return 11; }
+API int ns_abi() { return 12; }
 API const char *ns_error() { return g_err.c_str(); }
 API void ns_init() { if (!g_pool) g_pool = new Pool(); }
 API void ns_shutdown() { delete g_pool; g_pool = nullptr; }
@@ -3446,6 +3549,13 @@ API int ns_gl_draw(void *h, const float *m, const float *cam, float W, float H, 
     const uint16_t *gr = tint ? s.groups() : nullptr;
     if (gr) {
       if (g->groups != s.gv.serial) { g->groups = s.gv.serial; g->tinted.assign(n, 0); }
+      else if (!s.gv.painted.empty()) {  // all chunks that draw a vertex of a changed face
+        std::vector<uint8_t> own(n, 0);
+        for (int c : s.gv.painted) { own[c] = 1; for (int o : B.ch[c].owners) own[o] = 1; }
+        own = B.withUsers(own);
+        for (int c = 0; c < n; c++) if (own[c]) g->tinted[c] = 0;
+      }
+      s.gv.painted.clear();
       need.clear();
       for (int i = 0; i < k; i++) {
         auto &p = g->pages[g->page[vis[i]]];

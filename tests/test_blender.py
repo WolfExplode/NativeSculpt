@@ -1129,6 +1129,22 @@ def test_face_set_keys():
         if keys != 'BBRUSH': ui.key('W', ctrl=True, alt=True); yield; yield; assert 0 < (e.groups() == 2).sum() < n, keys
 
 
+def test_face_set_brush():
+    """Blender's brush for face sets, done by the engine: a new one per stroke, inverted the one under the pointer."""
+    for keys, inverts in (('BBRUSH', {'alt': True}), ('BLENDER', {'ctrl': True}), ('ZBRUSH', {'alt': True})):
+        o = fresh(12, 3, keys=keys); ui = UI(); st().brush = 'FACE_SET'; assert st().B.sculpt_brush_type == 'DRAW_FACE_SETS' and st().brush == 'FACE_SET'
+        st().size, st().strength = 40, 1; e = cur().eng; x, y = center(); p = pos(); r = view3d()['region']; crop = lambda n: pixels(n)[r.y + int(y) - 60:r.y + int(y) + 60, r.x + int(x) - 60:r.x + int(x) + 60]; ui.move(5, 5); yield; before = crop('sets_before')
+        yield from ui.drag([(x, y), (x + 30, y)]); g = e.groups().copy(); assert set(np.unique(g)) == {1, 2}, keys; assert (pos() == p).all() and not cur().stroking
+        ui.move(5, 5); yield; after = crop('sets_painted_' + keys)
+        if cur().renderer.native: assert np.abs(after - before).max() > .1, 'the colors follow'
+        yield from ui.drag([(x, y + 90), (x + 30, y + 90)]); assert set(np.unique(e.groups())) == {1, 2, 3}, keys; h = e.groups().copy()
+        yield from ui.drag([(x, y), (x - 60, y)], **inverts); i = e.groups().copy(); assert (i == 2).sum() > (h == 2).sum() and i.max() == 3, keys
+        op('undo'); assert (cur().eng.groups() == h).all(); op('undo'); assert (cur().eng.groups() == g).all()
+        ui.move(5, 5); yield; same = crop('sets_undone')
+        if cur().renderer.native: assert np.abs(same - after).max() < .02, 'the colors follow undo'
+        op('redo'); op('redo'); assert (cur().eng.groups() == i).all(); S().leave(); assert (sets(mesh(o)) == i).all()
+
+
 def test_shift_brush_and_sizes():
     fresh(12, 3); ui = UI(); ui.move(*center()); yield; p = pos()
     ui.key('FOUR', shift=True); yield; yield; assert st().shift_brush == 'INFLATE' and st().brush == 'DRAW'

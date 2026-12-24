@@ -40,7 +40,7 @@ Mode. The number of steps is **Preferences > System > Undo Steps** (32 unless yo
 are let go when you leave the mode; undoing back into such a session shows the sculpt as it was last written.
 
 **Brushes** NativeSculpt has: Draw, Draw Sharp, Clay, Clay Strips, Clay Thumb, Layer, Inflate, Blob, Crease, Smooth, Flatten, Fill,
-Scrape, Plateau, Trim, Pinch, Grab, Snake Hook and Mask. The shelf also gets the add-on's own **Morph** brush, next to Smooth and Flatten. Some are close
+Scrape, Plateau, Trim, Pinch, Grab, Snake Hook, Mask and Face Set Paint. The shelf also gets the add-on's own **Morph** brush, next to Smooth and Flatten. Some are close
 relatives rather than copies: Clay Thumb works like Clay, Blob like Inflate, and settings such as Auto-Smooth, Hardness and Normal Radius
 have no effect. For the others (Cloth, Pose, Paint, ...) a message says so; turn off NativeSculpt in the header to use them.
 
@@ -118,7 +118,10 @@ levels, Blender's vertex groups belong to level 1, so they are only as fine as t
 **Polygroups:** **Face Set from Masked or Visible** does the same as Ctrl+W, **Face Sets from Loose Parts** gives every connected part its own. They
 are Blender's face sets: those a mesh already has are taken over, and what you make here is in the mesh afterwards, also for Blender's
 own tools. As in Blender, faces in no other set have number 1 and stay white, a new set gets the next number, and Ctrl+W with
-everything visible and no mask puts all faces back into one set. They follow subdivision levels and cuts. While only one group is visible, Ctrl+Shift+click uses
+everything visible and no mask puts all faces back into one set. They follow subdivision levels and cuts.
+The **Face Set Paint** brush paints a new face set with every stroke. Inverted (Alt, or Ctrl with the Blender shortcuts) it goes on
+with the one where the stroke begins. As in Blender, mask and strength make the painted area smaller, and below a strength of
+about 0.22 it paints nothing. Shift smooths the surface, not the borders of the face sets. While only one group is visible, Ctrl+Shift+click uses
 connected parts instead.
 
 **Wireframe** (Viewport Overlays) draws only as many lines as fit on the screen, so it stays fast on dense sculpts. From far away
@@ -234,7 +237,7 @@ mesh then stops at that level, while the full sculpt is stored in the .blend fil
 - Polygroup colors need the OpenGL backend. A closed cut gets the polygroup of one of its edges.
 - Face sets have Blender's palette, but usually not the same color for the same set: Blender picks a random start for each mesh and
   does not tell add-ons which. Face set numbers above 65535 are replaced by lower ones.
-- The Draw Face Sets brush, Edit Face Set other than grow and shrink, and face sets from materials, UV seams and so on need Blender's
+- Edit Face Set other than grow and shrink, the box and lasso tools for face sets, and face sets from materials, UV seams and so on need Blender's
   own sculpting: turn NativeSculpt off in the header for them.
 - Not included from ZBrush: ZRemesher, painting, several sculpts at once, curves with several points, Project Morph and MorphDist, smooth UVs (Suv), Freeze Subdivision Levels, and
   dividing only the unmasked part. Divide always adds a level to the whole mesh.

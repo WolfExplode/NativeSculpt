@@ -25,6 +25,7 @@ BRUSH_ITEMS = [
     ('PINCH', 'Pinch', 'Pull points together. Alt spreads them'),
     ('HOOK', 'Snake Hook', 'Pull out horns and strands'),
     ('LAYER', 'Layer', 'Raise by one even height per stroke'),
+    ('FACE_SET', 'Face Set Paint', 'Paint a new face set. Inverted: go on with the one where the stroke begins'),
 ]
 
 CUT_ITEMS = [

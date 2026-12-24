@@ -996,6 +996,47 @@ def test_polygroups_grow():
     e.group_grow(200, 300); assert (e.groups() == 1).sum() > (g == 1).sum(), 'the faces in no group grow too'; e.undo(); e.set_level(2); assert e.group_grow(400, 300); e.set_level(4); assert (e.groups() == 2).sum() > (g == 2).sum()
 
 
+def test_face_set_brush():
+    """A new group per stroke, inverted the one under the pointer, with the rule of Blender's brush. One undo step each."""
+    def paint(e, *pts, **k):
+        e.stroke_begin('FACE_SET', **{'size': 60, 'strength': 1.0, **k})
+        for x, y in pts: e.stroke_sample(x, y)
+        return e.stroke_end()
+    e = fresh(4); p = snap(e); n = e.info['undo']; assert paint(e, (400, 300)); g = e.groups().copy(); assert set(np.unique(g)) == {1, 2} and e.info['undo'] == n + 1; close(snap(e), p, 0)
+    e.undo(); assert e.groups() is None and e.info['undo'] == n; e.redo(); assert (e.groups() == g).all()
+    assert paint(e, (420, 300), (460, 300)); h = e.groups().copy(); assert set(np.unique(h)) == {1, 2, 3} and (h[h != 3] == g[h != 3]).all()
+    assert paint(e, (460, 300), (400, 300), invert=True); i = e.groups().copy(); assert (i == 3).sum() > (h == 3).sum() and i.max() == 3
+    for want in (h, g): e.undo(); assert (e.groups() == want).all()
+    e.undo(); assert e.groups() is None
+    for want in (g, h, i): e.redo(); assert (e.groups() == want).all()
+    e.stroke_begin('FACE_SET', size=60, strength=1.0); e.stroke_sample(300, 300); e.stroke_end(True); assert (e.groups() == i).all(), 'cancelled'
+    e.group_clear(); u = e.info['undo']; e.stroke_begin('FACE_SET', size=60, strength=1.0); e.stroke_sample(300, 300); e.stroke_end(True); assert e.groups() is None and e.info['undo'] == u
+    assert not paint(e, (400, 300), strength=.2) and e.groups() is None and e.info['undo'] == u, 'too weak, as in Blender'
+    count = lambda e: 0 if e.groups() is None else int((e.groups() > 1).sum())
+    r = []
+    for m, s in ((0, 1), (.5, 1), (.9, 1), (0, .5)):  # measured in Blender 5.2: 0.864, 0.802, 0.48 and 0.704 of the radius
+        f = fresh(5); f.mask_values()[:] = m; paint(f, (300, 300), size=100, strength=s); r.append(count(f) ** .5)
+    close(np.array(r[1:]) / r[0], np.array([.802, .48, .704]) / .864, .03)
+    # Mirrored, hidden and on every level.
+    f = fresh(4); paint(f, (400, 300), sym_x=True); c = centers(f)[:, 0]; k = f.groups() == 2; assert (k & (c > .1)).sum() == (k & (c < -.1)).sum() > 0
+    f = fresh(4); f.hide_shape([(0, 0), (300, 0), (300, 600), (0, 600)], keep=False); paint(f, (310, 300)); a = f.groups().copy(); f.show_all(); assert (centers(f)[a == 2, 0] > -.05).all()
+    f = fresh(4); paint(f, (300, 300)); top = f.groups().copy(); f.set_level(2); low = f.groups().copy(); paint(f, (400, 300)); now = f.groups().copy(); assert (now == 3).any()
+    f.set_level(4); fine = f.groups().copy(); assert (fine.reshape(-1, 16)[now == 3] == 3).all() and (fine.reshape(-1, 16)[now != 3] == top.reshape(-1, 16)[now != 3]).all()
+    f.undo(); assert (f.groups() == top).all(); f.set_level(2); assert (f.groups() == low).all(); f.redo(); f.set_level(4); assert (f.groups() == fine).all()
+    f = fresh(3); f.set_level(1); paint(f, (300, 300)); f.set_level(3); coarse = f.groups().copy(); paint(f, (400, 300), size=20); assert set(np.unique(f.groups())) == {1, 2, 3}; f.undo(); assert (f.groups() == coarse).all()
+    f = single(3); x = np.ones(f.info['faces'], np.int32); x[0] = 65535; f.sync_face_sets(x); paint(f, (300, 300)); assert set(np.unique(f.groups())) - {65535} == {1, 2}, 'the highest number is taken'
+    # Mixed with everything else that has its own undo.
+    e = fresh(3); states = [None]; rng = np.random.default_rng(3)
+    see = lambda: (e.info['level'], None if e.groups() is None else e.groups().copy())
+    states = [see()]; act = [lambda: paint(e, tuple(rng.uniform(150, 450, 2)), tuple(rng.uniform(150, 450, 2))), lambda: e.group_parts(), lambda: e.group_clear(), lambda: (e.mask_shape(HALF), e.group_new()), lambda: e.divide() if e.info['levels'] < 5 else None, lambda: e.delete_higher() if e.info['level'] < e.info['levels'] - 1 else None, lambda: e.set_level(int(rng.integers(1, e.info['levels']))), lambda: stroke(e, 'DRAW')]
+    marks = {e.info['state']: see()}
+    for _ in range(60): act[rng.integers(len(act))](); marks[e.info['state']] = see()
+    for go in (e.undo, e.redo, e.undo):
+        while go():
+            m = marks.get(e.info['state'])
+            if m and m[0] == e.info['level']: assert (m[1] is None) == (e.groups() is None) and (m[1] is None or (m[1] == e.groups()).all())
+
+
 def test_polygroups_reconstruct():
     e = single(3); e.mask_shape(HALF); e.group_new(); g = e.groups().copy(); e.reconstruct()
     assert e.info['levels'] == 2; y = centers(e)[:, 0]; h = e.groups(); assert (h == 2).sum() == (g == 2).sum() and (h[y > .05] == 2).all() and (h[y < -.05] == 1).all(); e.undo(); assert (e.groups() == g).all()

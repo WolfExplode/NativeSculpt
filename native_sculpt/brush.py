@@ -11,12 +11,12 @@ from .engine import TABLE
 KINDS = {'DRAW': 'DRAW', 'DRAW_SHARP': 'DRAW', 'CLAY': 'CLAY', 'CLAY_STRIPS': 'BUILDUP', 'CLAY_THUMB': 'CLAY',
          'LAYER': 'LAYER', 'INFLATE': 'INFLATE', 'BLOB': 'INFLATE', 'CREASE': 'CREASE', 'SMOOTH': 'SMOOTH',
          'PLANE': 'FLATTEN', 'PINCH': 'PINCH', 'GRAB': 'MOVE', 'SNAKE_HOOK': 'HOOK', 'MASK': 'MASK',
-         'DISPLACEMENT_ERASER': 'MORPH'}  # which is the type of the Morph brush in assets/brushes.blend
+         'DRAW_FACE_SETS': 'FACE_SET', 'DISPLACEMENT_ERASER': 'MORPH'}  # which is the type of the Morph brush in assets/brushes.blend
 # Brush assets that stand for the engine's brushes: Blender's own, and Morph from the add-on's library
 ASSET = {'DRAW': 'Draw', 'CLAY': 'Clay', 'SMOOTH': 'Smooth', 'MOVE': 'Grab', 'INFLATE': 'Inflate/Deflate',
          'CREASE': 'Crease Sharp', 'MASK': 'Mask', 'MORPH': 'Morph', 'BUILDUP': 'Clay Strips',
          'FLATTEN': 'Flatten/Contrast', 'TRIM': 'Scrape/Fill', 'PINCH': 'Pinch/Magnify', 'HOOK': 'Snake Hook',
-         'LAYER': 'Layer'}
+         'LAYER': 'Layer', 'FACE_SET': 'Face Set Paint'}
 REVERSED = {'SUBTRACT', 'DEFLATE', 'CONTRAST', 'MAGNIFY', 'DEEPEN', 'PEAKS'}
 
 _x = np.linspace(0, 1, TABLE, dtype=np.float32)  # 0 at the rim, 1 at the centre
