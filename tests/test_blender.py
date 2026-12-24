@@ -1,8 +1,11 @@
 """Safety and control tests in a real Blender window: scripts/blender.sh tests/test_blender.py [-- test_name ...]"""
 import os, sys
+import bmesh
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bl_common import *
 
+import bl_common
+bl_common.WIDTH = 1574
 NS = enable()
 PKG = NS.__name__
 mod = lambda n: sys.modules[f'{PKG}.{n}']
@@ -423,7 +426,7 @@ def test_toolbar_tools():
         yield from ui.drag(box(200, 200), **back); assert M() == 0, (M(), keys, active())
         tool('builtin.box_hide'); yield; yield from ui.drag(box(60, 60)); a = e.info['hidden']; assert 0 < a < n / 2, 'hides the inside'; yield from ui.drag(miss); assert e.info['hidden'] == a; op('hide', op='SHOW')
         yield from ui.drag(box(60, 60), **back); assert n / 2 < e.info['hidden'] <= n - a, 'keeps what the box touches'; op('hide', op='SHOW')
-        op('single_level'); tool('builtin.box_trim'); yield; yield from ui.drag([(x + 40, y + 300), (x + 100, y), (x + 400, y - 300)]); assert pos()[:, 0].max() < .6, 'cuts the inside away'; op('undo')
+        op('single_level'); tool('builtin.box_trim'); yield; yield from ui.drag([(x + 40, y - 280), (x + 100, y), (x + 400, y + 300)]); assert pos()[:, 0].max() < .6, 'cuts the inside away'; op('undo')
         p = pos(); tool('builtin.mesh_filter'); yield; yield from ui.drag(line()); assert (pos() == p).all() and len(cur().obj.data.vertices) == 11, 'says that it is missing'
     ui.key('TWO'); yield; yield; assert active() == 'builtin.brush' and st().brush == 'DRAW', 'choosing a brush brings the brush tool'
     ui.move(x, y); yield; ui.key('RIGHTMOUSE'); yield; redraw(); shot('context_menu'); ui.key('ESC'); yield
@@ -498,9 +501,13 @@ def test_bbrush_keys():
     yield from ui.drag([(40, 40), (x * .6, y * .6), (x, y)], ctrl=True); ui.move(*c); yield; yield from press('EQUAL', ctrl=True, shift=True); m = M(); assert ((m > 0) & (m < 1)).any(); yield from press('I', ctrl=True); close(M(), 1 - m, 1e-5); yield from press('M', alt=True); assert not e.has_mask()
     yield from press('J', alt=True); assert 0 < e.info['hidden'] < e.info['faces']; yield from press('J', alt=True); assert e.info['hidden'] == 0; yield from press('ONE', alt=True); assert e.info['level'] == 2; yield from press('THREE', ctrl=True); assert e.info['level'] == 3
     k = len(pos()); yield from press('Z', ctrl=True); yield from press('Z', ctrl=True, shift=True); assert len(pos()) == k
-    op('single_level'); st().cut_tool = 'TRIM_RECT'; yield from ui.drag([(x + 40, y + 300), (x + 100, y), (x + 400, y - 300)], **HELD); assert pos()[:, 0].max() < .6, 'cuts the inside away'; st().cut_tool = 'SELECT_RECT'
+    op('single_level'); st().cut_tool = 'TRIM_RECT'; yield from ui.drag([(x + 40, y - 280), (x + 100, y), (x + 400, y + 300)], **HELD); assert pos()[:, 0].max() < .6, 'cuts the inside away'; st().cut_tool = 'SELECT_RECT'
     st().remesh_res = 40; k = len(pos()); ui.move(*c); yield; yield from press('J'); assert len(pos()) != k, 'remeshed'
-    q = pos(); o = Ref(cur().obj); yield from press('TAB'); yield; yield; assert cur() is None and o.mode == 'EDIT'; bpy.ops.object.mode_set(mode='OBJECT'); close(coords(o), q); [km.keymap_items.remove(i) for i in own]
+    q = pos(); o = Ref(cur().obj); yield from press('TAB')
+    for k in range(100):  # up to 2 s: it takes longer when the PC is busy
+        if cur() is None and o.mode == 'EDIT': break
+        yield
+    print('Tab took', k, 'steps'); assert cur() is None and o.mode == 'EDIT'; bpy.ops.object.mode_set(mode='OBJECT'); close(coords(o), q); [km.keymap_items.remove(i) for i in own]
 
 
 def test_bbrush_held_brush():
@@ -574,11 +581,42 @@ def test_menus_and_panels_draw():
             state()
             for c in mod('ui').CLASSES + tuple(getattr(bpy.types, n) for n in ('VIEW3D_PT_overlay_sculpt', *mod('ui').INSTEAD) if n != 'VIEW3D_PT_sculpt_symmetry_for_topbar'):
                 k = 'menu' if issubclass(c, bpy.types.Menu) else 'panel' if issubclass(c, bpy.types.Panel) else None
-                if not k: continue
-                ui.move(700, 500); yield
+                if not k or getattr(c, 'bl_space_type', '') == 'PROPERTIES': continue  # see test_data_tab_panels
+                ui.move(700, 300); yield  # low enough for the tallest: beside a popup, Esc would not close it
                 with bpy.context.temp_override(**view3d()): getattr(bpy.ops.wm, 'call_' + k)(name=c.__name__)
                 yield; redraw(); ui.key('ESC'); yield; ui.move(20, 300); yield
     v['space_data'].show_region_ui = False; assert not err.getvalue(), err.getvalue()
+
+
+def test_data_tab_panels():
+    """Subdivision and Sculpt Layers are in the Object Data tab, for the sculpted mesh only."""
+    import io, contextlib
+    fresh(12, 2); w = view3d()['window']; a = next(a for a in w.screen.areas if a.type == 'PROPERTIES'); sp = a.spaces.active; U = mod('ui'); drawn = []; err = io.StringIO()
+    P = [U.NS_PT_levels, U.NS_PT_layers]; olds = [c.draw for c in P]
+    def spy(c, old):
+        def draw(self, context): drawn.append(c.__name__); old(self, context)
+        c.draw = draw
+    for c, old in zip(P, olds): spy(c, old)
+    def look():
+        for _ in range(3): yield
+        drawn.clear(); a.tag_redraw()
+        for _ in range(3): yield
+    try:
+        with contextlib.redirect_stderr(err):
+            redraw(); yield; sp.context = 'DATA'; yield from look(); assert set(drawn) == {'NS_PT_levels', 'NS_PT_layers'}, drawn; shot('data_tab')
+            for c in (lambda: op('layer', op='ADD'), lambda: op('level', delta=-1)):
+                for _ in range(8): yield  # until nothing else redraws
+                drawn.clear(); c()
+                for _ in range(3): yield
+                assert set(drawn) == {'NS_PT_levels', 'NS_PT_layers'}, 'the panels follow the sculpt'
+            shot('data_tab_layer'); r = next(r for r in a.regions if r.type == 'WINDOW')
+            with bpy.context.temp_override(window=w, area=a, region=r): n = cur().eng.info['levels']; assert op('divide') == {'FINISHED'} and cur().eng.info['levels'] == n + 1
+            sp.pin_id = bpy.data.meshes.new('Other'); yield from look(); assert not drawn, 'pinned to another mesh'
+            sp.use_pin_id = False; S().leave(); yield from look(); assert not drawn
+    finally:
+        sp.use_pin_id = False
+        for c, old in zip(P, olds): c.draw = old
+    assert not err.getvalue(), err.getvalue()
 
 
 def test_mask_and_vertex_groups():
@@ -926,6 +964,53 @@ def test_remesh():
     op('divide'); stroke('CLAY'); yield from ui.drag(miss, ctrl=True); assert e.info['levels'] == 2, 'dividing ends it'; p = pos(); S().end(); assert closed(mesh(o)); op('start'); close(pos(), p); assert cur().eng.info['levels'] == 2
 
 
+def coords_of(me): a = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', a); return a.reshape(-1, 3)
+
+
+def test_base_mesh_is_as_blender_makes_it():
+    """The base mesh is written straight into Blender's arrays. It has to be the same as one made the slow way."""
+    io = mod('meshio'); r = np.random.default_rng(4); assert io.face_starts(bpy.data.meshes.new('none')) is None and io._raw_starts, 'the fast way works in this Blender'
+    def mixed(bm): bmesh.ops.create_grid(bm, x_segments=9, y_segments=7, size=1); f = list(bm.faces); bmesh.ops.triangulate(bm, faces=f[:20]); bmesh.ops.dissolve_faces(bm, faces=f[40:42]); bmesh.ops.delete(bm, geom=f[50:53], context='FACES'); [bm.verts.new((3, k, 0)) for k in range(3)]
+    def fins(bm): bmesh.ops.create_cube(bm, size=1); bm.edges.ensure_lookup_table(); e = bm.edges[0]; [bm.faces.new((e.verts[0], e.verts[1], bm.verts.new(r.normal(size=3)))) for _ in range(3)]
+    def ball(bm): bmesh.ops.create_icosphere(bm, subdivisions=4, radius=1)
+    for make in (mixed, fins, ball):
+        a = bpy.data.meshes.new('a'); bm = bmesh.new(); make(bm); bm.to_mesh(a); bm.free(); e = io.create_engine(a); b, c = bpy.data.meshes.new('b'), bpy.data.meshes.new('c'); io.write_base_topology(e, b); io.write_positions(e, b)
+        cv, off = e.base_topology(); c.from_pydata(coords_of(a).tolist(), [], [cv[off[i]:off[i + 1]].tolist() for i in range(len(off) - 1)])
+        faces = lambda m: [tuple(p.vertices) for p in m.polygons]; edges = lambda m: sorted(tuple(sorted(x.vertices)) for x in m.edges)
+        assert faces(b) == faces(c) == faces(a) and edges(b) == edges(c) and (coords_of(a) == coords_of(b)).all() and not b.validate(verbose=True), make.__name__
+        assert all(set(b.edges[l.edge_index].vertices) == {l.vertex_index, b.loops[p.loop_start + (i + 1) % p.loop_total].vertex_index} for p in b.polygons for i in range(p.loop_total) for l in (b.loops[p.loop_start + i],)); e.free()
+
+
+def test_timed_write_waits():
+    """The regular write to Blender comes when nobody works, or when it is long overdue."""
+    fresh(12, 2); stroke(); s = cur(); hands = S().hands_off; every = prefs().write_back_minutes * 60; now = time.monotonic
+    def tried(away, late, edited=10): s.last_flush = now() - every - late; s.last_edit = now() - edited; s.moved = 0; s.flushed = -1; n = s.writes; S().hands_off = lambda: away; S().tick(); return s.writes > n
+    try: assert not tried(0, 5) and not tried(3, 5) and tried(6, 5) and tried(0, 2 * every + 5) and not tried(6, 5, edited=1) and not tried(6, -5)
+    finally: S().hands_off = hands
+    assert 0 <= hands() < 1e7
+
+
+def test_remesh_repairs_and_welds():
+    """The ZBrush workflow: put parts next to each other, DynaMesh, and they are one closed skin."""
+    def scene():
+        bm = bmesh.new()
+        for x in (-1.1, 1.1): bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=1, matrix=Matrix.Translation((x, 0, 0)))
+        bmesh.ops.split_edges(bm, edges=bm.edges[:]); bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.calc_center_median().z > .9], context='FACES')
+        me = bpy.data.meshes.new('Parts'); bm.to_mesh(me); bm.free(); return link(me, 'Parts')
+    def parts(o):
+        me = o.data; up = list(range(len(me.vertices)))
+        def root(i):
+            while up[i] != i: up[i] = up[up[i]]; i = up[i]
+            return i
+        for e in me.edges: up[root(e.vertices[0])] = root(e.vertices[1])
+        return len({root(i) for i in up})
+    for weld, count in ((False, 2), (True, 1)):
+        o = fresh(levels=0, obj=scene); assert not closed(mesh(o)); st().remesh_res = 80; st().remesh_weld = weld; st().remesh_gap = 8
+        view3d()['space_data'].show_region_ui = True; redraw(); next(r for r in view3d()['area'].regions if r.type == 'UI').active_panel_category = 'Tool'; redraw()
+        assert op('remesh') == {'FINISHED'}; front_view(6); redraw(); shot(f'weld_{count}'); view3d()['space_data'].show_region_ui = False; S().end(); me = mesh(o); valid(me); assert closed(me) and parts(o) == count, parts(o)
+    st().remesh_weld = False
+
+
 def test_remesh_carries_data():
     def obj():
         o = cube_sphere(12); me = mesh(o)
@@ -933,8 +1018,8 @@ def test_remesh_carries_data():
         x = np.array([p.center.x for p in me.polygons]); me.polygons.foreach_set('material_index', (x > 0).astype(np.int32))
         c = me.color_attributes.new('Col', 'FLOAT_COLOR', 'POINT'); k = np.ones((len(me.vertices), 4), np.float32); k[:, 0] = coords(o)[:, 0] > 0; c.data.foreach_set('color', k.ravel())
         g = o.vertex_groups.new(name='right'); g.add([v.index for v in me.vertices if v.co.x > 0], 1.0, 'REPLACE'); return o
-    for levels in (0, 2):
-        o = fresh(levels=levels, obj=obj); st().remesh_res = 70; op('remesh'); S().end(); me = mesh(o); valid(me); assert closed(me) and len(me.materials) == 2
+    for levels, blur in ((0, 0), (0, 20), (2, 0), (2, 20)):
+        o = fresh(levels=levels, obj=obj); st().remesh_res = 70; st().remesh_blur = blur; st().remesh_polish = blur > 0; op('remesh'); st().remesh_blur = 0; st().remesh_polish = False; S().end(); me = mesh(o); valid(me); assert closed(me) and len(me.materials) == 2
         x = np.array([p.center.x for p in me.polygons]); m = np.array([p.material_index for p in me.polygons]); assert (m[x > .2] == 1).all() and (m[x < -.2] == 0).all()
         if levels: continue
         k = np.empty(len(me.vertices) * 4, np.float32); me.color_attributes['Col'].data.foreach_get('color', k); k = k.reshape(-1, 4)[:, 0]; x = coords(o)[:, 0]; assert k[x > .2].min() > .99 and k[x < -.2].max() < .01
@@ -1148,7 +1233,7 @@ def test_face_set_brush():
 
 def test_drawing_through_python():
     """Vertex buffers, uniform buffers and a mix of them look the same, as on Vulkan. Also with face sets, hidden parts and lines."""
-    fresh(24, 3); d = mod('draw'); few, native = d.FEW, cur().renderer.native; v = view3d(); r = v['region']
+    fresh(24, 3); d = mod('draw'); few, whole, native = d.FEW, d.WHOLE, cur().renderer.native; d.WHOLE = 0; v = view3d(); r = v['region']
     def look(name, few_, engine=False):
         s = cur(); s.renderer.free(); s.renderer = d.Renderer(s.eng); s.renderer.native = engine; d.FEW = few_; redraw(); redraw()
         assert s.renderer.native == engine; return pixels(name)[r.y + 100:r.y + r.height - 100, r.x + 200:r.x + r.width - 200]
@@ -1166,9 +1251,13 @@ def test_drawing_through_python():
             before = look('python_before', 0); d.FEW = 400; sculpt_view(e, cur().obj); e.stroke_begin('DRAW', size=50, strength=1.0); e.stroke_sample(w / 2, h / 2 + 60); e.stroke_end(); e.stroke_begin('FACE_SET', size=50, strength=1.0); e.stroke_sample(w / 2, h / 2 + 60); e.stroke_end(); redraw(); redraw()
             mixed = pixels('python_mixed')[r.y + 100:r.y + r.height - 100, r.x + 200:r.x + r.width - 200]; assert not same(mixed, before) and same(mixed, look('python_all', 0)), step
         # What was out of view is brought to the graphics card while idle, and is right once it comes into view.
-        v['space_data'].overlay.show_wireframes = False; cur().eng.show_all(); front_view(1.3); look('python_near', 400); redraw(4); b = cur().renderer.levels[3]; assert (b.created & ~b.hot).any() and cur().renderer.reserve and not cur().renderer.waiting
+        v['space_data'].overlay.show_wireframes = False; cur().eng.show_all(); front_view(1.3); look('python_near', 400); cur().moved = 0; redraw(6); b = cur().renderer.levels[3]; assert (b.created & ~b.hot).any() and cur().renderer.reserve and not cur().renderer.waiting
         front_view(); redraw(2); got = pixels('python_turned')[r.y + 100:r.y + r.height - 100, r.x + 200:r.x + r.width - 200]; assert same(got, look('python_whole', 0)), 'loaded in advance'
-    finally: d.FEW = few; v['space_data'].overlay.show_wireframes = False; cur().renderer.native = native
+        # Small levels are loaded completely at first. While the view moves, nothing else is brought up to date.
+        d.WHOLE = whole; look('python_all_at_once', 400); b = cur().renderer.levels[3]; assert b.created.all() and not b.hot.any() and same(pixels('python_all_at_once')[r.y + 100:r.y + r.height - 100, r.x + 200:r.x + r.width - 200], got)
+        s = cur(); s.eng.group_parts(); s.eng.stroke_begin('MOVE', size=5000, strength=1, falloff='SPHERE'); s.eng.stroke_sample(w / 2, h / 2); s.eng.stroke_sample(w / 2 + 30, h / 2); s.eng.stroke_end(); front_view(1.3); redraw(); assert s.moving() and b.pending.any() and s.renderer.waiting and not s.renderer.spare
+        s.moved = 0; redraw(8); assert not b.pending.any() and not s.renderer.waiting and len(s.renderer.solid) >= 1 and b.colored.all()
+    finally: d.FEW, d.WHOLE = few, whole; v['space_data'].overlay.show_wireframes = False; cur().renderer.native = native
 
 
 def test_shift_brush_and_sizes():

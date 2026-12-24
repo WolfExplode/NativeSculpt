@@ -4,6 +4,8 @@
 Addresses are fetched right before each use: asking for them makes Blender un-share the array
 from undo steps, so writing to them never alters a stored undo state.
 """
+import ctypes
+
 import bpy
 import numpy as np
 
@@ -29,6 +31,23 @@ def face_offsets(me):
     me.polygons.foreach_get('loop_start', a[:-1])
     a[-1] = len(me.loops)
     return a
+
+
+_raw_starts = None
+
+
+def face_starts(me):
+    """Address of the array of face starts, one more than there are faces, or None. foreach_set takes a second for 40M faces."""
+    global _raw_starts
+    if _raw_starts is None:  # Blender does not promise that a face is a place in this array, so try it out
+        t = bpy.data.meshes.new('.NativeSculpt')
+        try:
+            t.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0)], [], [(0, 1, 2, 3), (1, 4, 2), (0, 2, 4)])
+            a = [t.polygons[k].as_pointer() for k in range(3)]
+            _raw_starts = [x - a[0] for x in a] == [0, 4, 8] and np.ctypeslib.as_array((ctypes.c_int * 4).from_address(a[0])).tolist() == [0, 4, 7, 10]
+        finally:
+            bpy.data.meshes.remove(t)
+    return address(me.polygons) if _raw_starts and len(me.polygons) else None
 
 
 def topology_hash(me):
@@ -83,14 +102,18 @@ def write_face_sets(eng, me):
 
 def write_base_topology(eng, me):
     nv, nf, nc = eng.base_sizes()
-    cv, off = eng.base_topology()
+    ne = eng.base_edge_count()
     me.clear_geometry()
     me.vertices.add(nv)
+    me.edges.add(ne)
     me.loops.add(nc)
     me.polygons.add(nf)
-    me.polygons.foreach_set('loop_start', off[:-1])
-    me.loops.foreach_set('vertex_index', cv)
-    me.update(calc_edges=True, calc_edges_loose=True)
+    starts = face_starts(me)
+    off = np.empty(nf + 1, np.int32) if starts is None else starts
+    eng.fill_base(corner_verts(me), off, address(me.attributes['.corner_edge'].data), address(me.attributes['.edge_verts'].data))
+    if starts is None:
+        me.polygons.foreach_set('loop_start', off[:-1])
+    me.update()
 
 
 _VALUE = {'FLOAT': ('value', np.float32, 1), 'INT': ('value', np.int32, 1), 'BOOLEAN': ('value', bool, 1),
@@ -193,7 +216,12 @@ def write_level(eng, me, base):
     me.edges.add(ne)
     me.loops.add(i['corners'])
     me.polygons.add(i['faces'])
-    me.polygons.foreach_set('loop_start', np.arange(0, i['corners'], 4, dtype=np.int32))
+    starts = face_starts(me)
+    if starts is None:
+        me.polygons.foreach_set('loop_start', np.arange(0, i['corners'], 4, dtype=np.int32))
+    else:
+        a = np.arange(0, i['corners'] + 1, 4, dtype=np.int32)
+        ctypes.memmove(starts, a.ctypes.data, a.nbytes)
     # Only a base with several materials needs to know which of its faces each face came from.
     mi = base.attributes.get('material_index') if base is not None else None
     orig = np.empty(i['faces'], np.int32) if mi and mi.domain == 'FACE' and mi.data_type == 'INT' else None

@@ -228,6 +228,50 @@ OpenGL, same session              6.05     8.77     77.9 ms   1 of 3840 over 20 
 41M, first level down after that    59               991 ms   target 500, missed
 ```
 
+At 100M OpenGL is clearly faster (one run each, one after the other):
+
+```
+100M, ms                         Vulkan median / max    OpenGL median / max
+stroke frames                       13.3 /   73.0          6.9 /  176.0
+stroke frames over 20 ms            140 of 3840            43 of 3840
+turning the view                     9.5 /   14.0          4.8 /   15.4
+morph switch                       170.9 /  172.1         59.4 /   59.7
+layer strength, whole mesh         506.8 /  693.2        333.7 /  372.2
+level down after edits             126.0 / 2363.8        167.9 / 1021.2
+graphics memory, all programs           10.3 GB                6.5 GB
+```
+
+### Navigation
+
+`tests/bench_navigate.py` drags with the middle mouse button, 700 positions per row, vsync off. Missed: frames that took longer
+than one refresh at 165 Hz. Before: one run. After: two runs at 41M, one at 10M.
+
+```
+Vulkan                            missed          p99, ms          max, ms
+                              before  after    before  after    before  after
+41M, just opened                7.5%   0.4%      23.9    5.0       237    243
+41M, turning                    0.3%   0-3%       4.8  4-10          8   5-41
+41M, right after face sets     16.4%   6-8%      21.4  13-17       171  59-106
+10M, just opened                1.8%   0.7%       9.2    5.0       139     71
+10M, right after face sets      0.8%   0.1%       5.0    2.5       126      8
+```
+
+What helped: loading the whole level at once when it is first drawn, no loading or timed writes to Blender while the view
+moves, and one shared buffer of colors for all chunks in the same polygroup.
+
+What is left at 41M after face sets is mostly catching up with the edit: after a pause the longest frame was 10 ms, though 7%
+still took over 6 ms. The second 41M run had more slow frames everywhere, and so had Blender without NativeSculpt around that time
+(up to 35 ms on Vulkan and 70 ms on OpenGL), so other programs were part of it.
+
+```
+100M, ms (one run each)          Vulkan median / p99    OpenGL median / p99
+turning                             16.6 / 35.5            2.3 /  6.2
+moving                              11.2 / 32.8            2.2 /  6.3
+zooming                             10.4 / 22.1            2.4 /  8.4
+```
+
+At 100M most of a Vulkan frame is the thousands of draw calls made from Python, which OpenGL leaves to the engine.
+
 Other programs using the PC add slow frames on both backends: one run had 30 ms stalls even in the engine's own calculation.
 
 ## Optimization attempts
@@ -317,3 +361,42 @@ faces before   after    Blender   DynaMesh   kept (both)   again after a stroke
 
 In the engine alone, a sculpt remeshed to 4.4M faces took 0.87 s and to 9.5M 1.8 s; after a stroke 0.47 and 1.0 s. The
 time after a stroke hardly depends on its size: most of it goes into numbering all faces again. ZBrush was not timed.
+
+Made faster on 2026-12-24, engine only, on the same machine. The same faces come out; points differ only where two
+places on the old surface are equally near.
+
+```
+faces before   after     full remesh          again after a stroke
+6.3M            0.9M      509 ->  316 ms        83 ->   48 ms
+6.3M            2.3M      618 ->  441 ms       201 ->  107 ms
+25.2M          10.7M     2644 -> 1766 ms       941 ->  510 ms
+25.2M          42.6M     6201 -> 4398 ms      3890 -> 1993 ms
+```
+
+After a stroke only chunks and columns of the lattice near it are looked at. What is left goes mostly into making the
+new mesh as a whole: its faces, numbers and neighbors.
+
+## Stutters (2026-12-24)
+
+OpenGL, vsync off. The worst one was the regular write into the real mesh, which now goes straight to Blender's memory and waits
+until mouse and keyboard are still. The first write after dividing or remeshing makes the whole mesh; later ones only move points.
+
+```
+regular write to Blender              before      after
+10M, first after dividing             455 ms     150 ms
+41M                                  1556 ms   540-610 ms
+100M                                 4162 ms    1360 ms
+10M, later ones                        47 ms      50 ms
+41M, later ones                       210 ms     210 ms
+0.9M, after each DynaMesh             220 ms      19 ms
+4.5M                                 1129 ms      66 ms
+9.7M                                 2493 ms     131 ms
+```
+
+At 100M the first turns after opening had frames up to 64 ms, because the driver prepares each buffer when it is first used. That
+now happens in the first draw, which takes about 0.1 s longer: up to 12 ms, 0.4-1% of frames late at 165 Hz. After that at most
+0.1% were late, face sets included (longest frame 6 ms).
+
+`tests/bench_work.py` makes 15 strokes, each followed at once by turning the view. Three runs at 41M: strokes up to 11 ms; turning
+up to 13, 14 and 28 ms. Other runs were slower while other programs worked: one at 41M had 35 stroke frames over 20 ms, up to
+443 ms, and one at 100M had 8. An earlier 100M run on a quiet PC had none.

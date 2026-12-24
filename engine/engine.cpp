@@ -3072,7 +3072,7 @@ template <class F> static auto guard(F &&f, decltype(f()) bad) -> decltype(f()) 
 }
 #define S(x) (*(Session *)(x))
 
-API int ns_abi() { return 13; }
+API int ns_abi() { return 17; }
 API const char *ns_error() { return g_err.c_str(); }
 API void ns_init() { if (!g_pool) g_pool = new Pool(); }
 API void ns_shutdown() { delete g_pool; g_pool = nullptr; }
@@ -3451,6 +3451,30 @@ API int ns_tint_state(void *h, int *list, int *n) {
   s.gv.painted.clear();
   return s.gv.serial;
 }
+// Whether all vertices of each listed chunk have the same color, and which.
+API void ns_solid_tints(void *h, const int *list, int n, uint8_t *solid, uint32_t *color) {
+  Session &s = S(h);
+  Level &B = s.L();
+  const uint16_t *gr = s.groups();
+  pfor(n, 4, [&](int i) {
+    const Chunk &c = B.ch[list[i]];
+    solid[i] = 0;
+    color[i] = 0;
+    if (!gr) return;
+    int id = gr[c.f0];
+    for (int f = c.f0; f < c.f1; f++) if (gr[f] != id) return;
+    // Its vertices also touch faces of other chunks. The highest number counts, so lower ones do not matter.
+    auto same = [&](int v) {
+      int k = 0;
+      for (int j = B.vfo[v]; j < B.vfo[v + 1]; j++) k = std::max<int>(k, gr[B.vf[j]]);
+      return k == id;
+    };
+    for (int v = c.v0; v < c.v1; v++) if (!same(v)) return;
+    for (int v : c.foreign) if (!same(v)) return;
+    solid[i] = 1;
+    color[i] = groupColor(id);
+  });
+}
 // Colors of the listed chunks, 4 bytes per vertex in the order of ns_fill_verts. off: start vertex of each in out.
 API void ns_fill_tints(void *h, const int *list, int n, const int64_t *off, uint32_t *out) {
   Session &s = S(h);
@@ -3549,6 +3573,7 @@ API int ns_gl_draw(void *h, const float *m, const float *cam, float W, float H, 
     s.updateDraw(nullptr);
     GLLevel *g = nullptr;
     for (auto &x : g_levels) if (x.lv.lock() == s.lv[s.cur]) g = &x;
+    const bool fresh = !g;
     if (!g) {
       g_levels.emplace_back();
       g = &g_levels.back();
@@ -3588,14 +3613,15 @@ API int ns_gl_draw(void *h, const float *m, const float *cam, float W, float H, 
       g_gl.upload((int)q, ids.data(), at.data(), bytes.data(), [&](int i, float *o) { fillChunk(B, need[i], o); });
     }
     const uint16_t *gr = tint ? s.groups() : nullptr;
+    bool dye = false;  // new buffers for colors
     if (gr) {
+      for (auto &p : g->pages) if (!p.tint) { p.tint = g_gl.buffer((size_t)(g->base[p.c1 - 1] + drawnVerts(B.ch[p.c1 - 1])) * 4); dye = dye || p.tint; }
       if (g->groups != s.gv.serial) { g->groups = s.gv.serial; g->tinted.assign(n, 0); }
       else for (int c : retint(s)) g->tinted[c] = 0;
       s.gv.painted.clear();
       need.clear();
       for (int i = 0; i < k; i++) {
         auto &p = g->pages[g->page[vis[i]]];
-        if (!p.tint) p.tint = g_gl.buffer((size_t)(g->base[p.c1 - 1] + drawnVerts(B.ch[p.c1 - 1])) * 4);
         if (p.tint && !g->tinted[vis[i]]) { need.push_back(vis[i]); g->tinted[vis[i]] = 1; }
       }
       size_t q = need.size();
@@ -3621,6 +3647,19 @@ API int ns_gl_draw(void *h, const float *m, const float *cam, float W, float H, 
       base[i] = g->base[vis[i]];
     }
     g_gl.beginDraw();
+    if (fresh || dye) {
+      // The driver may take long over a buffer when it is first drawn from: 30 to 60 ms for a large one. Get that over
+      // with now, not while the view is turned. Nothing of it is seen.
+      g_gl.enable(0x8C89);  // rasterizer discard
+      for (auto &p : g->pages) {
+        size_t j = (size_t)p.c0 * LODS;
+        int three = std::min(3, g->count[j]);
+        const void *at = (const void *)g->start[j];
+        if (gr) g_gl.colors(p.tint);
+        g_gl.draw(p.vbo, p.ibo, g->wide, 1, &three, &at, &g->base[p.c0]);
+      }
+      g_gl.disable(0x8C89);
+    }
     for (int a = 0; a < k;) {
       int b = a, p = g->page[vis[a]];
       while (b < k && g->page[vis[b]] == p) b++;
@@ -3785,14 +3824,15 @@ API int ns_cut(void *h, const float *pts, int n, int mode, int sym, int maps) {
     return cut(s, q, mode, sym != 0, maps != 0);
   }, -1);
 }
-// DynaMesh. res: lattice steps along the longest side. Returns 0: nothing to do, 1: all new, 2: only where it changed.
-API int ns_remesh(void *h, int res, int maps) { return guard([&] { return remesh(S(h), res, maps != 0); }, -1); }
+// DynaMesh. res: lattice steps along the longest side. gap: weld separate parts up to so many steps apart.
+// blur: smoothing, 0 to 100. polish: smoothing that keeps edges. Returns 0: nothing to do, 1: all new, 2: only where it changed.
+API int ns_remesh(void *h, int res, float gap, float blur, int polish, int maps) { return guard([&] { return remesh(S(h), res, gap, blur, polish != 0, maps != 0); }, -1); }
 // The same with another sculpt added (op 0), subtracted (1) or intersected (2).
-// m: from its space to that of h, three rows of four.
-API int ns_boolean(void *h, void *tool, const float *m, int op, int res, int maps) {
+// m: from its space to that of h, three rows of four. gap: only used when adding.
+API int ns_boolean(void *h, void *tool, const float *m, int op, int res, float gap, float blur, int polish, int maps) {
   return guard([&] {
     if (op < 0 || op > 2 || !tool || tool == h) throw std::runtime_error("bad argument");
-    return remesh(S(h), res, maps != 0, &S(tool), m, op);
+    return remesh(S(h), res, gap, blur, polish != 0, maps != 0, &S(tool), m, op);
   }, -1);
 }
 API int ns_delete_hidden(void *h, int maps) { return guard([&] { return (int)deleteHidden(S(h), maps != 0); }, -1); }
@@ -4000,12 +4040,39 @@ API int64_t ns_sync_positions(void *h, const float *in, float eps) {
   return t;
 }
 // Base mesh topology in Blender's original order.
-API void ns_get_base(void *h, int *cv, int *foff) {
-  Level &B = *S(h).lv[0];
-  for (int f = 0; f < B.nf; f++) foff[B.origF[f] + 1] = B.fend(f) - B.fbeg(f);
+// Corner vertices and face starts of the base mesh, in Blender's order. With ce and ev also its edges: the edge of each
+// corner, and the vertices of each edge. Call ns_base_edges first for those.
+API void ns_get_base(void *h, int *cv, int *foff, int *ce, int *ev) {
+  Session &s = S(h);
+  Level &B = *s.lv[0];
+  pblocks(B.nf, 65536, [&](int64_t a, int64_t b) { for (int f = (int)a; f < b; f++) foff[B.origF[f] + 1] = B.fend(f) - B.fbeg(f); });
   foff[0] = 0;
   for (int f = 0; f < B.nf; f++) foff[f + 1] += foff[f];
-  for (int c = 0; c < B.nc; c++) cv[B.origC[c]] = B.origV[B.fv[c]];
+  pblocks(B.nc, 65536, [&](int64_t a, int64_t b) { for (int64_t c = a; c < b; c++) cv[B.origC[c]] = B.origV[B.fv[c]]; });
+  if (!ce || !ev) return;
+  Buf<int> to(B.eo[B.nv]);  // the higher end of each edge, in our numbers
+  pblocks(B.nv, 65536, [&](int64_t a, int64_t b) {
+    for (int v = (int)a; v < b; v++) {
+      size_t i = B.eo[v];
+      B.eachNb(v, [&](int w) { if (w > v) { to[i] = w; ev[2 * i] = B.origV[v]; ev[2 * i + 1] = B.origV[w]; i++; } });
+    }
+  });
+  pblocks(B.nf, 16384, [&](int64_t a, int64_t b) {
+    for (int f = (int)a; f < b; f++) {
+      int s0 = B.fbeg(f), n = B.fend(f) - s0;
+      for (int k = 0; k < n; k++) {
+        int v = B.fv[s0 + k], w = B.fv[s0 + (k + 1) % n];
+        if (v > w) std::swap(v, w);
+        int e = B.eo[v];
+        while (to[e] != w) e++;
+        ce[B.origC[s0 + k]] = e;
+      }
+    }
+  });
+  if (s.nl() == 1) B.dropEdges();
+}
+API int64_t ns_base_edges(void *h) {
+  return guard([&]() -> int64_t { Level &B = *S(h).lv[0]; B.buildEdgeOffsets(); return (int64_t)B.eo[B.nv]; }, -1);
 }
 API void ns_base_sizes(void *h, int *o) { o[0] = S(h).blV; o[1] = S(h).blF; o[2] = S(h).blC; }
 API int ns_has_mask(void *h) {

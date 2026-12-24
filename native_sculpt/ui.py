@@ -223,7 +223,21 @@ class ModePanel(Base):
     bl_context = '.sculpt_mode'  # with the dot: also a popover in the tool header
 
 
-class NS_PT_levels(ModePanel, bpy.types.Panel):
+class DataPanel(Base):
+    """In the Object Data tab of the Properties editor."""
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_category = ''
+    bl_context = 'data'
+
+    @classmethod
+    def poll(cls, context):
+        # The editor may be pinned to another mesh.
+        o = session.current.obj if super().poll(context) else None
+        return o is not None and getattr(context, 'mesh', None) == o.data
+
+
+class NS_PT_levels(DataPanel, bpy.types.Panel):
     bl_label = 'Subdivision'
 
     def draw(self, context):
@@ -270,8 +284,8 @@ class NS_UL_layers(bpy.types.UIList):
         return [], []
 
 
-class NS_PT_layers(ModePanel, bpy.types.Panel):
-    bl_label = 'Layers'
+class NS_PT_layers(DataPanel, bpy.types.Panel):
+    bl_label = 'Sculpt Layers'
 
     def draw(self, context):
         l, wm = self.layout, context.window_manager
@@ -297,6 +311,12 @@ def draw_remesh(self, context):
     l.use_property_split = True
     l.use_property_decorate = False
     l.prop(st, 'remesh_res')
+    l.prop(st, 'remesh_blur', slider=True)
+    l.prop(st, 'remesh_polish')
+    l.prop(st, 'remesh_weld')
+    a = l.column()
+    a.active = st.remesh_weld
+    a.prop(st, 'remesh_gap', slider=True)
     if ctrl_masks():
         l.prop(st, 'remesh_drag')
     l.operator('native_sculpt.remesh', text='Remesh')

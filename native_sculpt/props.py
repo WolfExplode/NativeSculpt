@@ -122,6 +122,16 @@ class NSSettings(bpy.types.PropertyGroup):
                             description='Number of faces along the longest side of the sculpt')
     remesh_drag: BoolProperty(name='Remesh with Ctrl+Drag', description='Ctrl+drag beside the sculpt remeshes it, as in '
                               'ZBrush. With a mask, the first drag clears the mask')
+    remesh_blur: IntProperty(name='Blur', description='Smooth the surface when remeshing. Low values only take off roughness, high '
+                             'ones melt details away. Smooths what is rebuilt, and everything once after the value was raised. '
+                             'Masked parts are left alone', default=0, min=0, max=100)
+    remesh_polish: BoolProperty(name='Polish', description='Smooth and flatten the surface when remeshing, but keep its edges. Works on '
+                                'the same places as Blur')
+    remesh_weld: BoolProperty(name='Weld Nearby Parts', description='DynaMesh and Union also join separate parts that are '
+                              'close but do not touch. Parts that overlap always become one. Creases within a part stay open')
+    remesh_gap: FloatProperty(name='Merge Distance', description='Largest gap to bridge between two parts, as a part of the '
+                              'longest side of the sculpt. Exact to about one face',
+                              default=2, min=0.01, max=50, soft_min=0.1, soft_max=10, precision=2, step=10, subtype='PERCENTAGE')
     cutter: PointerProperty(type=bpy.types.Object, name='Object', poll=_cutter_ok,
                             description='Object to add to the sculpt, subtract from it or intersect it with. '
                             'Its modifiers count. Selected objects are used instead')

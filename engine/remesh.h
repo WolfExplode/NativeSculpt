@@ -11,12 +11,18 @@
 //
 // A second mesh, the tool, can be added, subtracted or intersected on the way: each lattice point is
 // tested against both, and the new surface is laid onto whichever of the two is there.
+//
+// Meshes with errors are repaired on the way: borders that touch are joined, holes closed, and separate parts
+// that are inside out turned around. Parts that are close but do not touch can be welded, see bridge().
 #pragma once
 #include <array>
 
 // What a level made by a remesh remembers about it. Never changed once made.
 struct Dyna {
   int res = 0;
+  float gap = 0;           // how far apart parts were welded, in lattice steps
+  float blur = 0;          // and how it was smoothed
+  bool polish = false;
   float h = 0;             // distance between lattice points, which lie at (i + 0.5) * h
   int o[3]{}, n[3]{};      // the grid of blocks: first block, and number of blocks
   Buf<int> top;            // block -> its number, or -1 when all outside, -2 when all inside
@@ -84,7 +90,9 @@ struct CellTable {
 
 struct Remesher {
   static constexpr int MARGIN = 2;  // lattice steps around the surface that get blocks
+  static constexpr float MAXGAP = 48;   // of bridge()
   static constexpr double FINE = 2048;
+  static constexpr float TOUCH = 0.25f;  // see touch, in lattice steps
   Session &s;
   Level &B;
   const CellTable &T;
@@ -106,8 +114,14 @@ struct Remesher {
   std::vector<V3> toolP;
   std::vector<int> toolT;    // three per triangle, facing the way the new surface does there
   Buf<uint64_t> inTool;      // like S, for the tool
+  // The old mesh as it is used here: its points, with borders that touch pulled together.
+  const V3 *base;
+  Buf<V3> joined;            // those points, when they are not simply B.P
+  float touch = 0;           // borders this close to each other touch
+  std::vector<std::pair<int, int>> seam;  // vertices that became one
+  Buf<uint8_t> turned;       // vertices of parts that were inside out
 
-  Remesher(Session &s, const CellTable &t) : s(s), B(s.L()), T(t) {}
+  Remesher(Session &s, const CellTable &t) : s(s), B(s.L()), T(t), base(B.P.p) {}
 
   // ---------------------------------------------------------------- the old surface
   void listTris() {
@@ -123,8 +137,12 @@ struct Remesher {
   int own() const { return nt + (int)cap.size(); }
   int tris() const { return own() + (int)(toolT.size() / 3); }
   int faceOf(int t) const { return t >= own() ? -1 : t >= nt ? cap[t - nt].face : B.quads ? t >> 1 : tface[t]; }
-  void corners(int t, int v[3]) const { corners(B.P.p, t, v); }
-  void corners(const V3 *P, int t, int v[3]) const {  // from nv on: middle of a cap, then the tool
+  void corners(int t, int v[3]) const { corners(base, t, v); }
+  void corners(const V3 *P, int t, int v[3]) const {
+    corners0(P, t, v);
+    if (!turned.empty() && t < own() && turned[v[0]]) std::swap(v[1], v[2]);
+  }
+  void corners0(const V3 *P, int t, int v[3]) const {  // from nv on: middle of a cap, then the tool
     if (t >= own()) { for (int i = 0; i < 3; i++) v[i] = B.nv + (int)capP.size() + toolT[(size_t)(t - own()) * 3 + i]; return; }
     if (t >= nt) { auto &c = cap[t - nt]; v[0] = c.v[0]; v[1] = c.v[1]; v[2] = B.nv + c.mid; return; }
     if (B.quads) {
@@ -162,6 +180,53 @@ struct Remesher {
       for (; net < 0; net++) r.push_back({e.v0, e.v1, face});
     }
     B.dropEdges();
+    if (r.empty()) return;
+    // Borders that touch become one: each point takes the place of a nearby one. Never of a chain of them,
+    // which would pull a finely divided border together.
+    std::unordered_map<int, int> to;
+    auto of = [&](int v) { auto i = to.find(v); return i == to.end() ? v : i->second; };
+    if (touch > 0) {
+      std::vector<int> l;
+      for (auto &e : r) { l.push_back(e.a); l.push_back(e.b); }
+      std::sort(l.begin(), l.end());
+      l.erase(std::unique(l.begin(), l.end()), l.end());
+      std::unordered_multimap<uint64_t, int> near;
+      auto cell = [&](V3 p, int k) { return (int64_t)std::floor((double)(&p.x)[k] / touch); };
+      auto key = [](int64_t x, int64_t y, int64_t z) { return (uint64_t)x * 0x9E3779B97F4A7C15ull ^ (uint64_t)y * 0xC2B2AE3D27D4EB4Full ^ (uint64_t)z * 0x165667B19E3779F9ull; };
+      for (int v : l) {
+        V3 p = B.P[v];
+        int best = -1;
+        float least = touch * touch;
+        for (int i = 0; i < 27; i++) {
+          auto [x, end] = near.equal_range(key(cell(p, 0) + i % 3 - 1, cell(p, 1) + i / 3 % 3 - 1, cell(p, 2) + i / 9 - 1));
+          for (; x != end; ++x) {
+            float d2 = len2(B.P[x->second] - p);
+            if (d2 < least || (d2 == least && x->second < best)) { least = d2; best = x->second; }
+          }
+        }
+        if (best < 0) near.emplace(key(cell(p, 0), cell(p, 1), cell(p, 2)), v);
+        else { to[v] = best; seam.push_back({v, best}); }
+      }
+      if (!seam.empty()) {
+        joined.alloc(B.nv);
+        pcopy(joined.p, B.P.p, B.P.bytes());
+        for (auto &k : seam) joined[k.first] = B.P[k.second];
+        base = joined.p;
+      }
+      // Edges that now run along each other both ways are no longer open.
+      std::unordered_map<uint64_t, std::vector<Rim>> open;
+      std::vector<uint64_t> order;
+      for (auto &e : r) {
+        int a = of(e.a), b = of(e.b);
+        if (a == b) continue;
+        uint64_t k = (uint64_t)std::min(a, b) << 32 | (uint32_t)std::max(a, b);
+        auto &o = open[k];
+        if (o.empty()) order.push_back(k);
+        if (!o.empty() && o.back().a == b) o.pop_back(); else o.push_back({a, b, e.face});
+      }
+      r.clear();
+      for (uint64_t k : order) { auto &o = open[k]; r.insert(r.end(), o.begin(), o.end()); o.clear(); }
+    }
     std::unordered_map<int, int> up;
     std::function<int(int)> root = [&](int v) {
       auto i = up.find(v);
@@ -183,18 +248,124 @@ struct Remesher {
     for (size_t i = 0; i < capP.size(); i++) capP[i] = capP[i] * (1.0f / cnt[i]);
   }
 
+  // Sets of things numbered from 0, joined by several threads at once. The lowest number stands for each set.
+  struct Sets {
+    std::unique_ptr<std::atomic<int>[]> up;
+    explicit Sets(size_t n) : up(new std::atomic<int>[n]) { pblocks((int64_t)n, 1 << 18, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) up[i].store((int)i, std::memory_order_relaxed); }); }
+    int root(int i) const {
+      for (;;) {
+        int p = up[i].load(std::memory_order_relaxed);
+        if (p == i) return i;
+        int q = up[p].load(std::memory_order_relaxed);
+        if (q != p) up[i].compare_exchange_weak(p, q, std::memory_order_relaxed);
+        i = q;
+      }
+    }
+    void join(int a, int b) {
+      for (;;) {
+        a = root(a); b = root(b);
+        if (a == b) return;
+        if (a < b) std::swap(a, b);
+        int e = a;
+        if (up[a].compare_exchange_strong(e, b)) return;
+      }
+    }
+  };
+  // Turn separate parts that are inside out. One that lies within another part is a hollow, and stays.
+  void turnParts() {
+    constexpr size_t MOST = 64;
+    Sets part(B.nv);
+    pblocks(B.nf, 16384, [&](int64_t a, int64_t b) { for (int64_t f = a; f < b; f++) for (int k = B.fbeg((int)f) + 1; k < B.fend((int)f); k++) part.join(B.fv[k - 1], B.fv[k]); });
+    for (auto &k : seam) part.join(k.first, k.second);
+    std::vector<int> rim(capP.size(), -1);
+    for (auto &c : cap) { part.join(c.v[0], c.v[1]); if (rim[c.mid] < 0) rim[c.mid] = c.v[0]; else part.join(rim[c.mid], c.v[0]); }
+    int first = part.root(B.fv[0]);
+    std::atomic<bool> several{false};
+    pblocks(B.nf, 65536, [&](int64_t a, int64_t b) { for (int64_t f = a; f < b && !several; f++) if (part.root(B.fv[B.fbeg((int)f)]) != first) several = true; });
+    if (!several) return;
+    std::vector<std::atomic<double>> vol(B.nv);
+    pblocks(nt + (int64_t)cap.size(), 16384, [&](int64_t a, int64_t b) {
+      int last = -1;
+      double sum = 0;  // neighbours are mostly of the same part
+      for (int64_t t = a; t < b; t++) {
+        int v[3];
+        corners((int)t, v);
+        int r = part.root(v[0]);
+        if (r != last) { if (last >= 0) vol[last].fetch_add(sum, std::memory_order_relaxed); last = r; sum = 0; }
+        V3 o = base[r], x = at3(base, v[0]) - o, y = at3(base, v[1]) - o, z = at3(base, v[2]) - o;
+        sum += (double)dot(x, cross(y, z));
+      }
+      if (last >= 0) vol[last].fetch_add(sum, std::memory_order_relaxed);
+    });
+    int main = first;
+    for (int v = 0; v < B.nv; v++) if (std::fabs(vol[v]) > std::fabs(vol[main])) main = v;
+    std::vector<int> odd;
+    for (int v = 0; v < B.nv; v++) if (vol[v] * vol[main] < 0) odd.push_back(v);
+    std::stable_sort(odd.begin(), odd.end(), [&](int a, int b) { return std::fabs(vol[a]) > std::fabs(vol[b]); });
+    if (odd.size() > MOST) odd.resize(MOST);  // the largest ones: each has to be compared with everything else
+    if (odd.empty()) return;
+    std::unordered_map<int, int> num;
+    for (int v : odd) num.emplace(v, (int)num.size());
+    std::vector<std::array<int, 6>> tip(odd.size());  // the points furthest out along each axis
+    for (size_t i = 0; i < odd.size(); i++) tip[i].fill(odd[i]);
+    for (int v = 0; v < B.nv; v++) {
+      auto i = num.find(part.root(v));
+      if (i == num.end()) continue;
+      for (int k = 0; k < 3; k++) {
+        auto &q = tip[i->second];
+        if ((&base[v].x)[k] < (&base[q[k * 2]].x)[k]) q[k * 2] = v;
+        if ((&base[v].x)[k] > (&base[q[k * 2 + 1]].x)[k]) q[k * 2 + 1] = v;
+      }
+    }
+    turned.zalloc(B.nv);
+    std::vector<int> turn;
+    for (size_t i = 0; i < odd.size(); i++) {
+      std::atomic<int> wind[6]{};
+      pblocks(own(), 16384, [&](int64_t a, int64_t b) {
+        int w[6]{};
+        for (int64_t t = a; t < b; t++) {
+          int v[3];
+          corners((int)t, v);
+          V3 q[3] = {at3(base, v[0]), at3(base, v[1]), at3(base, v[2])};
+          int own = -1;
+          for (int k = 0; k < 6; k++) {
+            // Moved a little to the side, as rays through an edge of the mesh would count twice or not at all.
+            double x = base[tip[i][k]].x + 1.234e-3 * h, y = base[tip[i][k]].y + 0.777e-3 * h, z = base[tip[i][k]].z, e[3];
+            if (std::max({q[0].x, q[1].x, q[2].x}) < x || std::min({q[0].x, q[1].x, q[2].x}) > x || std::max({q[0].y, q[1].y, q[2].y}) < y || std::min({q[0].y, q[1].y, q[2].y}) > y) continue;
+            for (int j = 0; j < 3; j++) { V3 m = q[(j + 1) % 3], n = q[(j + 2) % 3]; e[j] = ((double)n.x - m.x) * (y - m.y) - ((double)n.y - m.y) * (x - m.x); }
+            double sum = e[0] + e[1] + e[2];
+            if (!((e[0] > 0 && e[1] > 0 && e[2] > 0) || (e[0] < 0 && e[1] < 0 && e[2] < 0)) || (e[0] * q[0].z + e[1] * q[1].z + e[2] * q[2].z) / sum <= z) continue;
+            if (own < 0) own = part.root(v[0]) == odd[i];
+            if (!own) w[k] += sum > 0 ? 1 : -1;
+          }
+        }
+        for (int k = 0; k < 6; k++) wind[k] += w[k];
+      });
+      bool within = true;
+      for (auto &w : wind) within = within && w != 0;
+      if (!within) turn.push_back(odd[i]);
+    }
+    if (turn.empty()) { turned.clear(); return; }
+    std::sort(turn.begin(), turn.end());
+    pblocks(B.nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) turned[v] = std::binary_search(turn.begin(), turn.end(), part.root((int)v)); });
+  }
+
   // m: from the space of the tool to that of the sculpt, three rows of four. After flip and h are known.
   void loadTool(Session &from, const float *m, Op o) {
     Remesher c(from, T);
     c.listTris();
+    float size0 = std::cbrt(std::fabs(dot(V3{m[0], m[4], m[8]}, cross(V3{m[1], m[5], m[9]}, V3{m[2], m[6], m[10]}))));
+    c.h = size0 > 0 && std::isfinite(h / size0) ? h / size0 : 0;
+    c.touch = c.h * TOUCH;
     c.closeHoles();
+    if (c.nt) c.turnParts();
     size_t n = (size_t)c.tris();
     if (n + own() > INT32_MAX / 4) throw std::runtime_error("the other object is too dense");
     op = o;
     toolP.resize((size_t)c.B.nv + c.capP.size());
     V3 lo{1e30f, 1e30f, 1e30f}, hi = lo * -1.0f;
     for (size_t i = 0; i < toolP.size(); i++) {
-      V3 p = c.at3(c.B.P.p, (int)i);
+      V3 p = c.at3(c.base, (int)i);
       p = {m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3], m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7], m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]};
       if (!(std::fabs(p.x * inv) < 2e5f && std::fabs(p.y * inv) < 2e5f && std::fabs(p.z * inv) < 2e5f))  // keeps winding() within 64 bits
         throw std::runtime_error("the other object is too large or too far away for this resolution");
@@ -263,6 +434,63 @@ struct Remesher {
       }
     });
   }
+  // When only a part changes: chunks of the old mesh with a vertex that moved, and columns of blocks where the
+  // inside has to be found again.
+  std::vector<uint8_t> movedCh, col;
+  void findMoved(const uint8_t *mv) {
+    movedCh.assign(B.ch.size(), 0);
+    pfor((int)B.ch.size(), 8, [&](int c) {
+      auto &k = B.ch[c];
+      bool x = std::memchr(mv + k.v0, 1, (size_t)(k.v1 - k.v0)) != nullptr;
+      for (size_t i = 0; i < k.foreign.size() && !x; i++) x = mv[k.foreign[i]] != 0;
+      movedCh[c] = x;
+    });
+  }
+  // eachTri() for triangles with a vertex that moved, and those of the tool.
+  template <class F> void eachMoved(const V3 *P, const uint8_t *mv, F &&f) const {
+    eachIn(P, [&](int c) { return movedCh[c] != 0; }, [&](int t, V3 a, V3 b, V3 c) {
+      const int *q = B.fv.p + (size_t)(t >> 1) * 4;
+      if (mv[q[0]] || mv[q[1]] || mv[q[2]] || mv[q[3]]) f(t, a, b, c);
+    });
+    if (tris() > nt) eachTri(P, nullptr, nt, tris(), f);
+  }
+  // eachTri() for the chunks that pass, without the tool.
+  template <class T, class F> void eachIn(const V3 *P, T &&pass, F &&f) const {
+    pfor((int)B.ch.size(), 1, [&](int c) {
+      if (!pass(c)) return;
+      for (int t = B.ch[c].f0 * 2; t < B.ch[c].f1 * 2; t++) {
+        int v[3];
+        corners(P, t, v);
+        f(t, grid(P[v[0]]), grid(P[v[1]]), grid(P[v[2]]));
+      }
+    });
+  }
+  // The blocks around a chunk, m steps further than its surface.
+  void blocksOf(int c, float m, int lo[3], int hi[3]) const {
+    V3 a = grid(B.ch[c].lo), b = grid(B.ch[c].hi);
+    for (int k = 0; k < 3; k++) {
+      lo[k] = std::max(0, (int)std::floor(((&a.x)[k] - m) * 0.125f));
+      hi[k] = std::min(d->n[k] - 1, (int)std::floor(((&b.x)[k] + m) * 0.125f));
+    }
+  }
+  // Blocks with a point in Q, and those around them.
+  std::vector<uint8_t> aroundQ() const {
+    std::vector<uint8_t> r(nb, 0);
+    const Dyna &D = *d;
+    pfor(nb, 64, [&](int b) {
+      uint64_t any = 0;
+      for (int k = 0; k < 8; k++) any |= Q[(size_t)b * 8 + k];
+      if (!any) return;
+      int x = at[b] % D.n[0], y = at[b] / D.n[0] % D.n[1], z = at[b] / D.n[0] / D.n[1];
+      for (int e = 0; e < 27; e++) {
+        int i = x + e % 3 - 1, j = y + e / 3 % 3 - 1, k = z + e / 9 - 1;
+        if (i < 0 || j < 0 || k < 0 || i >= D.n[0] || j >= D.n[1] || k >= D.n[2]) continue;
+        int g = D.top[place(i, j, k)];
+        if (g >= 0) mark(r[g]);
+      }
+    });
+    return r;
+  }
   static void mark(uint8_t &x) { if (!x) x = 1; }  // several threads may do this at once: all write 1
   void makeBlocks(const uint8_t *mv) {  // mv: vertices that moved since the old lattice was made
     Dyna &D = *d;
@@ -281,7 +509,7 @@ struct Remesher {
         hi = {std::max(g.x, hi.x), std::max(g.y, hi.y), std::max(g.z, hi.z)};
       });
     };
-    ext(B.P.p, B.nv);
+    ext(base, B.nv);
     if (old) ext(old->P.p, B.nv);
     if (op == UNION) ext(toolP.data(), (int)toolP.size());  // otherwise nothing is made outside the sculpt
     double all = 1;
@@ -295,27 +523,59 @@ struct Remesher {
     if (all > 1.3e8 || std::max({D.n[0], D.n[1], D.n[2]}) > 1000) throw std::runtime_error("this resolution is too high for the size of the sculpt");
     Buf<uint8_t> used;
     used.zalloc((size_t)all);
-    for (const V3 *P : {(const V3 *)B.P.p, old ? (const V3 *)old->P.p : nullptr}) {
-      if (!P) continue;
-      eachTri(P, mv, [&](int, V3 a, V3 b, V3 c) { blocksAt(a, b, c, MARGIN, [&](size_t i) { mark(used[i]); }); });
-    }
+    auto use = [&](int, V3 a, V3 b, V3 c) { blocksAt(a, b, c, MARGIN, [&](size_t i) { mark(used[i]); }); };
+    if (old) { eachMoved(base, mv, use); eachMoved(old->P.p, mv, use); }
+    else eachTri(base, use);
     if (old) {
       eachOld([&](int, size_t i) { used[i] = 1; });
     }
     // Neighbours in space get numbers close to each other: the faces of the new mesh follow this order.
     std::vector<std::pair<uint64_t, int>> l;
+    if (old && std::equal(D.o, D.o + 3, old->o)) {  // those of the old lattice are in order
+      l.assign(old->base.n - 1, {0, -1});
+      eachOld([&](int o, size_t i) { l[o] = {order(i), (int)i}; used[i] = 2; });
+      std::erase_if(l, [](auto &k) { return k.second < 0; });  // outside of the new grid
+    }
+    const size_t kept = l.size();
     for (size_t i = 0; i < used.n; i++)
-      if (used[i]) {
-        uint64_t x = i % D.n[0], y = i / D.n[0] % D.n[1], z = i / D.n[0] / D.n[1], k = 0;
-        for (int b = 0; b < 10; b++) k |= (x >> b & 1) << (3 * b) | (y >> b & 1) << (3 * b + 1) | (z >> b & 1) << (3 * b + 2);
-        l.push_back({k, (int)i});
+      if (used[i] == 1) {
+        l.push_back({order(i), (int)i});
       }
-    std::sort(l.begin(), l.end());
+    std::sort(l.begin() + kept, l.end());
+    std::inplace_merge(l.begin(), l.begin() + kept, l.end());
     nb = (int)l.size();
     D.top.alloc(used.n);
     pblocks((int64_t)used.n, 1 << 20, [&](int64_t a, int64_t b) { std::fill(D.top.p + a, D.top.p + b, -1); });
     at.resize(nb);
     for (int i = 0; i < nb; i++) { at[i] = l[i].second; D.top[l[i].second] = i; }
+  }
+  uint64_t order(size_t i) const {
+    uint64_t x = i % d->n[0], y = i / d->n[0] % d->n[1], z = i / d->n[0] / d->n[1], k = 0;
+    for (int b = 0; b < 10; b++) k |= (x >> b & 1) << (3 * b) | (y >> b & 1) << (3 * b + 1) | (z >> b & 1) << (3 * b + 2);
+    return k;
+  }
+  // Blocks for more places, once S is there.
+  void addBlocks(std::vector<int> l) {
+    Dyna &D = *d;
+    std::sort(l.begin(), l.end());
+    l.erase(std::unique(l.begin(), l.end()), l.end());
+    std::erase_if(l, [&](int p) { return D.top[p] >= 0; });
+    if (l.empty()) return;
+    l.insert(l.end(), at.begin(), at.end());
+    std::sort(l.begin(), l.end(), [&](int a, int b) { return order(a) < order(b); });
+    nb = (int)l.size();
+    Buf<uint64_t> S((size_t)nb * 8), q;
+    if (!Q.empty()) q.alloc((size_t)nb * 8);
+    pfor(nb, 64, [&](int i) {
+      int k = D.top[l[i]];
+      if (k >= 0) std::memcpy(S.p + (size_t)i * 8, D.S.p + (size_t)k * 8, 64); else std::memset(S.p + (size_t)i * 8, uni[l[i]] ? 255 : 0, 64);
+      if (q.empty()) return;
+      if (k >= 0) std::memcpy(q.p + (size_t)i * 8, Q.p + (size_t)k * 8, 64); else std::memset(q.p + (size_t)i * 8, 0, 64);
+    });
+    for (int i = 0; i < nb; i++) D.top[l[i]] = i;
+    at = std::move(l);
+    D.S = std::move(S);
+    Q = std::move(q);
   }
   // Calls f(block of the old lattice, its place in the new one).
   template <class F> void eachOld(F &&f) const {
@@ -338,7 +598,8 @@ struct Remesher {
   // Which points the surface P winds around: rays along z count how often they pass in and out. The
   // points are put between those of a finer lattice first, so that no ray hits a corner, and a ray
   // through an edge belongs to exactly one of its triangles. False when some ray does not come out.
-  // tool: that of the tool instead, which may reach out of the grid.
+  // tool: that of the tool instead, which may reach out of the grid. With an old lattice only the columns in col are
+  // looked at. The others are as they were, and left empty in F.
   bool winding(const V3 *P, Buf<uint64_t> &F, Buf<uint8_t> &in, bool tool = false) {
     const Dyna &D = *d;
     const bool turn = tool ? toolTurned() : flip;
@@ -347,8 +608,9 @@ struct Remesher {
     if (tool) under.zalloc((size_t)nx * ny);
     Buf<int8_t> step;
     step.alloc((size_t)nb * 512);
-    pfor(nb, 64, [&](int b) { std::memset(step.p + (size_t)b * 512, 0, 512); });
-    eachTri(P, nullptr, tool ? own() : 0, tool ? tris() : own(), [&](int, V3 a, V3 b, V3 c) {
+    const size_t nc = (size_t)D.n[0] * D.n[1];
+    pfor(nb, 64, [&](int b) { if (!old || col[at[b] % nc]) std::memset(step.p + (size_t)b * 512, 0, 512); });
+    auto count = [&](int, V3 a, V3 b, V3 c) {
       constexpr int64_t ONE = (int64_t)FINE * 2;
       auto fix = [](float x) { return (int64_t)std::floor((double)x * FINE) * 2 + 1; };
       int64_t ax = fix(a.x), ay = fix(a.y), bx = fix(b.x), by = fix(b.y), cx = fix(c.x), cy = fix(c.y);
@@ -383,11 +645,29 @@ struct Remesher {
           int i = D.top[place(x >> 3, y >> 3, k >> 3)];
           if (i >= 0) _InterlockedExchangeAdd8((char *)&step[(size_t)i * 512 + (k & 7) * 64 + (y & 7) * 8 + (x & 7)], w);
         }
-    });
+    };
+    if (old && !tool)
+      eachIn(P, [&](int c) {
+        if (movedCh[c]) return true;
+        int lo[3], hi[3];
+        blocksOf(c, 1, lo, hi);
+        for (int y = lo[1]; y <= hi[1]; y++) for (int x = lo[0]; x <= hi[0]; x++) if (col[(size_t)y * D.n[0] + x]) return true;
+        return false;
+      }, count);
+    else eachTri(P, nullptr, tool ? own() : 0, tool ? tris() : own(), count);
     F.alloc((size_t)nb * 8);
     in.alloc(D.top.n);
     std::atomic<bool> whole{true};
     pfor(D.n[0] * D.n[1], 8, [&](int c) {
+      if (old && !col[c]) {
+        for (int z = 0; z < D.n[2]; z++) {
+          size_t p = (size_t)z * D.n[1] * D.n[0] + c;
+          int i = D.top[p];
+          in[p] = i < 0 && !tool && oldInside(p);
+          if (i >= 0) std::memset(F.p + (size_t)i * 8, 0, 64);
+        }
+        return;
+      }
       __m256i lo = _mm256_setzero_si256(), hi = lo, zero = lo;
       if (tool) { lo = _mm256_loadu_si256((const __m256i *)&under[(size_t)c * 64]); hi = _mm256_loadu_si256((const __m256i *)&under[(size_t)c * 64 + 32]); }
       auto bits = [&] { return (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(lo, zero)) | (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(hi, zero)) << 32; };
@@ -433,19 +713,17 @@ struct Remesher {
 
   Buf<uint64_t> Q;  // points of the lattice whose surroundings are made anew
   void setBit(Buf<uint64_t> &X, int i, int x, int y, int z) { _InterlockedOr64((long long *)&X[(size_t)i * 8 + z], 1ll << (y * 8 + x)); }
-  // The old lattice, except where the surface changed.
-  void changedPart(Buf<uint64_t> &F, const Buf<uint8_t> &mv) {
+  // Fills Q with what is near something that changed, and col.
+  void findChanged(const Buf<uint8_t> &mv) {
     const Dyna &D = *d;
-    Buf<uint64_t> F0;
-    Buf<uint8_t> in0;
-    winding(old->P.p, F0, in0);
-    auto &S = d->S;
-    S.alloc((size_t)nb * 8);
     Q.zalloc((size_t)nb * 8);
-    pfor(nb, 64, [&](int b) { uint64_t x = oldInside(at[b]) ? ~0ull : 0; for (int k = 0; k < 8; k++) S[(size_t)b * 8 + k] = x; });
-    eachOld([&](int o, size_t p) { std::memcpy(S.p + (size_t)D.top[p] * 8, old->S.p + (size_t)o * 8, 64); });
-    for (const V3 *P : {(const V3 *)old->P.p, (const V3 *)B.P.p})
-      eachTri(P, mv.p, [&](int, V3 a, V3 b, V3 c) {
+    col.assign((size_t)D.n[0] * D.n[1], 0);
+    for (const V3 *P : {(const V3 *)old->P.p, base})
+      eachMoved(P, mv.p, [&](int t, V3 a, V3 b, V3 c) {
+        // Every ray through the triangle, also where it passes no block.
+        int x0 = std::max(0, (int)std::floor((std::min(a.x, std::min(b.x, c.x)) - 1) * 0.125f)), x1 = std::min(D.n[0] - 1, (int)std::floor((std::max(a.x, std::max(b.x, c.x)) + 1) * 0.125f));
+        int y0 = std::max(0, (int)std::floor((std::min(a.y, std::min(b.y, c.y)) - 1) * 0.125f)), y1 = std::min(D.n[1] - 1, (int)std::floor((std::max(a.y, std::max(b.y, c.y)) + 1) * 0.125f));
+        for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) mark(col[(size_t)y * D.n[0] + x]);
         blocksAt(a, b, c, 1, [&](size_t p) {
           int i = D.top[p], lo[3], hi[3], o[3] = {(int)(p % D.n[0]) * 8, (int)(p / D.n[0] % D.n[1]) * 8, (int)(p / D.n[0] / D.n[1]) * 8};
           if (i < 0) return;
@@ -464,9 +742,10 @@ struct Remesher {
         });
       });
     // A vertex may lie a little outside its cell.
+    std::vector<uint8_t> by = aroundQ();
     eachOld([&](int o, size_t p) {
       int n = old->base[o + 1] - old->base[o];
-      if (!n) return;
+      if (!n || !by[D.top[p]]) return;
       const uint16_t *f = old->first.p + (size_t)o * 512;
       int c = 0;
       for (int k = 0; k < n; k++) {
@@ -475,6 +754,22 @@ struct Remesher {
         setBit(Q, D.top[p], c & 7, c >> 3 & 7, c >> 6);
       }
     });
+    pfor(nb, 64, [&](int b) {
+      uint64_t any = 0;
+      for (int k = 0; k < 8; k++) any |= Q[(size_t)b * 8 + k];
+      if (any) mark(col[at[b] % col.size()]);
+    });
+  }
+  // The old lattice, except where the surface changed.
+  void changedPart(Buf<uint64_t> &F) {
+    const Dyna &D = *d;
+    Buf<uint64_t> F0;
+    Buf<uint8_t> in0;
+    winding(old->P.p, F0, in0);
+    auto &S = d->S;
+    S.alloc((size_t)nb * 8);
+    pfor(nb, 64, [&](int b) { uint64_t x = oldInside(at[b]) ? ~0ull : 0; for (int k = 0; k < 8; k++) S[(size_t)b * 8 + k] = x; });
+    eachOld([&](int o, size_t p) { std::memcpy(S.p + (size_t)D.top[p] * 8, old->S.p + (size_t)o * 8, 64); });
     pfor(nb, 64, [&](int b) {
       for (size_t k = (size_t)b * 8; k < (size_t)b * 8 + 8; k++) {
         uint64_t use = Q[k] | (F[k] ^ F0[k]);
@@ -522,13 +817,17 @@ struct Remesher {
       }
   }
   Buf<uint8_t> cfg;  // 512 per block
+  static bool even(const uint8_t *c) { uint64_t x; std::memcpy(&x, c, 8); return !x || !~x; }  // 8 cells without surface
   // Drop what is only a few points large: crumbs that float beside the sculpt, and bubbles inside it.
   void dropSpecks() {
     constexpr int MOST = 20;
     std::mutex m;
     std::vector<std::array<int, 3>> flip;  // block, point, new value
     auto get = [&](int b, int x, int y, int z, int &i, int &c) { return cellAt(b, x, y, z, i, c) ? (int)(d->S[(size_t)i * 8 + (c >> 6)] >> (c & 63) & 1) : -1; };
+    std::vector<uint8_t> by;  // the old lattice has none
+    if (old) by = aroundQ();
     pfor(nb, 16, [&](int b) {
+      if (old && !by[b]) return;
       const uint64_t *w = d->S.p + (size_t)b * 8;
       uint64_t any = 0, all = ~0ull;
       for (int z = 0; z < 8; z++) { any |= w[z]; all &= w[z]; }
@@ -563,6 +862,267 @@ struct Remesher {
       if (!Q.empty()) Q[(size_t)f[0] * 8 + (f[1] >> 6)] |= bit;
     }
   }
+
+  // ---------------------------------------------------------------- welding parts that do not touch
+  Buf<uint64_t> weld;  // points filled between parts
+  // Fill the space between separate parts that are at most gap steps apart. A part is never welded to itself, so
+  // creases and folds stay open. A point is filled when the ways to the two nearest parts are together short
+  // enough, and a ball as large as the gap could not get to it from outside: that leaves no bulge around the weld.
+  // on: a cube of n points a side. to: for the points at least R from its sides, the squared distance to the
+  // nearest one that is on, or BEYOND when that is more than R along some axis.
+  static constexpr uint16_t BEYOND = 30000;
+  static void distances(const std::vector<uint8_t> &on, int n, int R, std::vector<uint16_t> &to) {
+    thread_local std::vector<uint16_t> a, b;
+    const int m = n - 2 * R;
+    a.resize((size_t)n * n * m);
+    b.resize((size_t)n * m * m);
+    to.resize((size_t)m * m * m);
+    for (int i = 0; i < n * n; i++) {
+      const uint8_t *q = &on[(size_t)i * n];
+      uint16_t *o = &a[(size_t)i * m];
+      int last = -1000;
+      for (int x = 0; x < n; x++) { if (q[x]) last = x; if (x >= R && x < n - R) o[x - R] = x - last <= R ? (uint16_t)((x - last) * (x - last)) : BEYOND; }
+      last = 1000;
+      for (int x = n - 1; x >= R; x--) { if (q[x]) last = x; if (x < n - R && last - x <= R) o[x - R] = std::min(o[x - R], (uint16_t)((last - x) * (last - x))); }
+    }
+    auto pass = [&](uint16_t *o, const uint16_t *f, size_t step) {  // one row, from the rows around it
+      std::fill(o, o + m, BEYOND);
+      for (int e = -R; e <= R; e++) {
+        const uint16_t *g = f + (ptrdiff_t)step * e;
+        const __m256i add = _mm256_set1_epi16((short)(e * e));
+        int x = 0;
+        for (; x + 16 <= m; x += 16) _mm256_storeu_si256((__m256i *)(o + x), _mm256_min_epu16(_mm256_loadu_si256((const __m256i *)(o + x)), _mm256_adds_epu16(_mm256_loadu_si256((const __m256i *)(g + x)), add)));
+        for (; x < m; x++) o[x] = (uint16_t)std::min<int>(o[x], g[x] + e * e);
+      }
+    };
+    for (int z = 0; z < n; z++) for (int y = 0; y < m; y++) pass(&b[((size_t)z * m + y) * m], &a[((size_t)z * n + y + R) * m], m);
+    for (int z = 0; z < m; z++) for (int y = 0; y < m; y++) pass(&to[((size_t)z * m + y) * m], &b[((size_t)(z + R) * m + y) * m], (size_t)m * m);
+  }
+  bool bridge(float gap) {
+    const Dyna &D = *d;
+    const float reach = gap + 1.5f;  // from a point inside to one inside: the surfaces are half a step or more away from each
+    const int R = (int)reach, n0 = D.n[0], n1 = D.n[1], n2 = D.n[2];
+    // Parts within each block, by point: 0 outside, else a number from 1.
+    Buf<uint8_t> lab((size_t)nb * 512);
+    Buf<int> first(nb + 1);
+    pfor(nb, 16, [&](int b) {
+      const uint64_t *w = D.S.p + (size_t)b * 8;
+      uint8_t *l = lab.p + (size_t)b * 512;
+      uint64_t left[8], any = 0, all = ~0ull;
+      for (int z = 0; z < 8; z++) { left[z] = w[z]; any |= w[z]; all &= w[z]; }
+      std::memset(l, all == ~0ull ? 1 : 0, 512);
+      first[b] = any ? 1 : 0;
+      if (!any || all == ~0ull) return;
+      constexpr uint64_t C0 = 0x0101010101010101ull;
+      auto row = [](uint64_t x) { return x | (x << 1 & ~C0) | (x >> 1 & ~(C0 << 7)); };
+      int n = 0;
+      for (int z0 = 0; z0 < 8; z0++)
+        while (left[z0]) {
+          uint64_t m[8]{}, x[8];
+          m[z0] = left[z0] & (0 - left[z0]);
+          for (bool more = true; more;) {  // points across a square are connected, as in the mesh
+            more = false;
+            for (int z = 0; z < 8; z++) {
+              uint64_t r = row(m[z]), k = r | r << 8 | r >> 8;
+              for (int e : {z - 1, z + 1}) if (e >= 0 && e < 8) k |= row(m[e]) | m[e] << 8 | m[e] >> 8;
+              x[z] = k & w[z];
+              more = more || x[z] != m[z];
+            }
+            std::memcpy(m, x, 64);
+          }
+          n++;
+          for (int z = 0; z < 8; z++) { left[z] &= ~m[z]; for (uint64_t k = m[z]; k; k &= k - 1) l[z * 64 + (int)_tzcnt_u64(k)] = (uint8_t)n; }
+        }
+      first[b] = n;
+    });
+    int64_t total = 0;
+    for (int b = 0; b < nb; b++) { int k = first[b]; first[b] = (int)total; total += k; }
+    first[nb] = (int)total;
+    if (total + (int64_t)D.top.n > INT32_MAX) return false;
+    Sets sets((size_t)total + D.top.n);
+    // Number of the set of a point, or -1 outside. Places without a block come after all others.
+    auto node = [&](int x, int y, int z) {
+      if (x < 0 || y < 0 || z < 0 || x >= n0 * 8 || y >= n1 * 8 || z >= n2 * 8) return -1;
+      size_t p = place(x >> 3, y >> 3, z >> 3);
+      int i = D.top[p];
+      if (i < 0) return uni[p] ? (int)(total + p) : -1;
+      int k = lab[(size_t)i * 512 + (z & 7) * 64 + (y & 7) * 8 + (x & 7)];
+      return k ? first[i] + k - 1 : -1;
+    };
+    pfor(nb, 16, [&](int b) {
+      if (first[b] == first[b + 1]) return;
+      int p = at[b], ox = p % n0 * 8, oy = p / n0 % n1 * 8, oz = p / n0 / n1 * 8, la = -1, lb = -1;
+      for (int c = 0; c < 512; c++) {
+        int x = c & 7, y = c >> 3 & 7, z = c >> 6, k = lab[(size_t)b * 512 + c];
+        if (!k || (x > 0 && x < 7 && y > 0 && y < 7 && z > 0 && z < 7)) continue;
+        int a = first[b] + k - 1;
+        for (int e = 0; e < 27; e++) {
+          int dx = e % 3 - 1, dy = e / 3 % 3 - 1, dz = e / 9 - 1;
+          if (!(((x + dx) | (y + dy) | (z + dz)) & ~7) || std::abs(dx) + std::abs(dy) + std::abs(dz) > 2) continue;
+          int o = node(ox + x + dx, oy + y + dy, oz + z + dz);
+          if (o < 0 || (a == la && o == lb)) continue;
+          sets.join(la = a, lb = o);
+        }
+      }
+    });
+    pblocks((int64_t)D.top.n, 1 << 14, [&](int64_t a, int64_t b) {
+      for (int64_t p = a; p < b; p++) {
+        if (D.top[p] >= 0 || !uni[p]) continue;
+        int x = (int)(p % n0), y = (int)(p / n0 % n1), z = (int)(p / n0 / n1);
+        for (int k = 0; k < 3; k++) { int o = node((x + (k == 0)) * 8, (y + (k == 1)) * 8, (z + (k == 2)) * 8); if (o >= 0) sets.join((int)(total + p), o); }
+      }
+    });
+    std::atomic<bool> several{false};
+    int one = total ? sets.root(0) : -1;
+    pblocks(total, 1 << 14, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b && !several; i++) if (sets.root((int)i) != one) several = true; });
+    if (!several) return false;
+    // Places that have two parts close by: the lowest and the highest number around them differ.
+    const int K = (int)((reach - 1) / 8) + 1;
+    Buf<int> lo(D.top.n), hi(D.top.n);
+    pblocks((int64_t)D.top.n, 1 << 12, [&](int64_t a, int64_t b) {
+      for (int64_t p = a; p < b; p++) {
+        int i = D.top[p];
+        lo[p] = INT32_MAX; hi[p] = -1;
+        if (i < 0) { if (uni[p]) lo[p] = hi[p] = sets.root((int)(total + p)); continue; }
+        for (int k = first[i]; k < first[i + 1]; k++) { int r = sets.root(k); lo[p] = std::min(lo[p], r); hi[p] = std::max(hi[p], r); }
+      }
+    });
+    for (int ax = 0; ax < 3; ax++) {
+      int n = D.n[ax];
+      size_t st = ax == 0 ? 1 : ax == 1 ? n0 : (size_t)n0 * n1;
+      pblocks((int64_t)(D.top.n / n), 256, [&](int64_t a, int64_t b) {
+        std::vector<int> l(n), g(n);
+        for (int64_t q = a; q < b; q++) {
+          size_t s0 = ax == 0 ? q * n0 : ax == 1 ? q % n0 + q / n0 * n0 * n1 : q;
+          for (int i = 0; i < n; i++) { l[i] = lo[s0 + i * st]; g[i] = hi[s0 + i * st]; }
+          for (int i = 0; i < n; i++)
+            for (int j = std::max(0, i - K); j <= std::min(n - 1, i + K); j++) { lo[s0 + i * st] = std::min(lo[s0 + i * st], l[j]); hi[s0 + i * st] = std::max(hi[s0 + i * st], g[j]); }
+        }
+      });
+    }
+    constexpr int TB = 4, W = TB * 8;  // work is done in cubes of TB blocks
+    int t0 = (n0 + TB - 1) / TB, t1 = (n1 + TB - 1) / TB, t2 = (n2 + TB - 1) / TB;
+    std::vector<uint8_t> use((size_t)t0 * t1 * t2);
+    for (size_t p = 0; p < D.top.n; p++)
+      if (hi[p] >= 0 && lo[p] != hi[p] && !(D.top[p] < 0 && uni[p])) use[(p / n0 / n1 / TB * t1 + p / n0 % n1 / TB) * t0 + p % n0 / TB] = 1;
+    lo.clear(); hi.clear();
+    std::vector<int> tiles;
+    for (size_t i = 0; i < use.size(); i++) if (use[i]) tiles.push_back((int)i);
+    // The nearest points of the two nearest parts, found one axis after the other.
+    struct Two {
+      int l[2], d[2];
+      void add(int m, int e) {
+        int k = m == l[0] ? 0 : m == l[1] ? 1 : 2;
+        if (e >= d[std::min(k, 1)]) return;
+        if (k && e < d[0]) { l[1] = l[0]; d[1] = d[0]; k = 0; }
+        k = std::min(k, 1);
+        l[k] = m; d[k] = e;
+      }
+    };
+    static constexpr Two NONE2 = {{-1, -1}, {INT32_MAX, INT32_MAX}};
+    const int E = W + 2 * R, R2 = (int)(reach * reach);
+    std::mutex m;
+    std::vector<std::array<int, 3>> fill;
+    pfor((int)tiles.size(), 1, [&](int i) {
+      int o[3] = {tiles[i] % t0 * W, tiles[i] / t0 % t1 * W, tiles[i] / t0 / t1 * W};
+      thread_local std::vector<Two> A, C;
+      thread_local std::vector<uint8_t> some;
+      A.resize((size_t)E * E * W);
+      C.resize((size_t)E * W * W);
+      some.assign((size_t)E * E, 0);
+      std::vector<int> line(E);
+      for (int z = 0; z < E; z++)
+        for (int y = 0; y < E; y++) {
+          bool any = false;
+          int last = -2, is = -1;
+          for (int x = 0; x < E; x++) {
+            int k = node(o[0] + x - R, o[1] + y - R, o[2] + z - R);
+            if (k != last) { last = k; is = k < 0 ? -1 : sets.root(k); }
+            line[x] = is;
+            any = any || is >= 0;
+          }
+          if (!any) continue;
+          some[(size_t)z * E + y] = 1;
+          Two *q = &A[((size_t)z * E + y) * W];
+          std::fill(q, q + W, NONE2);
+          for (int dir = -1; dir <= 1; dir += 2) {
+            int l[2] = {-1, -1}, at[2]{};  // the last two parts passed
+            for (int j = 0; j < E; j++) {
+              int x = dir < 0 ? j : E - 1 - j;
+              if (line[x] >= 0) { if (line[x] != l[0]) { l[1] = l[0]; at[1] = at[0]; l[0] = line[x]; } at[0] = x; }
+              if (x < R || x >= R + W) continue;
+              for (int k = 0; k < 2; k++) if (l[k] >= 0 && std::abs(at[k] - x) <= R) q[x - R].add(l[k], (at[k] - x) * (at[k] - x));
+            }
+          }
+        }
+      for (int z = 0; z < E; z++)
+        for (int y = 0; y < W; y++) {
+          Two *q = &C[((size_t)z * W + y) * W];
+          std::fill(q, q + W, NONE2);
+          for (int e = -R; e <= R; e++) {
+            if (!some[(size_t)z * E + y + R + e]) continue;
+            const Two *f = &A[((size_t)z * E + y + R + e) * W];
+            for (int x = 0; x < W; x++) for (int k = 0; k < 2; k++) if (f[x].l[k] >= 0 && f[x].d[k] + e * e <= R2) q[x].add(f[x].l[k], f[x].d[k] + e * e);
+          }
+        }
+      std::vector<std::array<int, 3>> mine;
+      bool wide = false;
+      Two q[W];
+      for (int z = 0; z < W; z++)
+        for (int y = 0; y < W; y++) {
+          std::fill(q, q + W, NONE2);
+          for (int e = -R; e <= R; e++) {
+            const Two *f = &C[((size_t)(z + R + e) * W + y) * W];
+            for (int x = 0; x < W; x++) for (int k = 0; k < 2; k++) if (f[x].l[k] >= 0 && f[x].d[k] + e * e <= R2) q[x].add(f[x].l[k], f[x].d[k] + e * e);
+          }
+          for (int x = 0; x < W; x++) {
+            const Two &t = q[x];
+            if (t.l[1] < 0 || !t.d[0]) continue;
+            float l = std::sqrt((float)t.d[0]) + std::sqrt((float)t.d[1]);
+            if (l > reach || o[0] + x >= n0 * 8 || o[1] + y >= n1 * 8 || o[2] + z >= n2 * 8) continue;
+            mine.push_back({x, y, z});
+            wide = wide || l > 3.5f;
+          }
+        }
+      if (mine.empty()) return;
+      if (wide) {  // where the middle of a ball can be, and from there what it reaches
+        const int n = W + 4 * R;
+        thread_local std::vector<uint8_t> on;
+        thread_local std::vector<uint16_t> to;
+        on.resize((size_t)n * n * n);
+        for (int z = 0, j = 0; z < n; z++) for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) on[j++] = node(o[0] + x - 2 * R, o[1] + y - 2 * R, o[2] + z - 2 * R) >= 0;
+        distances(on, n, R, to);
+        on.resize(to.size());
+        for (size_t j = 0; j < to.size(); j++) on[j] = to[j] > R2;
+        distances(on, E, R, to);
+        size_t left = 0;
+        for (auto g : mine) if (to[((size_t)g[2] * W + g[1]) * W + g[0]] > R2) mine[left++] = g;
+        mine.resize(left);
+      }
+      for (auto &g : mine) for (int k = 0; k < 3; k++) g[k] += o[k];
+      std::lock_guard<std::mutex> k(m);
+      fill.insert(fill.end(), mine.begin(), mine.end());
+    });
+    if (fill.empty()) return false;
+    std::vector<int> need;
+    for (auto &f : fill)
+      for (int k = 0; k < 8; k++) {
+        int x = (f[0] + (k & 1 ? 2 : -2)) >> 3, y = (f[1] + (k & 2 ? 2 : -2)) >> 3, z = (f[2] + (k & 4 ? 2 : -2)) >> 3;
+        if (x < 0 || y < 0 || z < 0 || x >= n0 || y >= n1 || z >= n2) continue;
+        int p = (int)place(x, y, z);
+        if (D.top[p] < 0 && (need.empty() || need.back() != p)) need.push_back(p);
+      }
+    addBlocks(std::move(need));
+    weld.zalloc((size_t)nb * 8);
+    for (auto &f : fill) {
+      size_t k = (size_t)D.top[place(f[0] >> 3, f[1] >> 3, f[2] >> 3)] * 8 + (f[2] & 7);
+      uint64_t bit = 1ull << ((f[1] & 7) * 8 + (f[0] & 7));
+      weld[k] |= bit;
+      d->S[k] |= bit;
+      if (!Q.empty()) Q[k] |= bit;
+    }
+    return true;
+  }
   bool cellAt(int b, int x, int y, int z, int &i, int &c) const {  // x, y, z: -8..15 from block b
     const Dyna &D = *d;
     int p = at[b], bx = p % D.n[0] + (x >> 3), by = p / D.n[0] % D.n[1] + (y >> 3), bz = p / D.n[0] / D.n[1] + (z >> 3);
@@ -582,6 +1142,7 @@ struct Remesher {
       std::vector<std::array<int, 4>> fill;
       pfor(nb, 16, [&](int b) {
         for (int c = 0; c < 512; c++) {
+          if (!(c & 7) && even(&cfg[(size_t)b * 512 + c])) { c += 7; continue; }
           int t = T.twice[cfg[(size_t)b * 512 + c]];
           if (!(t & 0b101010)) continue;
           int p[3] = {c & 7, c >> 3 & 7, c >> 6};
@@ -619,19 +1180,52 @@ struct Remesher {
   Buf<int> lfirst, list;   // per block: triangles nearby
   void listNear(const std::vector<uint8_t> &want) {
     const Dyna &D = *d;
+    std::vector<uint8_t> use;  // chunks, when only a part changes
+    if (old) {
+      use.assign(B.ch.size(), 0);
+      pfor((int)B.ch.size(), 8, [&](int c) {
+        int lo[3], hi[3];
+        blocksOf(c, 2, lo, hi);
+        for (int z = lo[2]; z <= hi[2] && !use[c]; z++) for (int y = lo[1]; y <= hi[1]; y++) for (int x = lo[0]; x <= hi[0]; x++) { int i = D.top[place(x, y, z)]; if (i >= 0 && want[i]) use[c] = 1; }
+      });
+    }
     std::vector<std::atomic<int>> n(nb);
+    // Calls f(block, first triangle, how many).
     auto each = [&](auto &&f) {
-      eachTri(B.P.p, [&](int t, V3 a, V3 b, V3 c) { blocksAt(a, b, c, 1.5f, [&](size_t p) { int i = D.top[p]; if (i >= 0 && want[i]) f(i, t); }); });
+      auto g = [&](int t, V3 a, V3 b, V3 c) { blocksAt(a, b, c, 1.5f, [&](size_t p) { int i = D.top[p]; if (i >= 0 && want[i]) f(i, t, 1); }); };
+      if (!B.quads) { eachTri(base, g); return; }
+      pfor((int)B.ch.size(), 1, [&](int c) {
+        if (old && !use[c]) return;
+        for (int q = B.ch[c].f0; q < B.ch[c].f1; q++) {  // both halves at once
+          const int *v = B.fv.p + (size_t)q * 4;
+          V3 a = base[v[0]], b = a;
+          for (int k = 1; k < 4; k++) { V3 x = base[v[k]]; a = {std::min(a.x, x.x), std::min(a.y, x.y), std::min(a.z, x.z)}; b = {std::max(b.x, x.x), std::max(b.y, x.y), std::max(b.z, x.z)}; }
+          a = grid(a); b = grid(b);
+          int lo[3], hi[3];
+          int64_t many = 1;
+          for (int k = 0; k < 3; k++) {
+            lo[k] = std::max(0, (int)std::floor(((&a.x)[k] - 1.5f) * 0.125f));
+            hi[k] = std::min(D.n[k] - 1, (int)std::floor(((&b.x)[k] + 1.5f) * 0.125f));
+            many *= std::max(0, hi[k] - lo[k] + 1);
+          }
+          if (many > 8) {  // a large face: only the blocks it really comes near
+            for (int t = q * 2; t < q * 2 + 2; t++) { int w[3]; corners(t, w); g(t, grid(base[w[0]]), grid(base[w[1]]), grid(base[w[2]])); }
+            continue;
+          }
+          for (int z = lo[2]; z <= hi[2]; z++) for (int y = lo[1]; y <= hi[1]; y++) for (int x = lo[0]; x <= hi[0]; x++) { int i = D.top[place(x, y, z)]; if (i >= 0 && want[i]) f(i, q * 2, 2); }
+        }
+      });
+      if (tris() > nt) eachTri(base, nullptr, nt, tris(), g);
     };
-    each([&](int i, int) { n[i].fetch_add(1, std::memory_order_relaxed); });
+    each([&](int i, int, int k) { n[i].fetch_add(k, std::memory_order_relaxed); });
     lfirst.alloc(nb + 1);
     int64_t k = 0;
     for (int i = 0; i < nb; i++) { lfirst[i] = (int)k; k += n[i]; n[i] = lfirst[i]; }
     if (k > INT32_MAX) throw std::runtime_error("the mesh is too dense for this resolution");
     lfirst[nb] = (int)k;
     list.alloc(k);
-    each([&](int i, int t) { list[n[i].fetch_add(1, std::memory_order_relaxed)] = t; });
-    pfor(nb, 16, [&](int i) { std::sort(list.p + lfirst[i], list.p + lfirst[i + 1]); });  // the same result every time
+    each([&](int i, int t, int k) { int o = n[i].fetch_add(k, std::memory_order_relaxed); for (int j = 0; j < k; j++) list[o + j] = t + j; });
+    pfor(nb, 16, [&](int i) { if (!std::is_sorted(list.p + lfirst[i], list.p + lfirst[i + 1])) std::sort(list.p + lfirst[i], list.p + lfirst[i + 1]); });  // the same result every time
   }
   static V3 nearest(V3 p, V3 a, V3 b, V3 c, float w[3]) {
     V3 ab = b - a, ac = c - a, ap = p - a;
@@ -662,73 +1256,116 @@ struct Remesher {
     float t = std::clamp((m - 0.85f) / 0.09f, 0.0f, 1.0f);
     return t * t * (3 - 2 * t);
   }
-  struct Near { std::vector<float> x, y, z, r, nx, ny, nz, low; };
+  // The triangles near a block, eight at a time: triangles that follow each other are close to each other.
+  struct Near {
+    struct Eight { __m256 a[3], ab[3], ac[3], n[3], iab, iac, ibc, in, dab, dac, dot; };
+    std::vector<Eight> t;
+    std::vector<float> box[6], away;
+    int n = 0;
+  };
   void load(int b, Near &q) const {
-    int k = lfirst[b + 1] - lfirst[b], m = (k + 7) & ~7;
-    for (auto *v : {&q.x, &q.y, &q.z, &q.r, &q.nx, &q.ny, &q.nz, &q.low}) if ((int)v->size() < m) v->resize(m);
-    float sg = flip ? -1.0f : 1.0f;
-    for (int i = 0; i < k; i++) {
-      int v[3];
-      corners(list[lfirst[b] + i], v);
-      V3 a = at3(B.P.p, v[0]), e = at3(B.P.p, v[1]), c = at3(B.P.p, v[2]), g = (a + e + c) * (1.0f / 3), n = cross(e - a, c - a) * sg;
-      q.x[i] = g.x; q.y[i] = g.y; q.z[i] = g.z;
-      q.r[i] = std::sqrt(std::max(len2(a - g), std::max(len2(e - g), len2(c - g)))) * 1.0001f;
-      q.nx[i] = n.x; q.ny[i] = n.y; q.nz[i] = n.z;
+    int k = lfirst[b + 1] - lfirst[b];
+    q.n = (k + 7) / 8;
+    if ((int)q.t.size() < q.n) q.t.resize(q.n);
+    for (auto &v : q.box) if ((int)v.size() < q.n + 8) v.resize(q.n + 8);
+    if ((int)q.away.size() < q.n + 8) q.away.resize(q.n + 8);
+    const __m256 zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1), sg = _mm256_set1_ps(flip ? -1.0f : 1.0f);
+    for (int g = 0; g < q.n; g++) {
+      alignas(32) float f[9][8]{};  // three corners. Empty places have no area, and are never used
+      float lo[3] = {1e18f, 1e18f, 1e18f}, hi[3] = {-1e18f, -1e18f, -1e18f};
+      for (int i = 0; i < 8 && g * 8 + i < k; i++) {
+        int v[3];
+        corners(list[lfirst[b] + g * 8 + i], v);
+        for (int c = 0; c < 3; c++) {
+          V3 x = at3(base, v[c]);
+          for (int a = 0; a < 3; a++) { float y = (&x.x)[a]; f[c * 3 + a][i] = y; lo[a] = std::min(lo[a], y); hi[a] = std::max(hi[a], y); }
+        }
+      }
+      for (int a = 0; a < 3; a++) { q.box[a][g] = lo[a]; q.box[a + 3][g] = hi[a]; }
+      auto &e = q.t[g];
+      __m256 bc[3];
+      for (int a = 0; a < 3; a++) {
+        e.a[a] = _mm256_load_ps(f[a]);
+        e.ab[a] = _mm256_sub_ps(_mm256_load_ps(f[3 + a]), e.a[a]);
+        e.ac[a] = _mm256_sub_ps(_mm256_load_ps(f[6 + a]), e.a[a]);
+        bc[a] = _mm256_sub_ps(e.ac[a], e.ab[a]);
+      }
+      for (int a = 0; a < 3; a++) {
+        int x = (a + 1) % 3, y = (a + 2) % 3;
+        e.n[a] = _mm256_mul_ps(sg, _mm256_sub_ps(_mm256_mul_ps(e.ab[x], e.ac[y]), _mm256_mul_ps(e.ab[y], e.ac[x])));
+      }
+      auto inverse = [&](__m256 x) { return _mm256_and_ps(_mm256_cmp_ps(x, zero, _CMP_GT_OQ), _mm256_div_ps(one, x)); };
+      e.dab = dot8(e.ab, e.ab); e.dac = dot8(e.ac, e.ac); e.dot = dot8(e.ab, e.ac);
+      e.iab = inverse(e.dab); e.iac = inverse(e.dac); e.ibc = inverse(dot8(bc, bc)); e.in = inverse(dot8(e.n, e.n));
     }
-    for (int i = k; i < m; i++) q.x[i] = q.y[i] = q.z[i] = q.r[i] = q.nx[i] = q.ny[i] = q.nz[i] = 0;  // no normal: never used
+    for (auto &v : q.box) std::fill(v.begin() + q.n, v.begin() + q.n + 8, 1e18f);
+  }
+  static __m256 dot8(const __m256 *a, const __m256 *b) { return _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(a[0], b[0]), _mm256_mul_ps(a[1], b[1])), _mm256_mul_ps(a[2], b[2])); }
+  // Squared distances of a point from eight triangles.
+  static __m256 away8(const Near::Eight &e, const __m256 *p) {
+    const __m256 zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1);
+    __m256 w[3], bc[3], wb[3];
+    for (int a = 0; a < 3; a++) { w[a] = _mm256_sub_ps(p[a], e.a[a]); bc[a] = _mm256_sub_ps(e.ac[a], e.ab[a]); wb[a] = _mm256_sub_ps(w[a], e.ab[a]); }
+    __m256 x = dot8(w, e.ab), y = dot8(w, e.ac), h = dot8(w, e.n);
+    auto edge = [&](const __m256 *o, const __m256 *d, __m256 t) {
+      t = _mm256_min_ps(one, _mm256_max_ps(zero, t));
+      __m256 r[3];
+      for (int a = 0; a < 3; a++) r[a] = _mm256_sub_ps(o[a], _mm256_mul_ps(t, d[a]));
+      return dot8(r, r);
+    };
+    __m256 l = _mm256_min_ps(edge(w, e.ab, _mm256_mul_ps(x, e.iab)), _mm256_min_ps(edge(w, e.ac, _mm256_mul_ps(y, e.iac)), edge(wb, bc, _mm256_mul_ps(dot8(wb, bc), e.ibc))));
+    __m256 u = _mm256_mul_ps(e.in, _mm256_sub_ps(_mm256_mul_ps(e.dac, x), _mm256_mul_ps(e.dot, y)));
+    __m256 v = _mm256_mul_ps(e.in, _mm256_sub_ps(_mm256_mul_ps(e.dab, y), _mm256_mul_ps(e.dot, x)));
+    __m256 in = _mm256_and_ps(_mm256_and_ps(_mm256_cmp_ps(u, zero, _CMP_GE_OQ), _mm256_cmp_ps(v, zero, _CMP_GE_OQ)), _mm256_cmp_ps(_mm256_add_ps(u, v), one, _CMP_LE_OQ));
+    return _mm256_blendv_ps(l, _mm256_mul_ps(_mm256_mul_ps(h, h), e.in), in);
   }
   // The nearest place that faces the same way as n.
   V3 onto(int b, Near &q, V3 p, V3 n, Src &src) const {
-    int k = lfirst[b + 1] - lfirst[b];
-    __m256 px = _mm256_set1_ps(p.x), py = _mm256_set1_ps(p.y), pz = _mm256_set1_ps(p.z), none = _mm256_set1_ps(1e30f);
-    __m256 nx = _mm256_set1_ps(n.x), ny = _mm256_set1_ps(n.y), nz = _mm256_set1_ps(n.z), zero = _mm256_setzero_ps();
-    // Start with a triangle that is probably close, so that few others are left to look at.
-    __m256 least = none, which = zero;
-    for (int i = 0; i < k; i += 8) {
-      __m256 x = _mm256_sub_ps(_mm256_loadu_ps(&q.x[i]), px), y = _mm256_sub_ps(_mm256_loadu_ps(&q.y[i]), py), z = _mm256_sub_ps(_mm256_loadu_ps(&q.z[i]), pz);
-      __m256 l = _mm256_sqrt_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(x, x), _mm256_mul_ps(y, y)), _mm256_mul_ps(z, z)));
-      __m256 f = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(&q.nx[i]), nx), _mm256_mul_ps(_mm256_loadu_ps(&q.ny[i]), ny)), _mm256_mul_ps(_mm256_loadu_ps(&q.nz[i]), nz));
-      l = _mm256_blendv_ps(none, l, _mm256_cmp_ps(f, zero, _CMP_GT_OQ));
-      _mm256_storeu_ps(&q.low[i], _mm256_sub_ps(l, _mm256_loadu_ps(&q.r[i])));
-      __m256 less = _mm256_cmp_ps(l, least, _CMP_LT_OQ);
-      least = _mm256_blendv_ps(least, l, less);
-      which = _mm256_blendv_ps(which, _mm256_castsi256_ps(_mm256_set1_epi32(i)), less);
-    }
-    alignas(32) float ls[8];
-    alignas(32) int at8[8];
-    _mm256_store_ps(ls, least);
-    _mm256_store_si256((__m256i *)at8, _mm256_castps_si256(which));
-    int start = 0;
-    for (int i = 1; i < 8; i++) if (ls[i] < ls[start]) start = i;
-    if (!(ls[start] < 1e29f)) return p;
-    start += at8[start];
-    float best = 2 * h;
-    V3 to = p;
+    const __m256 P[3] = {_mm256_set1_ps(p.x), _mm256_set1_ps(p.y), _mm256_set1_ps(p.z)}, N[3] = {_mm256_set1_ps(n.x), _mm256_set1_ps(n.y), _mm256_set1_ps(n.z)};
+    const __m256 zero = _mm256_setzero_ps(), none = _mm256_set1_ps(1e30f);
+    float best = 4 * h * h;
     int hit = -1;
-    auto test = [&](int i) {
-      int v[3], t = list[lfirst[b] + i];
-      corners(t, v);
-      float w[3];
-      V3 x = nearest(p, at3(B.P.p, v[0]), at3(B.P.p, v[1]), at3(B.P.p, v[2]), w);
-      float l = len(x - p);
-      if (l < best) { best = l; to = x; hit = i; src.tri = t; std::copy(w, w + 3, src.w); }
+    auto look = [&](int g) {
+      auto &e = q.t[g];
+      __m256 l = _mm256_blendv_ps(none, away8(e, P), _mm256_cmp_ps(dot8(e.n, N), zero, _CMP_GT_OQ));
+      if (!_mm256_movemask_ps(_mm256_cmp_ps(l, _mm256_set1_ps(best), _CMP_LT_OQ))) return;
+      alignas(32) float f[8];
+      _mm256_store_ps(f, l);
+      for (int i = 0; i < 8; i++) if (f[i] < best) { best = f[i]; hit = g * 8 + i; }
     };
-    test(start);
-    for (int i = 0; i < k; i += 8) {
-      int m = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(&q.low[i]), _mm256_set1_ps(best), _CMP_LT_OQ));
-      for (; m; m &= m - 1) {
-        int j = i + (int)_tzcnt_u32(m);
-        if (j != start && q.low[j] < best) test(j);
-      }
+    // The closest box first, so that few others are left to look at.
+    int first = -1;
+    float least = best;
+    for (int g = 0; g < q.n; g += 8) {
+      __m256 r[3];
+      for (int a = 0; a < 3; a++) r[a] = _mm256_max_ps(zero, _mm256_max_ps(_mm256_sub_ps(_mm256_loadu_ps(&q.box[a][g]), P[a]), _mm256_sub_ps(P[a], _mm256_loadu_ps(&q.box[a + 3][g]))));
+      __m256 l = dot8(r, r);
+      _mm256_storeu_ps(&q.away[g], l);
+      if (_mm256_movemask_ps(_mm256_cmp_ps(l, _mm256_set1_ps(least), _CMP_LT_OQ))) for (int i = g; i < g + 8; i++) if (q.away[i] < least) { least = q.away[i]; first = i; }
     }
+    if (first < 0) return p;
+    look(first);
+    for (int g = 0; g < q.n; g += 8)
+      for (int m = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(&q.away[g]), _mm256_set1_ps(best), _CMP_LT_OQ)); m; m &= m - 1) {
+        int i = g + (int)_tzcnt_u32(m);
+        if (i != first && q.away[i] < best) look(i);
+      }
     if (hit < 0) return p;
+    src.tri = list[lfirst[b] + hit];
+    int v[3];
+    corners(src.tri, v);
+    V3 A = at3(base, v[0]), E = at3(base, v[1]), C = at3(base, v[2]), g = (A + E + C) * (1.0f / 3);
+    V3 to = nearest(p, A, E, C, src.w);
+    float size = std::sqrt(std::max(len2(A - g), std::max(len2(E - g), len2(C - g))));
     // On faces larger than the new ones, follow the curve that the normals of their corners describe.
-    if (q.r[hit] > 0.4f * h && src.tri < nt) {
-      int v[3];
-      corners(src.tri, v);
+    if (size > 0.4f * h && src.tri < nt) {
       V3 add{0, 0, 0};
       for (int i = 0; i < 3; i++)
-        if (src.w[i] > 0) { V3 N = B.N[v[i]]; add += N * (dot(B.P[v[i]] - to, N) * src.w[i] * round(v[i])); }
+        if (src.w[i] > 0) {
+          V3 N = B.N[v[i]];
+          float l = dot(base[v[i]] - to, N) * src.w[i];
+          if (std::fabs(l) > 2e-4f * h) add += N * (l * round(v[i]));  // less than that cannot be seen
+        }
       add = add * 0.75f;
       float l = len(add);
       if (l < h) to += add;
@@ -737,9 +1374,10 @@ struct Remesher {
   }
 
   // ---------------------------------------------------------------- the new mesh
-  // 0: nothing changed since the last time, 1: all of it is new, 2: only a part.
-  // tool: see loadTool().
-  int make(int res, bool maps, int home, Session *tool = nullptr, const float *m44 = nullptr, Op with = NONE) {
+  struct Shape { std::unique_ptr<Session> t; Buf<Src> src; };  // the mesh, and where its vertices came from
+  // False when nothing changed since the last time, unless all is set.
+  // gap: see bridge(), 0 for not at all. tool: see loadTool().
+  bool shape(int res, float gap, Session *tool, const float *m44, Op with, bool all, Shape &out) {
     std::vector<int> stale;
     for (int c = 0; c < (int)B.ch.size(); c++) if (B.draw[c] == 1) stale.push_back(c);
     pfor((int)stale.size(), 1, [&](int i) { B.chunkNormals(stale[i]); });
@@ -747,6 +1385,7 @@ struct Remesher {
     if (!nt) throw std::runtime_error("there are no faces to remesh");
     const V3 *P = B.P.p;
     Buf<uint8_t> mv;
+    bool idle = false;  // nothing changed, but there may be more to weld than before
     if (s.nl() == 1 && B.dyn && B.dyn->res == res) {
       old = B.dyn;
       h = old->h;
@@ -758,7 +1397,8 @@ struct Remesher {
         for (int64_t v = a; v < b; v++) { V3 q = P[v] - old->P[v]; mv[v] = !(std::fabs(q.x) <= e && std::fabs(q.y) <= e && std::fabs(q.z) <= e); x |= mv[v] != 0; }
         if (x) any = true;
       });
-      if (!any && !tool) return 0;
+      idle = !any && !tool;
+      if (idle && gap <= old->gap && !all) return false;
     } else {
       V3 lo = B.ch[0].lo, hi = B.ch[0].hi;
       for (auto &k : B.ch) {
@@ -771,8 +1411,12 @@ struct Remesher {
     }
     d->res = res;
     d->h = h;
+    d->gap = gap;
     inv = 1 / h;
+    touch = h * TOUCH;
     if (!B.closed) closeHoles();
+    if (!old) turnParts();
+    P = base;
     // The number of faces is known beforehand: the surface seen from each axis, in squares of the lattice.
     std::atomic<int64_t> sum{0}, vol{0};
     double unit = 1e6;
@@ -792,22 +1436,27 @@ struct Remesher {
         vol += (int64_t)std::clamp(w / res * unit / res, -9e15, 9e15);
       });
     };
-    measure();
+    if (!old || tool) measure();  // a remeshed level faces outwards, and has about as many faces as it will get
     if (sum > 60000000) throw std::runtime_error("this would make about " + std::to_string(sum / 1000000) + " million faces: choose a lower resolution");
-    flip = vol < 0;
+    flip = !old && vol < 0;
     if (tool) loadTool(*tool, m44, with);
 
+    if (old) findMoved(mv.p);
     makeBlocks(old ? mv.p : nullptr);
+    if (old) findChanged(mv);
     Buf<uint64_t> F;
     if (!winding(P, F, uni) && cap.empty()) {  // faces that look the wrong way: close the surface around them
       closeHoles();
+      P = base;
       makeCapBlocks();
       winding(P, F, uni);
     }
     if (tool) combine(P, F);
-    if (old) changedPart(F, mv); else d->S = std::move(F);
+    if (old) changedPart(F); else d->S = std::move(F);
     F.clear();
     dropSpecks();
+    if (gap > 0 && bridge(gap)) dropSpecks();
+    else if (idle && !all) return false;
     makeCells();
 
     // Vertices, numbered by block and cell.
@@ -817,7 +1466,10 @@ struct Remesher {
       const uint8_t *c = cfg.p + (size_t)b * 512;
       uint16_t *f = d->first.p + (size_t)b * 512;
       int k = 0;
-      for (int i = 0; i < 512; i++) { f[i] = (uint16_t)k; k += T.n[c[i]]; }
+      for (int i = 0; i < 512; i += 8) {
+        if (even(c + i)) { for (int j = i; j < i + 8; j++) f[j] = (uint16_t)k; continue; }
+        for (int j = i; j < i + 8; j++) { f[j] = (uint16_t)k; k += T.n[c[j]]; }
+      }
       d->base[b] = k;
     });
     int64_t nv = 0;
@@ -826,10 +1478,11 @@ struct Remesher {
     d->base[nb] = (int)nv;
     // Faces: every lattice edge from a point of this block, where the surface passes.
     Buf<int> nq(nb + 1);
-    std::atomic<bool> gap{false};
+    std::atomic<bool> torn{false};
     auto quads = [&](int b, auto &&f) {
       const uint8_t *cb = cfg.p + (size_t)b * 512;
       for (int c = 0; c < 512; c++) {
+        if (!(c & 7) && even(cb + c)) { c += 7; continue; }
         int k = cb[c];
         if (k == 0 || k == 255) continue;
         int in = k & 1;
@@ -851,19 +1504,22 @@ struct Remesher {
     X.fv.alloc(X.nc);
     pfor(nb, 16, [&](int b) {
       int *o = X.fv.p + (size_t)nq[b] * 4;
+      int by[8];  // this block, and those before it along x + 2y + 4z
+      for (int k = 0; k < 8; k++) { int c; by[k] = cellAt(b, -(k & 1), -(k >> 1 & 1), -(k >> 2), by[k], c) ? by[k] : -1; }
       quads(b, [&](int c, int a, int in) {
         static constexpr int turn[4][2] = {{1, 1}, {0, 1}, {0, 0}, {1, 0}};
         for (int j = 0; j < 4; j++) {
-          int u = turn[in ? j : 3 - j][0], v = turn[in ? j : 3 - j][1], p[3] = {c & 7, c >> 3 & 7, c >> 6}, i, k;
+          int u = turn[in ? j : 3 - j][0], v = turn[in ? j : 3 - j][1], p[3] = {c & 7, c >> 3 & 7, c >> 6};
           p[(a + 1) % 3] -= u;
           p[(a + 2) % 3] -= v;
-          if (!cellAt(b, p[0], p[1], p[2], i, k)) { gap = true; *o++ = 0; continue; }
+          int i = by[(p[0] < 0) | (p[1] < 0) << 1 | (p[2] < 0) << 2], k = (p[2] & 7) * 64 + (p[1] & 7) * 8 + (p[0] & 7);
+          if (i < 0) { torn = true; *o++ = 0; continue; }
           size_t q = (size_t)i * 512 + k;
           *o++ = d->base[i] + d->first[q] + T.of[cfg[q]][a * 4 + u + 2 * v];
         }
       });
     });
-    if (gap) throw std::runtime_error("the sculpt could not be remeshed at this resolution");
+    if (torn) throw std::runtime_error("the sculpt could not be remeshed at this resolution");
     d->id = X.renumber((int)nv);
     const Buf<int> &m = d->id;
     t->blV = (int)nv;
@@ -873,6 +1529,8 @@ struct Remesher {
     X.P.alloc(nv);
     Buf<Src> src(nv);
     std::vector<uint8_t> want(nb, 1);
+    Buf<uint8_t> between;  // vertices on a weld: there is no old surface to lay them onto
+    if (!weld.empty()) between.zalloc(nv);
     Buf<int> oldAt;
     if (old) {
       oldAt.alloc(nb);
@@ -882,7 +1540,8 @@ struct Remesher {
     pfor(nb, 16, [&](int b) {
       const uint8_t *c = cfg.p + (size_t)b * 512;
       if (d->base[b] == d->base[b + 1]) { want[b] = 0; return; }
-      uint8_t ch[512];
+      uint8_t ch[512], we[512];
+      if (!weld.empty()) gather(weld, b, we, [](size_t) { return false; });
       int o = -1;
       if (old) { gather(Q, b, ch, [](size_t) { return false; }); o = oldAt[b]; want[b] = 0; }
       int p = at[b], n0 = d->n[0], n1 = d->n[1], v = d->base[b];
@@ -891,6 +1550,7 @@ struct Remesher {
         for (int k = 0; k < T.n[c[i]]; k++, v++) {
           int w = m[v];
           src[w] = Src();
+          if (!weld.empty() && we[i]) between[w] = 1;
           if (o >= 0 && !ch[i]) {
             int q = old->id[old->base[o] + old->first[(size_t)o * 512 + i] + k];
             X.P[w] = P[q];
@@ -902,29 +1562,48 @@ struct Remesher {
         }
     });
     {
-      Buf<V3> tmp(nv);
+      // With an old lattice only the new ones are looked at.
+      std::vector<int> act;
+      std::vector<V3> to;
+      if (old) { for (int v = 0; v < nv; v++) if (src[v].tri >= -1) act.push_back(v); to.resize(act.size()); }
+      Buf<V3> tmp(old ? 0 : nv);
+      auto pull = [&](int v, float f, bool slide) {
+        V3 g{0, 0, 0};
+        int n = 0;
+        X.eachNb(v, [&](int w) { g += X.P[w]; n++; });
+        V3 e = (g * (1.0f / n) - X.P[v]) * f;
+        if (slide) e = e - X.N[v] * dot(e, X.N[v]);
+        return X.P[v] + e;
+      };
       auto relax = [&](float f, bool slide) {
+        if (old) {
+          pblocks((int64_t)act.size(), 1024, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) to[i] = pull(act[i], f, slide); });
+          for (size_t i = 0; i < act.size(); i++) X.P[act[i]] = to[i];
+          return;
+        }
         pblocks(nv, 16384, [&](int64_t a, int64_t b) {
-          for (int64_t v = a; v < b; v++) {
-            if (src[v].tri < -1) { tmp[v] = X.P[v]; continue; }
-            V3 g{0, 0, 0};
-            int n = 0;
-            X.eachNb((int)v, [&](int w) { g += X.P[w]; n++; });
-            V3 e = (g * (1.0f / n) - X.P[v]) * f;
-            if (slide) e = e - X.N[v] * dot(e, X.N[v]);
-            tmp[v] = X.P[v] + e;
-          }
+          for (int64_t v = a; v < b; v++) tmp[v] = pull((int)v, f, slide);
         });
         std::swap(tmp, X.P);
       };
       listNear(want);
       auto lay = [&] {
-        X.allNormals();
+        if (!old) X.allNormals();
+        else {
+          if (X.N.empty()) X.N.alloc(nv);
+          pblocks((int64_t)act.size(), 1024, [&](int64_t a, int64_t b) {
+            for (int64_t i = a; i < b; i++) {
+              V3 n{0, 0, 0};
+              for (int k = X.vfo[act[i]]; k < X.vfo[act[i] + 1]; k++) n += X.faceNormal(X.vf[k]);
+              X.N[act[i]] = norm(n);
+            }
+          });
+        }
         pfor(nb, 1, [&](int b) {
           if (!want[b]) return;
           thread_local Near q;
           load(b, q);
-          for (int v = d->base[b]; v < d->base[b + 1]; v++) { int w = m[v]; if (src[w].tri >= -1) X.P[w] = onto(b, q, X.P[w], X.N[w], src[w]); }
+          for (int v = d->base[b]; v < d->base[b + 1]; v++) { int w = m[v]; if (src[w].tri >= -1 && (between.empty() || !between[w])) X.P[w] = onto(b, q, X.P[w], X.N[w], src[w]); }
         });
       };
       relax(0.7f, false);
@@ -932,25 +1611,129 @@ struct Remesher {
       lay();
       relax(0.5f, true);
       lay();
+      if (!between.empty()) smoothWelds(X, src, between);
     }
     list.clear();
     cfg.clear();
-    X.D.alloc(nv);
-    X.M.zalloc(nv);
+    out.t = std::move(t);
+    out.src = std::move(src);
+    return true;
+  }
+  // Remember the lattice, and where the surface was that it describes.
+  bool kept = false;
+  void keep(const Buf<V3> &P) {
+    if (kept) return;
+    kept = true;
+    for (int i = 0; i < d->top.n; i++) if (d->top[i] < 0) d->top[i] = uni[i] ? -2 : -1;
+    d->P.alloc(P.n);
+    pcopy(d->P.p, P.p, P.bytes());
+  }
+  float maskOf(const Src &q) const {
+    if (q.tri < -1) return B.M[-2 - q.tri];
+    if (q.tri < 0 || q.tri >= own()) return 0;
+    int c[3];
+    corners(q.tri, c);
+    float x = B.M[c[0]];  // exactly the old value where all corners have the same
+    for (int k = 1; k < 3; k++) if (c[k] < B.nv) x += q.w[k] * (B.M[c[k]] - B.M[c[0]]);
+    return std::clamp(x, 0.0f, 1.0f);
+  }
+  // Smooth the new vertices, or all of them, except where the mask is. The lattice has to fit the surface when the next
+  // remesh changes only a part of it, so what moved is remeshed again, like something that was sculpted.
+  void soften(Shape &q, float blur, bool polish, bool all) {
+    Level &X = *q.t->lv[0];
+    Buf<float> w(X.nv);
     bool masked = B.hasMask();
-    if (masked)
-      pblocks(nv, 65536, [&](int64_t a, int64_t b) {
-        for (int64_t v = a; v < b; v++) {
-          const Src &q = src[v];
-          if (q.tri < -1) { X.M[v] = B.M[-2 - q.tri]; continue; }
-          if (q.tri < 0 || q.tri >= own()) continue;
-          int c[3];
-          corners(q.tri, c);
-          float x = B.M[c[0]];  // exactly the old value where all corners have the same
-          for (int k = 1; k < 3; k++) if (c[k] < B.nv) x += q.w[k] * (B.M[c[k]] - B.M[c[0]]);
-          X.M[v] = std::clamp(x, 0.0f, 1.0f);
+    pblocks(X.nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) w[v] = !all && q.src[v].tri < -1 ? 0.0f : masked ? 1 - maskOf(q.src[v]) : 1.0f; });
+    std::vector<int> l;
+    for (int v = 0; v < X.nv; v++) if (w[v] > 0) l.push_back(v);
+    if (l.empty()) return;
+    Buf<V3> before(X.nv);
+    pcopy(before.p, X.P.p, X.P.bytes());
+    std::vector<V3> to(l.size());
+    auto step = [&](auto &&move) {
+      pblocks((int64_t)l.size(), 4096, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) to[i] = X.P[l[i]] + move(l[i]) * w[l[i]]; });
+      pblocks((int64_t)l.size(), 16384, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) X.P[l[i]] = to[i]; });
+    };
+    for (float left = blur * 0.6f; left > 0; left -= 1) {
+      float f = 0.5f * std::min(left, 1.0f);
+      step([&](int v) { V3 g{0, 0, 0}; int n = 0; X.eachNb(v, [&](int k) { g += X.P[k]; n++; }); return (g * (1.0f / n) - X.P[v]) * f; });
+    }
+    if (polish) {
+      // Even out the directions of faces, each mostly with those that already look about the same way, so that edges
+      // stay. Then move the vertices to where the faces have these directions.
+      Buf<V3> N(X.nf), M(X.nf);
+      Buf<uint8_t> use(X.nf);
+      pblocks(X.nf, 16384, [&](int64_t a, int64_t b) {
+        for (int64_t f = a; f < b; f++) {
+          N[f] = M[f] = norm(X.faceNormal((int)f));
+          const int *k = X.fv.p + f * 4;
+          use[f] = w[k[0]] > 0 || w[k[1]] > 0 || w[k[2]] > 0 || w[k[3]] > 0;
         }
       });
+      for (int i = 0; i < 8; i++) {
+        pblocks(X.nf, 4096, [&](int64_t a, int64_t b) {
+          for (int64_t f = a; f < b; f++) {
+            if (!use[f]) continue;
+            V3 sum{0, 0, 0};
+            for (int c = 0; c < 4; c++) {
+              int v = X.fv[f * 4 + c];
+              for (int k = X.vfo[v]; k < X.vfo[v + 1]; k++) { V3 n = N[X.vf[k]]; sum += n * std::exp(len2(n - N[f]) * -4.0f); }
+            }
+            M[f] = norm(sum);
+          }
+        });
+        std::swap(N, M);
+      }
+      for (int i = 0; i < 15; i++)
+        step([&](int v) {
+          V3 g{0, 0, 0};
+          int n = 0;
+          for (int k = X.vfo[v]; k < X.vfo[v + 1]; k++, n++) {
+            const int *y = X.fv.p + (size_t)X.vf[k] * 4;
+            V3 u = N[X.vf[k]];
+            g += u * dot(u, (X.P[y[0]] + X.P[y[1]] + X.P[y[2]] + X.P[y[3]]) * 0.25f - X.P[v]);
+          }
+          return g * (1.0f / n);
+        });
+    }
+    X.allNormals();
+    keep(before);
+    X.dyn = d;
+    Remesher again(*q.t, T);
+    Shape r;
+    if (!again.shape(d->res, 0, nullptr, nullptr, NONE, false, r)) return;
+    pblocks((int64_t)r.src.n, 16384, [&](int64_t a, int64_t b) {
+      for (int64_t v = a; v < b; v++) {
+        Src &k = r.src[v];
+        if (k.tri < -1) { k = q.src[-2 - k.tri]; continue; }
+        if (k.tri < 0) continue;
+        int c[3];
+        again.corners(k.tri, c);
+        k = q.src[c[k.w[0] >= k.w[1] && k.w[0] >= k.w[2] ? 0 : k.w[1] >= k.w[2] ? 1 : 2]];
+      }
+    });
+    again.keep(r.t->lv[0]->P);
+    d = again.d;
+    q.t = std::move(r.t);
+    q.src = std::move(r.src);
+  }
+  // 0: nothing changed since the last time, 1: all of it is new, 2: only a part.
+  // blur: 0 to 100. polish: smooth, but keep edges. With more of these than the last time, everything is smoothed.
+  int make(int res, float gap, float blur, bool polish, bool maps, int home, Session *tool = nullptr, const float *m44 = nullptr, Op with = NONE) {
+    bool all = s.nl() == 1 && B.dyn && B.dyn->res == res && (blur > B.dyn->blur || (polish && !B.dyn->polish));
+    Shape made;
+    if (!shape(res, gap, tool, m44, with, all, made)) return 0;
+    if (blur > 0 || polish) soften(made, blur, polish, all);
+    d->gap = gap;
+    d->blur = blur;
+    d->polish = polish;
+    auto &t = made.t;
+    auto &src = made.src;
+    Level &X = *t->lv[0];
+    const int nv = X.nv, nf = X.nf;
+    X.D.alloc(nv);
+    X.M.zalloc(nv);
+    if (B.hasMask()) pblocks(nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) X.M[v] = maskOf(src[v]); });
     X.allNormals();
     X.measureEdge();
     std::fill(X.dirtyD.begin(), X.dirtyD.end(), 1);
@@ -1014,12 +1797,10 @@ struct Remesher {
       int *q = i.first->p;
       pblocks(i.second, 1 << 18, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) q[v] = (int)v; });
     }
-    for (int i = 0; i < d->top.n; i++) if (d->top[i] < 0) d->top[i] = uni[i] ? -2 : -1;
-    d->P.alloc(nv);
-    pcopy(d->P.p, X.P.p, X.P.bytes());
+    keep(X.P);
     X.dyn = d;
     t->encodeDirty(0);
-    int r = old ? 2 : 1;
+    int r = old && !all ? 2 : 1;
     if (home != s.cur) s.setLevel(home);  // where undo returns to
     t->id = s.nextStack++;
     Undo u;
@@ -1030,18 +1811,53 @@ struct Remesher {
     s.version++;
     return r;
   }
+  // Takes the steps of the lattice out of the welds, without making them thinner. What the vertices carry comes from
+  // the parts on either side.
+  void smoothWelds(Level &X, Buf<Src> &src, const Buf<uint8_t> &between) {
+    std::vector<int> l;
+    for (int v = 0; v < X.nv; v++) if (between[v]) l.push_back(v);
+    std::vector<V3> to(l.size());
+    for (int k = 0; k < 40; k++) {
+      float f = k & 1 ? -0.53f : 0.5f;
+      pblocks((int64_t)l.size(), 4096, [&](int64_t a, int64_t b) {
+        for (int64_t i = a; i < b; i++) {
+          V3 g{0, 0, 0};
+          int n = 0;
+          X.eachNb(l[i], [&](int w) { g += X.P[w]; n++; });
+          to[i] = X.P[l[i]] + (g * (1.0f / n) - X.P[l[i]]) * f;
+        }
+      });
+      pblocks((int64_t)l.size(), 16384, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) X.P[l[i]] = to[i]; });
+    }
+    std::vector<std::pair<int, Src>> got;
+    do {
+      got.clear();
+      std::vector<int> left;
+      for (int v : l) {
+        Src q;
+        X.eachNb(v, [&](int w) { if (q.tri == -1) q = src[w]; });
+        if (q.tri == -1) left.push_back(v); else got.push_back({v, q});
+      }
+      for (auto &g : got) src[g.first] = g.second;
+      l = std::move(left);
+    } while (!got.empty() && !l.empty());
+  }
   // The caps found later need blocks as well: number all again.
   void makeCapBlocks() { d->top.clear(); at.clear(); makeBlocks(nullptr); }
 };
 
-static int remesh(Session &s, int res, bool maps, Session *tool = nullptr, const float *m = nullptr, int op = -1) {
+// gap: how far apart parts may be to be welded, in lattice steps.
+// blur, polish: see Remesher::make().
+static int remesh(Session &s, int res, float gap, float blur, bool polish, bool maps, Session *tool = nullptr, const float *m = nullptr, int op = -1) {
   static const CellTable T;
   if (s.active) throw std::runtime_error("finish the stroke first");
   if (s.hide) throw std::runtime_error("show everything before remeshing");
+  if (!(gap > 0) || op == Remesher::SUBTRACT || op == Remesher::INTERSECT) gap = 0;  // would close the cut again
+  if (gap > Remesher::MAXGAP) throw std::runtime_error("the merge distance is too large for this resolution: lower one of them");
   int home = s.cur;
   s.setLevel(s.nl() - 1);  // all detail
   s.freshen();
   Remesher r(s, T);
-  try { return r.make(std::clamp(res, 8, 4096), maps, home, tool, m, (Remesher::Op)op); }
+  try { return r.make(std::clamp(res, 8, 4096), gap, blur > 0 ? std::min(blur, 100.0f) : 0.0f, polish, maps, home, tool, m, (Remesher::Op)op); }
   catch (...) { if (s.cur != home) s.setLevel(home); throw; }
 }

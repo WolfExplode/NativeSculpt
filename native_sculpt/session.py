@@ -6,6 +6,7 @@ Its `native_sculpt.real` is the user's mesh. Everything that leaves Sculpt Mode,
 
 Undo is Blender's own. Every step stores in the object which state of the engine belongs to it (see Session.tag), and
 the engine follows after an undo. Sessions that ended sleep for a while, so undo can go back into them."""
+import ctypes
 import threading
 import time
 import traceback
@@ -84,6 +85,7 @@ class Session:
         self.auto = False     # started by itself, right after Blender's own undo step for entering Sculpt Mode
         self.pushed = ''      # tag of the last undo step
         self.writes = self.written = 0
+        self.views, self.moved = {}, 0.0  # what each 3D view looked at, and when the last one changed that
         self.last_hit = None  # where the last stroke was, in world space
         self.alpha = None  # what the engine's alpha was made from
         self.links, self.unused, self.stand_in = [], set(), 0  # see link, discard and hide
@@ -177,6 +179,10 @@ class Session:
             if uid in there and (not old or old in there):
                 setattr(there[uid].native_sculpt, prop, there.get(old))
         self.links.clear()
+
+    def moving(self):
+        """Is a view being turned? Then anything that can wait does, for even frames."""
+        return time.monotonic() - self.moved < 0.3
 
     def key(self):
         return f"{self.token}:{self.eng.info['stack']}"
@@ -480,10 +486,10 @@ class Session:
     def delete_hidden(self):
         return self._cut(self.eng.delete_hidden)
 
-    def remesh(self, res):
-        return self._cut(lambda maps: self.eng.remesh(res, maps))
+    def remesh(self, res, **how):
+        return self._cut(lambda maps: self.eng.remesh(res, maps, **how))
 
-    def boolean(self, cutters, op, res):
+    def boolean(self, cutters, op, res, **how):
         """Remesh together with other objects, as their modifiers show them."""
         if len(cutters) > 1 and op == 'INTERSECT':
             raise EngineError('Intersect with one object at a time')
@@ -509,7 +515,7 @@ class Session:
             for m, _ in shapes:
                 bpy.data.meshes.remove(m)
         try:
-            return self._cut(lambda maps: self.eng.boolean(tool, op, res, matrix, maps))
+            return self._cut(lambda maps: self.eng.boolean(tool, op, res, matrix, maps, **how))
         finally:
             tool.free()
 
@@ -764,6 +770,10 @@ def sync_layers():
             if it.visible != visible: it.visible = visible
     finally:
         _syncing = False
+    for w in wm.windows:  # the panels for levels and layers
+        for a in w.screen.areas:
+            if a.type == 'PROPERTIES':
+                a.tag_redraw()
 
 
 def syncing():
@@ -819,7 +829,11 @@ def on_draw():
         return
     s.world = o.matrix_world.copy()
     r = ctx.region_data
-    s.renderer.spare = 0 if s.stroking else draw.SPARE
+    now, view = ctx.region.as_pointer(), r.perspective_matrix.copy()
+    if s.views.get(now) != view:
+        s.moved = time.monotonic() if now in s.views else s.moved
+        s.views[now] = view
+    s.renderer.spare = 0 if s.stroking or s.moving() else draw.SPARE
     try:
         st = ctx.scene.native_sculpt
         s.renderer.use_lights(draw.lights(ctx.space_data.shading, o.active_material))
@@ -829,7 +843,7 @@ def on_draw():
             s.renderer.silhouette(r.perspective_matrix, s.world, r.view_matrix, silhouette_box(ctx, st),
                                   (0.0, 0.0, 0.0), (0.8, 0.8, 0.8))
         # Bring the rest to the graphics card while nothing else happens, so turning the view is smooth.
-        if s.renderer.waiting and not s.stroking and not bpy.app.timers.is_registered(redraw):
+        if s.renderer.waiting and s.renderer.spare and not bpy.app.timers.is_registered(redraw):
             bpy.app.timers.register(redraw, first_interval=0.005)
     except Exception:
         traceback.print_exc()
@@ -841,6 +855,16 @@ def prefs():
 
 
 BUSY = ('SCULPT_OT', 'PAINT_OT', 'BRUSH_OT', 'WM_OT_radial', 'VIEW3D_OT', 'TRANSFORM_OT')
+
+
+def hands_off():
+    """Seconds since the mouse, the pen or a key was last used, in any program."""
+    class Info(ctypes.Structure):
+        _fields_ = [('size', ctypes.c_uint), ('time', ctypes.c_uint)]
+    i = Info(ctypes.sizeof(Info), 0)
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(i)):
+        return 0
+    return ((ctypes.windll.kernel32.GetTickCount() - i.time) & 0xffffffff) / 1000
 
 
 def busy():
@@ -901,7 +925,11 @@ def tick():
                     every = (p.write_back_minutes if p else 3) * 60
                     if s.tag() != s.pushed and now - s.last_edit > 0.3:
                         s.push()
-                    if every and now - s.last_edit > 3 and now - s.last_flush > every and s.flush():
+                    if s.renderer.waiting and not s.moving():
+                        redraw()
+                    # Writing takes a moment with a dense sculpt, so it waits until nobody is working. But not forever.
+                    late = now - s.last_flush - every
+                    if every and late > 0 and not s.moving() and not busy() and now - s.last_edit > 3 and (hands_off() > 5 or late > 2 * every) and s.flush():
                         s.push('Write Sculpt')
     except Exception:
         traceback.print_exc()

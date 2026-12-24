@@ -27,12 +27,17 @@ def why_not_cut(s):
     return None
 
 
+def how(st):
+    """The options of the Remesh panel, as the engine takes them."""
+    return {'merge': st.remesh_gap / 100 if st.remesh_weld else 0.0, 'blur': st.remesh_blur, 'polish': st.remesh_polish}
+
+
 def remesh(op, context, run=None, after=None):
     s, st = session.current, context.scene.native_sculpt
     before = s.eng.info
     context.window.cursor_set('WAIT')
     try:
-        r = run(s) if run else s.remesh(st.remesh_res)
+        r = run(s) if run else s.remesh(st.remesh_res, **how(st))
     except (EngineError, MemoryError) as x:
         op.report({'WARNING'}, str(x) or 'Not enough memory')
         return {'CANCELLED'}
@@ -55,7 +60,8 @@ def remesh(op, context, run=None, after=None):
 class NS_OT_remesh(NeedsSession, bpy.types.Operator):
     bl_idname = 'native_sculpt.remesh'
     bl_label = 'DynaMesh'
-    bl_description = ('Rebuild the sculpt from even faces. Overlapping parts become one and holes are closed. At the same '
+    bl_description = ('Rebuild the sculpt from even faces. Overlapping parts become one, holes are closed and errors in the mesh '
+                      'repaired. At the same '
                       'resolution only the places sculpted since the last time are rebuilt. Subdivision levels are '
                       'replaced by a single one')
 
@@ -104,7 +110,7 @@ class NS_OT_boolean(NeedsSession, bpy.types.Operator):
         def hide():
             for o in objects if st.cutter_hide else ():
                 o.hide_set(True)
-        return remesh(self, context, lambda s: s.boolean(objects, self.op, st.remesh_res), hide)
+        return remesh(self, context, lambda s: s.boolean(objects, self.op, st.remesh_res, **how(st)), hide)
 
 
 class NS_OT_boolean_menu(NeedsSession, bpy.types.Operator):

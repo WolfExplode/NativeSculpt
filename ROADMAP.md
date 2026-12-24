@@ -23,7 +23,9 @@ is not slower than before.
 **0.7 DynaMesh** (built)
 - Remesh with even quads, only where the sculpt changed; Ctrl+drag; overlapping parts become one
 - Union, Subtract and Intersect with another object
-- Next: keep polygroups apart, polish, live preview of booleans
+- Repairs broken meshes, and welds parts that are close to each other
+- Blur and Polish
+- Next: keep polygroups apart, live preview of booleans
 
 **0.8 Part of Blender's Sculpt Mode** (built)
 - Works in the real Sculpt Mode, with one undo history and Blender's brushes, tools, menus and shortcuts

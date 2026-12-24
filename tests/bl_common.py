@@ -81,10 +81,14 @@ def view3d():
     return dict(window=w, screen=w.screen, area=a, region=r, space_data=a.spaces.active, region_data=a.spaces.active.region_3d)
 
 
+WIDTH = None  # of the 3D view that the tests were written for: in another one things still get the same size in pixels
+
+
 def front_view(dist=3.2, rot=(0.7071068, 0.7071068, 0, 0), ortho=False):
     v = view3d(); r = v['region_data']
     r.view_perspective = 'ORTHO' if ortho else 'PERSP'
-    r.view_rotation = Quaternion(rot); r.view_location = (0, 0, 0); r.view_distance = dist
+    w = max(v['region'].width, v['region'].height)
+    r.view_rotation = Quaternion(rot); r.view_location = (0, 0, 0); r.view_distance = dist * (WIDTH / w if WIDTH else 1)
     r.update(); redraw()
 
 
@@ -127,11 +131,11 @@ class UI:
         self.ev('LEFTMOUSE', 'RELEASE', **m); yield
 
 
-def run(gen, delay=1.0):
+def run(gen, delay=1.0, gap=0.02):
     """Drive a generator from Blender's event loop, then quit with an exit code."""
     def step():
         try:
-            next(gen); return 0.02
+            next(gen); return gap
         except StopIteration: code = 0
         except BaseException: traceback.print_exc(); code = 1
         sys.stdout.flush(); sys.stderr.flush()

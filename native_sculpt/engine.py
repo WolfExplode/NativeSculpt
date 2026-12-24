@@ -42,6 +42,7 @@ def lib():
             'ns_gl_draw': (i, vp, vp, vp, f, f, i, i, vp), 'ns_gl_wire': (i, vp, vp, vp, f, f), 'ns_gl_free': (None,), 'ns_gl_release': (None,),
             'ns_update_draw': (i, vp, vp), 'ns_fill_verts': (None, vp, vp, i, vp, vp),
             'ns_tint_state': (i, vp, vp, vp), 'ns_fill_tints': (None, vp, vp, i, vp, vp),
+            'ns_solid_tints': (None, vp, vp, i, vp, vp),
             'ns_wire': (i, vp, vp, vp, f, f, vp, vp, vp), 'ns_wire_lines': (i, vp, i, i, vp, vp),
             'ns_visible': (i, vp, vp, vp, f, f, vp, vp), 'ns_bounds': (None, vp, vp),
             'ns_view': (None, vp, vp, vp, f, f), 'ns_raycast': (i, vp, f, f, vp),
@@ -55,12 +56,12 @@ def lib():
             'ns_set_level': (i, vp, i),
             'ns_delete_higher': (i, vp), 'ns_mask_op': (i, vp, i),
             'ns_hide': (i, vp, i, vp, i, i), 'ns_hide_state': (i, vp, vp), 'ns_hide_tris': (i, vp, i, vp),
-            'ns_cut': (i, vp, vp, i, i, i, i), 'ns_delete_hidden': (i, vp, i), 'ns_remesh': (i, vp, i, i),
-            'ns_boolean': (i, vp, vp, vp, i, i, i), 'ns_cut_mix': (i, vp, i, vp),
+            'ns_cut': (i, vp, vp, i, i, i, i), 'ns_delete_hidden': (i, vp, i), 'ns_remesh': (i, vp, i, f, f, i, i),
+            'ns_boolean': (i, vp, vp, vp, i, i, f, f, i, i), 'ns_cut_mix': (i, vp, i, vp),
             'ns_layer_add': (i, vp, C.c_char_p), 'ns_layer_op': (i, vp, i, i, f),
             'ns_layer_rename': (i, vp, i, C.c_char_p), 'ns_layer_get': (i, vp, i, vp, vp, vp, i),
             'ns_get_positions': (None, vp, vp), 'ns_sync_positions': (i64, vp, vp, f),
-            'ns_get_base': (None, vp, vp, vp), 'ns_base_sizes': (None, vp, vp), 'ns_has_mask': (i, vp),
+            'ns_get_base': (None, vp, vp, vp, vp, vp), 'ns_base_edges': (i64, vp), 'ns_base_sizes': (None, vp, vp), 'ns_has_mask': (i, vp),
             'ns_edge_count': (i64, vp), 'ns_get_topology': (None, vp, vp, vp, vp, vp),
             'ns_corner_attr': (i, vp, vp, i, vp), 'ns_copy': (None, vp, vp, i64), 'ns_hash': (C.c_uint64, vp, i64),
             'ns_ptr_positions': (vp, vp), 'ns_ptr_normals': (vp, vp), 'ns_ptr_mask': (vp, vp), 'ns_test_whole': (None, i),
@@ -71,7 +72,7 @@ def lib():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 13:
+        if d.ns_abi() != 17:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d
@@ -172,6 +173,13 @@ class Engine:
         changed since the last call."""
         a, k = np.empty(n, np.int32), C.c_int()
         return lib().ns_tint_state(self.h, a.ctypes.data, C.addressof(k)), a[:k.value]
+
+    def solid_tints(self, chunks):
+        """Whether each chunk has a single polygroup color, and which."""
+        c = np.ascontiguousarray(chunks, np.int32)
+        a, b = np.zeros(len(c), np.uint8), np.zeros(len(c), np.uint32)
+        lib().ns_solid_tints(self.h, c.ctypes.data, len(c), a.ctypes.data, b.ctypes.data)
+        return a.astype(bool), b
 
     def fill_tints(self, chunks, offsets, out):
         """Polygroup colors, 4 bytes per vertex, laid out like fill_verts."""
@@ -388,18 +396,22 @@ class Engine:
     def delete_hidden(self, maps=False):
         return bool(self._check(lib().ns_delete_hidden(self.h, maps)))
 
-    def remesh(self, res, maps=False):
+    def remesh(self, res, maps=False, merge=0.0, blur=0.0, polish=False):
         """DynaMesh: even quads around the whole volume, res of them along its longest side. All levels are
         replaced by one. Returns 0 when nothing changed since the last remesh at this resolution, 1 when
-        all is new, 2 when only the sculpted places are."""
-        return self._check(lib().ns_remesh(self.h, res, maps))
+        all is new, 2 when only the sculpted places are. Repairs open, unjoined and inside out meshes.
+        merge: separate parts up to this far apart are welded, as a fraction of the longest side.
+        blur: smoothing of the new places, 0 to 100. polish: smoothing that keeps edges. Masked places are not
+        smoothed. With more of these than the last time, everything is smoothed and the result is 1."""
+        return self._check(lib().ns_remesh(self.h, res, merge * res, blur, polish, maps))
 
-    def boolean(self, tool, op, res, matrix=None, maps=False):
+    def boolean(self, tool, op, res, matrix=None, maps=False, merge=0.0, blur=0.0, polish=False):
         """DynaMesh together with another engine's sculpt: UNION, SUBTRACT or INTERSECT. matrix leads from its
-        space to this one. res counts along the longest side of this sculpt. Returns 1 or 2 like remesh."""
+        space to this one. res counts along the longest side of this sculpt. Returns 1 or 2 like remesh.
+        The rest is as there; merge is only used by UNION."""
         m = np.array(np.eye(4) if matrix is None else matrix, np.float32)[:3].ravel()
         return self._check(lib().ns_boolean(self.h, tool.h, m.ctypes.data, ('UNION', 'SUBTRACT', 'INTERSECT').index(op),
-                                            res, maps))
+                                            res, merge * res, blur, polish, maps))
 
     def cut_mix(self, kind):
         """For vertices (0) or corners (1) between old ones: new index, three old indices or -1, weights."""
@@ -449,8 +461,15 @@ class Engine:
     def base_topology(self):
         _, nf, nc = self.base_sizes()
         cv, off = np.empty(nc, np.int32), np.empty(nf + 1, np.int32)
-        lib().ns_get_base(self.h, cv.ctypes.data, off.ctypes.data)
+        lib().ns_get_base(self.h, cv.ctypes.data, off.ctypes.data, None, None)
         return cv, off
+
+    def base_edge_count(self):
+        return self._check(lib().ns_base_edges(self.h))
+
+    def fill_base(self, corner_vert, face_start, corner_edge, edge_verts):
+        """The base mesh with its edges, straight into Blender's arrays. Call base_edge_count first."""
+        lib().ns_get_base(self.h, _p(corner_vert), _p(face_start), _p(corner_edge), _p(edge_verts))
 
     def has_mask(self):
         return bool(lib().ns_has_mask(self.h))

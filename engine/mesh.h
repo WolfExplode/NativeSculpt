@@ -94,6 +94,18 @@ struct Level {
 
   void buildVertexFaces() {
     vfo.zalloc(nv + 1);
+    if (nc > 1 << 18) {  // the same on several threads
+      pblocks(nf, 65536, [&](int64_t a, int64_t b) { for (int c = fbeg((int)a), e = fend((int)b - 1); c < e; c++) _InterlockedIncrement((long *)&vfo[fv[c] + 1]); });
+      for (int v = 0; v < nv; v++) vfo[v + 1] += vfo[v];
+      vf.alloc(nc);
+      Buf<int> pos(nv);
+      pcopy(pos.p, vfo.p, nv * sizeof(int));
+      pblocks(nf, 65536, [&](int64_t a, int64_t b) { for (int f = (int)a; f < b; f++) for (int c = fbeg(f), e = fend(f); c < e; c++) vf[_InterlockedExchangeAdd((long *)&pos[fv[c]], 1)] = f; });
+      pblocks(nv, 65536, [&](int64_t a, int64_t b) {
+        for (int64_t v = a; v < b; v++) if (!std::is_sorted(vf.p + vfo[v], vf.p + vfo[v + 1])) std::sort(vf.p + vfo[v], vf.p + vfo[v + 1]);
+      });
+      return;
+    }
     for (int c = 0; c < nc; c++) vfo[fv[c] + 1]++;
     for (int v = 0; v < nv; v++) vfo[v + 1] += vfo[v];
     vf.alloc(nc);
@@ -228,6 +240,26 @@ struct Level {
   // Renumber vertices by first use over the face order. Returns newIndex[old]; unused go last.
   Buf<int> renumber(int total) {
     Buf<int> m(total);
+    if (nc > 1 << 18) {  // the same on several threads: a vertex gets its number at the first corner that uses it
+      constexpr int BLOCK = 1 << 17;
+      Buf<int> first(total);
+      pblocks(total, 1 << 18, [&](int64_t a, int64_t b) { std::fill(first.p + a, first.p + b, INT32_MAX); });
+      pblocks(nc, BLOCK, [&](int64_t a, int64_t b) {
+        for (int c = (int)a; c < b; c++) {
+          long *x = (long *)&first[fv[c]], o = *(volatile long *)x;
+          while (c < o) { long g = _InterlockedCompareExchange(x, c, o); if (g == o) break; o = g; }
+        }
+      });
+      std::vector<int> n(nc / BLOCK + 2);
+      pblocks(nc, BLOCK, [&](int64_t a, int64_t b) { int k = 0; for (int64_t c = a; c < b; c++) k += first[fv[c]] == c; n[a / BLOCK + 1] = k; });
+      for (size_t i = 1; i < n.size(); i++) n[i] += n[i - 1];
+      pblocks(nc, BLOCK, [&](int64_t a, int64_t b) { int k = n[a / BLOCK]; for (int64_t c = a; c < b; c++) if (first[fv[c]] == c) m[fv[c]] = k++; });
+      pblocks(nc, BLOCK, [&](int64_t a, int64_t b) { for (int64_t c = a; c < b; c++) fv[c] = m[fv[c]]; });
+      int k = n.back();
+      if (k < total) for (int v = 0; v < total; v++) if (first[v] == INT32_MAX) m[v] = k++;
+      nv = total;
+      return m;
+    }
     pblocks(total, 1 << 20, [&](int64_t a, int64_t b) { std::fill(m.p + a, m.p + b, -1); });
     int k = 0;
     for (int c = 0; c < nc; c++) {

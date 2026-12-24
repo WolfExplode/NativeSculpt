@@ -1113,6 +1113,75 @@ def test_remesh_shapes():
     e = make(S, [t for a, b, c, d in Q.tolist() for t in ((a, b, c), (a, c, d))]); e.remesh(60); assert abs(solid(e)[2] - ball) < .1, 'triangles'
 
 
+def test_remesh_repairs():
+    """What DynaMesh is used for on broken meshes: whatever comes in, one closed mesh with the same shape comes out."""
+    S, Q = cube_sphere(16); n = len(S); ball = 4 / 3 * np.pi; c = S[Q].mean(1); r = np.random.default_rng(1); loose = S[Q].reshape(-1, 3); each = np.arange(len(loose)).reshape(-1, 4); J = lambda *a: np.concatenate(a).astype(np.float32); K = lambda *a: np.concatenate(a)
+    k = c[:, 2] < .8; f = Q.copy(); z = r.random(len(f)) < .1; f[z] = f[z][:, ::-1]; i = [int(np.argmin(np.linalg.norm(S - d, axis=1))) for d in ([1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0])]
+    for name, co, faces, want, count in (
+            ('no face joined to another', loose, each, ball, 1), ('nor quite touching', J(loose + r.normal(0, .0008, loose.shape)), each, ball, 1), ('and a hole', J(S[Q[k]].reshape(-1, 3)), np.arange(k.sum() * 4).reshape(-1, 4), ball - .12, 1),
+            ('two halves', J(S, S), K(Q[c[:, 0] > 0], Q[c[:, 0] < 0] + n), ball, 1), ('several holes', S, Q[(abs(c) < .9).all(1)], ball - .2, 1), ('faces the wrong way', S, f, ball, 1),
+            ('a part inside out', J(S, S * .5 + [3, 0, 0]), K(Q, Q[:, ::-1] + n), ball * 9 / 8, 2), ('one that overlaps', J(S, S * .5 + [1.2, 0, 0]), K(Q, Q[:, ::-1] + n), ball * 1.105, 1), ('a hollow stays', J(S, S * .5), K(Q, Q[:, ::-1] + n), ball * 7 / 8, 2),
+            ('a part hidden inside', J(S, S * .5), K(Q, Q + n), ball, 1), ('everything twice', J(S, S), K(Q, Q + n), ball, 1), ('a wall inside', S, K(Q, [i]), ball, 1), ('a loose point', J(S, [[2, 2, 2]]), Q, ball, 1)):
+        e = make(np.ascontiguousarray(co), faces); assert e.remesh(80) == 1; q, p, v = solid(e); assert abs(v - want) < .06 and parts(q, len(p)) == count, (name, v, want, parts(q, len(p)))
+    e = make(*cube_sphere(24)); m = np.diag([.5, .5, .5, 1.]); m[0, 3] = 1; e.boolean(make(loose, each), 'SUBTRACT', 80, m); q, p, v = solid(e); assert np.linalg.norm(p - [1, 0, 0], axis=1).min() > .47, 'the other object too'
+
+
+def test_remesh_welds():
+    S, Q = cube_sphere(16); n = len(S); C, K = np.array(CUBE[0]), np.array(CUBE[1])
+    def pair(gap, co=S, f=Q): return make(np.concatenate([co + [1 + gap / 2, 0, 0], co * [-1, 1, 1] - [1 + gap / 2, 0, 0]]).astype(np.float32), np.concatenate([f, f[:, ::-1] + len(co)]))
+    count = lambda e: (lambda q, p, v: parts(q, len(p)))(*solid(e))
+    for res in (64, 150):
+        for gap in (.1, .3):
+            for shape in ((S, Q), (C, K)):
+                x = gap / (4 + gap); off = 1.6 / res  # to within about a face
+                e = pair(gap, *shape); e.remesh(res); v0 = solid(e)[2]; assert count(e) == 2, 'apart without it'
+                if x > off: e = pair(gap, *shape); e.remesh(res, merge=x - off); assert count(e) == 2, 'too far'
+                e = pair(gap, *shape); e.remesh(res, merge=x + off); q, p, v = solid(e); assert parts(q, len(p)) == 1 and v0 < v < v0 + 4 * gap + 5 / res and np.abs(p[:, 1:]).max() < 1 + 3 / res, ('no bulge', res, gap, len(shape[0]), v0, v, np.abs(p[:, 1:]).max())
+    # Large welds are smooth, without bubbles.
+    e = pair(.3); e.remesh(200, merge=.14); q, p, v = solid(e); assert parts(q, len(p)) == 1; r = np.linalg.norm(p[np.abs(p[:, 0]) < .02][:, 1:], axis=1); assert r.min() > .4 and np.ptp(r) < .03
+    # A crease between two sides of the same part stays open.
+    y = np.array([[0, 0], [3, 0], [3, 1], [.5, 1], [.5, 1.2], [3, 1.2], [3, 2.2], [0, 2.2]], float); m = len(y); u = np.concatenate([np.c_[y, 0 * y[:, 0]], np.c_[y, 0 * y[:, 0] + 1]]).astype(np.float32)
+    f = [[0, 3, 2, 1], [0, 7, 4, 3], [4, 7, 6, 5]]; f += [[a + m for a in x[::-1]] for x in f]; f += [[a, (a + 1) % m, (a + 1) % m + m, a + m] for a in range(m)]
+    e = make(u, f); e.remesh(100); a = solid(e)[2]; e = make(u, f); e.remesh(100, merge=.12); assert solid(e)[2] == a and abs(a - 6.1) < .1
+    # Again on the same lattice: a larger distance is something to do, the same or a smaller one is not.
+    e = pair(.3); assert e.remesh(100) == 1 and e.remesh(100, merge=.03) == 0 and count(e) == 2; b = snap(e); assert e.remesh(100, merge=.1) == 2 and count(e) == 1; x = snap(e); assert e.remesh(100, merge=.1) == 0 and e.remesh(100, merge=.05) == 0
+    old = {tuple(q) for q in b.tolist()}; assert all(tuple(q) in old for q in x[np.abs(x[:, 0]) > .5].tolist()), 'points far from the weld stay exactly'
+    e.undo(); assert (snap(e) == b).all(); e.redo(); assert (snap(e) == x).all(); view(e, np.diag([.4, .4, -.2, 1])); stroke(e, 'DRAW', size=30); assert e.remesh(100, merge=.1) == 2 and count(e) == 1
+    # Mask and polygroups go on from either side.
+    e = pair(.3); view(e, np.diag([.4, .4, -.2, 1])); half = [(300, 0), (600, 0), (600, 600), (300, 600)]; e.mask_shape(half); e.group_new(); e.mask_shape(half); e.remesh(100, merge=.1); q, p, v = solid(e); g = e.groups(); c = p[q].mean(1)[:, 0]; k = e.mask_values()
+    assert parts(q, len(p)) == 1 and (g[c > .1] == 2).all() and (g[c < -.1] == 1).all() and k[p[:, 0] > .1].min() == 1 and k[p[:, 0] < -.1].max() == 0
+    # With another object: only where it is added.
+    m = np.diag([.5, .5, .5, 1.]); m[0, 3] = 1.6; e = make(S, Q); e.boolean(make(S, Q), 'UNION', 80, m); assert count(e) == 2; e = make(S, Q); e.boolean(make(S, Q), 'UNION', 80, m, merge=.08); assert count(e) == 1
+    m = np.diag([.05, 3, 3, 1.]); e = make(S, Q); e.boolean(make(C.astype(np.float32), K), 'SUBTRACT', 80, m, merge=.2); assert count(e) == 2, 'a cut stays open'
+    e = pair(.3); b = snap(e); assert fails(e.remesh, 1000, False, .1) and (snap(e) == b).all()
+
+
+def test_remesh_blur_and_polish():
+    S, Q = cube_sphere(16); n = len(S); wide = np.diag([.4, .4, -.2, 1])
+    def rough(**k):
+        e = fresh(4); p = snap(e).astype(float); d = p * np.random.default_rng(1).normal(0, .004, (len(p), 1)); e.sync_positions((p + d).astype(np.float32), 0); e.update_draw(e.info['chunks']); e.remesh(150, **k)
+        q, p, v = solid(e); m = p[q]; w = np.cross(m[:, 2] - m[:, 0], m[:, 3] - m[:, 1]); w /= np.linalg.norm(w, axis=1)[:, None]; c = m.mean(1); return np.linalg.norm(w - c / np.linalg.norm(c, axis=1)[:, None], axis=1).mean(), v
+    def cube(**k): e = make(*CUBE); e.remesh(100, **k); return np.linalg.norm(np.abs(solid(e)[1]) - 1, axis=1).min()
+    r = [rough(blur=b) for b in (0, 2, 10, 50)]; assert r[0][0] > r[1][0] > r[2][0] > r[3][0] and r[2][0] < r[0][0] / 3, r; assert abs(r[3][1] - r[0][1]) < .02, 'keeps the volume'
+    p = rough(polish=True); assert p[0] < r[0][0] / 3 and abs(p[1] - r[0][1]) < .02; k = [cube(), cube(polish=True), cube(blur=30)]; assert k[1] < k[0] + .008 and k[2] > k[0] + .02, ('polish keeps edges, blur does not', k)
+    # Only what is new is smoothed: the rest stays exactly, however often. More smoothing than before is for everything.
+    for how in ({'blur': 20}, {'polish': True}, {'blur': 100, 'polish': True}):
+        e = fresh(4); assert e.remesh(100, **how) == 1 and e.remesh(100, **how) == 0 and e.remesh(100) == 0; r = np.random.default_rng(2)
+        for i in range(8):
+            view(e, wide if i % 2 else MVP); a = snap(e); c = r.uniform(250, 350, 2); stroke(e, str(r.choice(['DRAW', 'HOOK', 'CLAY'])), (c, c + r.normal(0, 30, 2)), size=30, strength=1); b = snap(e); hit = b[(a != b).any(1)]; assert len(hit)
+            assert e.remesh(100, **how) == 2; q, p, v = solid(e); f = p.astype(np.float32); old = {tuple(x) for x in b.tolist()}; new = np.array([x for x in f.tolist() if tuple(x) not in old]); lo, hi = hit.min(0) - .16, hit.max(0) + .16
+            assert ((new > lo) & (new < hi)).all() and np.linalg.norm(p[q] - np.roll(p[q], 1, 1), axis=2).max() < 4 * 2 / 100; assert e.remesh(100, **how) == 0
+        x = snap(e); e.undo(); assert (snap(e) == b).all(); e.redo(); assert (snap(e) == x).all()
+    e = fresh(4); e.remesh(100); a = snap(e); assert e.remesh(100, blur=5) == 1 and e.remesh(100, blur=5) == 0 and e.remesh(100, blur=3) == 0 and e.remesh(100, blur=5, polish=True) == 1; solid(e); assert len(snap(e)) and e.undo() and e.undo() and (snap(e) == a).all()
+    # The mask protects, and mask, polygroups and welds come out as without smoothing.
+    half = [(300, 0), (600, 0), (600, 600), (300, 600)]; got = []
+    for how in ({}, {'blur': 60, 'polish': True}):
+        e = make(np.concatenate([S + [1.15, 0, 0], S * [-1, 1, 1] - [1.15, 0, 0]]).astype(np.float32), np.concatenate([Q, Q[:, ::-1] + n])); view(e, wide); e.mask_shape(half); e.group_new(); e.mask_shape(half); e.remesh(100, merge=.1, **how); q, p, v = solid(e); assert parts(q, len(p)) == 1
+        g = e.groups(); c = p[q].mean(1)[:, 0]; k = e.mask_values(); kept = k[p[:, 0] > .3].min(), k[p[:, 0] < -.3].max(); assert (g[c > .3] == 2).all() and (g[c < -.3] == 1).all() and kept == (1, 0); got.append({tuple(x) for x in snap(e)[p[:, 0] > .4].tolist()})
+    assert got[0] == got[1], 'masked points are not smoothed'
+    m = np.diag([.5, .5, .5, 1.]); m[0, 3] = 1; e = make(S, Q); e.boolean(make(S, Q), 'SUBTRACT', 80, m, blur=20, polish=True); q, p, v = solid(e); assert parts(q, len(p)) == 1 and 3.6 < v < 4.1; assert e.remesh(80, blur=20, polish=True) == 0
+
+
 def test_remesh_noise_is_manifold():
     S, Q = cube_sphere(16); r = np.random.default_rng(3)
     for res in (8, 21, 64, 200):

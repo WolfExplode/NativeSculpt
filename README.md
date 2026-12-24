@@ -13,8 +13,9 @@ been tested by scripts, so keep backups of important files.
 
 1. In Blender: **Edit > Preferences > Get Extensions**, open the menu at the top right, choose
    **Install from Disk** and pick `native_sculpt-<version>.zip` (made by `scripts/package.ps1`, in `dist/`).
-2. Both graphics backends work (**Preferences > System > Display Graphics > Backend**). Sculpting is as fast on **Vulkan** as on
-   **OpenGL**; changes to the whole surface of very dense meshes are faster on OpenGL.
+2. Use the **OpenGL** backend (**Preferences > System > Display Graphics > Backend**, then restart Blender). NativeSculpt is made
+   for it first. **Vulkan** works too, and sculpting is as fast there up to about 40M vertices, but at 100M a frame takes about
+   13 ms instead of 7.
 
 Needs a CPU with AVX2.
 
@@ -30,7 +31,8 @@ Everything is where Blender's Sculpt Mode has it, and is Blender's own unless no
 | Brush shelf, tool header, right click | Blender's brushes with their size, strength, direction, pen pressure, spacing, falloff (also custom curves) and Stabilize Stroke. An **Alpha** for all brushes is in the Texture popover, because Blender's own brushes cannot take a texture from your file |
 | Toolbar | Box, Lasso and Line for **Mask**, **Hide** and **Trim**. Added: **Ellipse Hide**, **Line Slice** |
 | Header menus | **Sculpt**, **Mask** and **Face Sets** list what NativeSculpt does |
-| Tool header, right, and the sidebar (N) | Mirror X, Y and Z. **Remesh** is DynaMesh with booleans. Added: Held Keys, Subdivision, Layers, Morph Target |
+| Tool header, right, and the sidebar (N) | Mirror X, Y and Z. **Remesh** is DynaMesh with booleans. Added: Held Keys, Morph Target |
+| Properties editor, Object Data tab | Added while sculpting: **Subdivision** and **Sculpt Layers** |
 | Viewport Overlays | **Wireframe** and its opacity, drawn by NativeSculpt while sculpting (see below) |
 | Sculpt Mode Overlays | Face set colors (these are the polygroups) and their opacity, silhouette |
 
@@ -109,7 +111,7 @@ adds those of the BBrush add-on:
 | X | X symmetry on or off |
 | 1 to 9, 0 | Clay, Draw, Grab, Inflate, Crease Sharp, Smooth, Mask, Morph, Clay Strips, Scrape. With Shift: choose the Shift brush |
 
-**Layers:** `+` adds a layer and records into it. The dot switches recording, the slider sets the
+**Layers** (Object Data tab): `+` adds a layer and records into it. The dot switches recording, the slider sets the
 strength, the eye hides the layer. The bottom button merges a layer down, or into the base sculpt.
 
 **Mask:** with the BBrush and ZBrush shortcuts, the shapes under Held Keys make Ctrl+drag draw that shape on the sculpt too. Shapes mask all the way through.
@@ -163,7 +165,16 @@ Blender's Multires modifier is not used.
 - **Resolution** is the number of faces along the longest side. The **Remesh** button remeshes. With the ZBrush shortcuts it turns on
   **Remesh with Ctrl+Drag**: from then on Ctrl+drag beside the sculpt remeshes it, as in ZBrush. With a mask, the first
   drag clears the mask. With subdivision levels, Ctrl+drag only clears the mask.
-- Parts that overlap become one, and holes are closed.
+- Parts that overlap become one, and what ends up inside is gone: push parts into each other, remesh, and they are welded.
+- **Blur** (0 to 100) smooths the surface on the way: low values only take off roughness, high ones melt details away and round
+  edges. **Polish** smooths and flattens too, but keeps edges. Both smooth only what is rebuilt, so sculpted detail elsewhere does not
+  fade with every remesh. After raising Blur or turning on Polish, the next remesh smooths everything once. Masked parts are left
+  alone. They also apply to booleans, where Blur rounds the cut.
+- **Weld Nearby Parts** also joins parts that do not touch, up to the **Merge Distance** (in % of the longest side, exact to about one
+  face). It works for the Remesh button, Ctrl+drag and Union. Only separate parts are joined: creases, lips or fingers of one
+  part stay open. At high resolutions the distance is limited to 48 faces.
+- It repairs broken meshes: holes are closed, faces that are not joined to their neighbors are, hidden inner faces go, and faces or
+  whole parts that are inside out are turned around. The result is always one closed, manifold surface per part.
 - At the same resolution only the places sculpted since the last remesh are rebuilt. All other points stay exactly
   where they are. After changing the resolution, or opening the file again, the whole sculpt is rebuilt once.
 - Subdivision levels, layers and the morph target become part of the new mesh; undo brings them back. Mask, polygroups,
@@ -177,7 +188,7 @@ Blender's Multires modifier is not used.
   the object stay exactly where they are. New faces get the first material, and a polygroup of their own if the
   sculpt has polygroups.
 
-**Dense sculpts:** set **Blender Level** (Subdivision panel) to a lower level from about 40M vertices up. Blender's
+**Dense sculpts:** set **Blender Level** (Subdivision panel, Object Data tab) to a lower level from about 40M vertices up. Blender's
 mesh then stops at that level, while the full sculpt is stored in the .blend file and opens again in Sculpt Mode. Without it Blender keeps and draws its own copy of the whole mesh, which at 100M vertices can use up
 64 GB. Renders, exports and other modes see the level that was written; 0 writes the sculpted level.
 
@@ -199,8 +210,8 @@ mesh then stops at that level, while the full sculpt is stored in the .blend fil
 ## Your data
 
 - While you sculpt, the object holds a tiny stand-in for its mesh, so that Blender does not have to handle the dense one. The sculpt
-  is written into the real mesh when you leave Sculpt Mode, save, render or open an export dialog, and every 3 minutes while you
-  pause (add-on preferences). Levels, layers and masks are stored in the .blend file.
+  is written into the real mesh when you leave Sculpt Mode, save, render or open an export dialog, and every 3 minutes (add-on
+  preferences). That waits until mouse and keyboard have been still for 5 seconds, or until it is 6 minutes overdue. Levels, layers and masks are stored in the .blend file.
 - Scripts that read or export the mesh during a session see the stand-in: leave Sculpt Mode first. The same goes for the vertex group
   and UV lists in the Properties editor, which are empty meanwhile. Materials and mirror settings can be changed at any time.
 - An autosave made while sculpting repairs itself when it is opened with NativeSculpt enabled. Without the add-on the object looks
@@ -215,7 +226,8 @@ mesh then stops at that level, while the full sculpt is stored in the .blend fil
 - Blender's brush shelf takes 4 to 6 ms of every redraw, with or without NativeSculpt. Hide it for the highest frame rates.
 - Matcaps are not used: the sculpt keeps the lights of Studio lighting.
 - **Vulkan:** at 41M vertices, the strength of a layer that covers everything takes about 0.3 s per step, and the first level change
-  after such an edit about 1 s. In the first second after a level is shown, a few redraws can take 0.15 s. The wireframe is not smoothed.
+  after such an edit about 1 s. When a level is first shown, one redraw can take up to 0.3 s. The wireframe is not smoothed.
+  At 100M, turning the view takes 10 to 17 ms per redraw, against 2 to 3 ms on OpenGL.
 - Above about 40M vertices, changes to the whole surface stay slow: at 100M, the strength of a layer that covers
   everything takes 0.4 s, and the first level change after such an edit 2.3 s. After local edits these are fast.
 - At 100M the display can stall for about 0.2 s a few times in the first second after a level is first shown, while
@@ -230,7 +242,10 @@ mesh then stops at that level, while the full sculpt is stored in the .blend fil
   a session: apply them before.
 - From BBrush, polyline shapes and Line Project are missing.
 - What is hidden is not saved: a sculpt opens with everything visible.
-- DynaMesh has no Groups, Polish or Blur yet. Parts thinner than one face of the chosen resolution get
+- DynaMesh cannot use a flat sheet without any volume. Holes are closed with a flat or slightly cone-shaped cap.
+- Weld Nearby Parts may not reach between two sharp tips. Parts cut apart with Subtract or Slice are welded again by the next remesh
+  when the gap is smaller than the Merge Distance.
+- DynaMesh has no Groups yet. Parts thinner than one face of the chosen resolution get
   holes or disappear, and floating bits of a few faces are removed. Where the surface runs through itself in a
   tight fold, a few faces can end up turned over.
 - After a cut the shading is smoothed over the sharp edge, along one row of faces.
@@ -259,10 +274,14 @@ mesh then stops at that level, while the full sculpt is stored in the .blend fil
 
 - `pwsh scripts/build.ps1 [-Clean]`: build the engine (Visual Studio 2022, CMake)
 - `python tests/test_engine.py`: engine tests (numpy)
-- `sh scripts/blender.sh tests/test_blender.py`: safety and control tests in a real window. Set `NS_OUT` and
+- `sh scripts/blender.sh tests/test_blender.py`: safety and control tests in a real window, on OpenGL. New drawing is made and
+  tuned for OpenGL first, but has to work on Vulkan: add `--gpu-backend vulkan` to test that. Set `NS_OUT` and
   `NS_PROFILE` to different folders to run several parts at once, with `-- part=1/3` and so on
 - `sh scripts/blender.sh tests/bench_mode.py -- levels=6`: times entering, undoing and leaving at 41M vertices
 - `sh scripts/blender.sh tests/bench_cut.py`: times hiding and cutting
+- `sh scripts/blender.sh tests/bench_navigate.py --gpu-backend vulkan -- levels=6`: times turning, moving and zooming the view
+- `sh scripts/blender.sh tests/bench_work.py -- n=82 levels=5`: lists slow frames while sculpting and turning at 41M vertices, and
+  how long the regular write to the real mesh takes
 - `python tests/bench_tools.py 64 6`: times masking and polygroups at 100M vertices
 - `sh scripts/verify_release.sh`: clean build, package, install in an empty profile, run everything
 

@@ -15,6 +15,7 @@ SPARE = 256  # about 34 MB
 SLICE = 4096  # vertices in one uniform buffer: 64 KB, which is the most that can be updated at once
 SLICES = 3    # per chunk
 RESERVE = 128  # chunks a stroke can reach for the first time without having to wait for memory
+WHOLE = 7000  # chunks: a level with no more than that is loaded completely when it is first drawn, in up to half a second
 FEW = 400     # chunks: when more than that change at once, they get new vertex buffers
 
 VERT = '''
@@ -174,7 +175,8 @@ class LevelBuffers:
         self.vbos = [None] * n               # vertex buffer that the batches of a chunk use
         self.ubos = [None] * n               # uniform buffers with its vertices. Kept while it has a vertex buffer again
         self.hot = np.zeros(n, bool)         # it is drawn from those
-        self.tints = [None] * n              # uniform buffer with its polygroup colors
+        self.tints = [None] * n              # uniform buffer with its polygroup colors, which are kept in
+        self.own_tints = [None] * n          #   its own one, or in one of Renderer.solid
         self.colored, self.tint_serial = np.zeros(n, bool), 0  # which are up to date
         self.serial, self.partly = 0, {}     # batches of partly hidden chunks
         self.pending = np.ones(n, bool)      # vertices changed since the last upload
@@ -197,11 +199,12 @@ class Renderer:
         self.values = {}  # for the shaders, whichever are needed
         self.blank = self.nothing = None
         self.reserve = {}  # size: unused uniform buffers
+        self.solid = {}  # color: uniform buffer with only that, for all chunks in a single polygroup
         self.warm = gpu.types.GPUOffScreen(4, 4) if gpu.platform.backend_type_get() == 'VULKAN' else None
 
     def free(self):
         self.levels = {}
-        self.warm, self.probe, self.reserve = None, {}, {}
+        self.warm, self.probe, self.reserve, self.solid = None, {}, {}, {}
         self.blank = self.nothing = None
         lib().ns_gl_free()
 
@@ -316,9 +319,24 @@ class Renderer:
         """Bring the polygroup colors of these chunks up to date."""
         serial, changed = self.eng.tint_state(len(b.counts))
         if serial != b.tint_serial:
-            b.colored[:], b.tint_serial = False, serial
-        b.colored[changed] = False
-        need = vis[~b.colored[vis] & (b.counts[vis] <= SLICE * 4)]
+            b.tint_serial, changed = serial, np.arange(len(b.counts))
+        if len(changed):
+            # Most chunks are in a single polygroup, which takes no upload. So this is quick for all of them.
+            b.colored[changed] = False
+            solid, colors = self.eng.solid_tints(changed)
+            for c, k in zip(changed[solid].tolist(), colors[solid].tolist()):
+                if k not in self.solid and len(self.solid) < 500:
+                    rows = np.full((SLICE, 4), k, np.uint32).view(np.float32)
+                    self.solid[k] = gpu.types.GPUUniformBuf(gpu.types.Buffer('FLOAT', (SLICE, 4), rows))
+                if k in self.solid:
+                    b.tints[c], b.colored[c] = self.solid[k], True
+        more = ~b.colored & (b.counts <= SLICE * 4)
+        need = vis[more[vis]]
+        more[need] = False
+        more = np.flatnonzero(more)  # out of view: some of them as well, when there is time
+        self.waiting += max(0, len(more) - self.spare)
+        need = np.concatenate([need, more[:self.spare]])
+        b.colored[need] = True
         for a in range(0, len(need), 256):
             part = need[a:a + 256]
             rows = (b.counts[part] + 3) // 4
@@ -326,8 +344,8 @@ class Renderer:
             stage = self.room(int(off[-1]))
             self.eng.fill_tints(part, off[:-1] * 4, stage)
             for c, o, k in zip(part.tolist(), off.tolist(), rows.tolist()):
-                b.tints[c] = self.put(b.tints[c], stage, o, k)
-        b.colored[need] = True
+                b.own_tints[c] = self.put(b.own_tints[c], stage, o, k)
+                b.tints[c] = b.own_tints[c][0]
 
     def pull(self, sh, b, c):
         """Give the shader the vertices of a chunk."""
@@ -487,20 +505,34 @@ class Renderer:
         b = self.update()
         vis, lod = self.eng.visible(mvp, cam, *size, len(b.counts))
         need = vis[b.pending[vis]]
-        if len(need):
+        self.waiting = 0
+        if len(b.counts) <= WHOLE and not b.created.any() and not b.hot.any():
+            self.uploaded = len(b.counts)
+            self.create(b, np.arange(len(b.counts)))
+            b.pending[:] = False
+            if box:
+                gpu.state.viewport_set(*box)
+        elif len(need):
             self.upload(b, need)
             b.pending[need] = False
             if box:
                 gpu.state.viewport_set(*box)
         else:
             self.uploaded = 0
-            # Nothing to do for this view: get the parts out of it that were never drawn, so turning it is smooth.
-            rest = np.flatnonzero(~b.created & ~b.hot)
-            self.waiting = max(0, len(rest) - self.spare // 2) if self.spare else 0
+        if not len(need):
+            # Nothing to do for this view: bring the parts out of it up to date, so turning it is smooth.
+            rest = np.flatnonzero(b.pending)
+            self.waiting = max(0, len(rest) - self.spare // 2)
             rest = rest[:self.spare // 2]
             if len(rest):
-                self.create(b, rest)
+                hot = b.hot[rest]
+                if hot.any():
+                    self.change(b, rest[hot])
+                if not hot.all():
+                    self.create(b, rest[~hot])
                 b.pending[rest] = False
+                if box:
+                    gpu.state.viewport_set(*box)
             elif self.spare and self.stock(b, 16):
                 self.waiting = 1
         if kind == 'GROUPS':
@@ -512,12 +544,13 @@ class Renderer:
             on = b.hot[vis] == hot
             if not on.any():
                 continue
-            sh = self.use(kind, 'UBO' if hot else 'VBO')
+            sh, tint = self.use(kind, 'UBO' if hot else 'VBO'), None
             for c, l in zip(vis[on].tolist(), lod[on].tolist()):
                 if hot:
                     self.pull(sh, b, c)
-                if kind == 'GROUPS':
-                    sh.uniform_block('tints', b.tints[c][0])
+                if kind == 'GROUPS' and b.tints[c] is not tint:
+                    tint = b.tints[c]
+                    sh.uniform_block('tints', tint)
                 if state[c] == 1:
                     if c not in b.partly:
                         ix = gpu.types.GPUIndexBuf(type='TRIS', seq=self.eng.visible_tris(c))
