@@ -211,25 +211,24 @@ NativeSculpt radius 230px    median     2.8  p95     8.8  max    12.0 ms   strok
 Blender radius 230px         median    28.3  p95    35.3  max    50.9 ms   stroke end   35.0 ms   752672 vertices moved
 ```
 
-## Vulkan: not on target
+## Vulkan
 
-Typical frames are as fast as on OpenGL, but some take 50-130 ms.
+Strokes are on target since sculpted chunks are drawn from uniform buffers, which Blender's Python API can update. Before,
+each change needed new vertex buffers, and getting memory for those took 50-190 ms every few dozen frames.
 
 ```
-BENCH backend VULKAN NVIDIA GeForce RTX 3090  region 1920x1080
-mesh 10328066 verts, 10328064 faces, 2048 chunks, 6 levels
-idle redraw                                  median    1.30  p95    5.84  max    6.00 ms  n=  60  
-ALL STROKE FRAMES                            median    1.72  p95    7.14  max  135.18 ms  n=3360  FAIL
-stroke undo (to finished frame)              median    1.91  max   71.99 ms  target 50  FAIL
-stroke redo (to finished frame)              median    1.57  max   78.67 ms  target 50  FAIL
-layer strength, 60% of mesh in layer         median   52.37  max   63.22 ms  target 100  PASS
-layer strength, one-stroke layer             median    1.87  max    9.72 ms  target 100  PASS
-level 6 -> 5 after edits                     median   90.88  max  238.80 ms  target 500  PASS
-level 5 -> 6 after edits                     median  105.98  max  111.97 ms  target 500  PASS
-level 1 -> 6                                 median    3.19  max   10.63 ms  target 500  PASS
-first write back, new topology at this level: 527 ms
-write back (positions, levels, layers)       median   18.93  max   18.99 ms  target 1000  PASS
+10M, stroke frames               median     p95      max
+Vulkan, new vertex buffers       4.6-6.9          198.8 ms   69 of 1920 over 20 ms (large brushes only)
+Vulkan, uniform buffers           4.79     6.77     12.3 ms   none of 3840 over 20 ms
+OpenGL, same session              6.05     8.77     77.9 ms   1 of 3840 over 20 ms, outside our drawing
+
+41M, Vulkan                       7.14    10.25     17.4 ms   none over 20 ms
+41M, turning the view             4.25     5.56      6.0 ms
+41M, layer strength, whole mesh    328               581 ms   target 100, missed
+41M, first level down after that    59               991 ms   target 500, missed
 ```
+
+Other programs using the PC add slow frames on both backends: one run had 30 ms stalls even in the engine's own calculation.
 
 ## Optimization attempts
 
@@ -245,8 +244,8 @@ OpenGL, frames with a 200k-vertex Draw dab (median / worst):
 One earlier OpenGL run had 6 frames of 3360 between 35 and 77 ms. Five later runs of the same
 benchmark (16,800 frames) had none above 14 ms. The cause was not found.
 
-Vulkan, frames with uploads. Blender's Python API can only create vertex buffers, and the time is
-lost while its Vulkan backend allocates memory for them:
+Vulkan, frames with uploads. Blender's Python API can only create vertex buffers, not change them, and the time was
+lost while its Vulkan backend allocated memory for them. 8 solved it:
 
 1. Create buffers while drawing: about 40 ms for occasional dabs.
 2. First use in a tiny separate pass: no change.
@@ -255,6 +254,9 @@ lost while its Vulkan backend allocates memory for them:
 5. 5 MB buffer cycled per redraw, 3 kept: 2.8 ms, spikes to 120 ms. With 12 kept: fewer spikes (used now).
 6. Larger (19 MB, 38 MB) buffers: 65-110 ms every frame.
 7. Growing the memory pool once at session start, 5 variants: spikes stay.
+8. Vertices of sculpted chunks in uniform buffers, read by the vertex shader (used now): no spikes. Drawing everything that way
+   costs about 3 ms more per frame with 1000 chunks in view, so chunks that were not sculpted keep vertex buffers.
+9. A reserve of unused uniform buffers, filled while idle: the first dab on new places went from 55-70 ms to a normal frame.
 
 ## Version 0.6.1: compared with ZBrush 2024.0.2
 

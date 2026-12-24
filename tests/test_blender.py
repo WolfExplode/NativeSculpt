@@ -8,6 +8,7 @@ PKG = NS.__name__
 mod = lambda n: sys.modules[f'{PKG}.{n}']
 BLEND = os.path.join(OUT, 'test.blend')
 S = lambda: mod('session')
+note_errors(S())
 cur = lambda: S().current
 prefs = lambda: S().prefs()
 
@@ -813,7 +814,7 @@ def test_engine_drawing_matches_python_drawing():
     if not r.native: return
     for dist in (1.6, 4, 14):  # near, whole object, coarse index buffers
         front_view(dist); redraw(); a = image(); assert r.native; r.native = False; redraw(); b = image(); r.native = True
-        assert a.std() > .01 and np.abs(a - b).max() < .02, dist
+        assert a.std() > .01 and np.abs(a - b).max() < .02, (dist, np.argwhere(np.abs(a - b).reshape(-1, 1920, 4).max(2) > .02)[[0, -1]].tolist(), int((np.abs(a - b) > .02).sum()))
         yield
     # Undo, level changes and new levels all reach the buffers.
     for f in (lambda: op('undo'), lambda: op('level', delta=-1), lambda: op('delete_higher'), lambda: op('divide'), lambda: stroke()):
@@ -1014,7 +1015,7 @@ def test_polygroup_controls():
     o = fresh(12, 3); front_view(5); ui = UI(); e = cur().eng; x, y = center(); n = e.info['faces']; ui.move(x, y); yield; yield; r = view3d()['region']; shown = lambda n: pixels(n)[r.y + int(y) - 200:r.y + int(y) + 200, r.x + int(x) - 200:r.x + int(x) + 200]; plain = shown('groups_none')  # without the panels; the pointer is in the picture
     yield from ui.drag([(x + 10, 20), (x + 100, y), (2 * x - 20, 2 * y - 20)], ctrl=True); ui.move(x, y); yield; ui.key('W', ctrl=True); yield; yield; assert e.info['grouped'] and not e.has_mask(); g = e.groups().copy(); assert set(np.unique(g)) == {1, 2}
     colored = shown('groups_shown')
-    if cur().renderer.native: assert np.abs(colored - plain).max() > .1; st().show_groups = False; redraw(); assert np.abs(shown('groups_off') - plain).max() < .02; st().show_groups = True
+    assert np.abs(colored - plain).max() > .1; st().show_groups = False; redraw(); assert np.abs(shown('groups_off') - plain).max() < .02; st().show_groups = True
     yield from ui.drag([(x + 60, y), (x + 60, y)], **HELD); assert e.info['hidden'] == (g == 1).sum(), 'isolates the polygroup'; shot('groups_isolated')
     yield from ui.drag([(20, 20), (20, 20)], **HELD); assert e.info['hidden'] == 0
     op('divide'); redraw(); assert (e.groups() == np.repeat(g, 4)).all(); S().end(); activate(o); op('start'); assert (cur().eng.groups() == np.repeat(g, 4)).all(); redraw()
@@ -1136,13 +1137,38 @@ def test_face_set_brush():
         st().size, st().strength = 40, 1; e = cur().eng; x, y = center(); p = pos(); r = view3d()['region']; crop = lambda n: pixels(n)[r.y + int(y) - 60:r.y + int(y) + 60, r.x + int(x) - 60:r.x + int(x) + 60]; ui.move(5, 5); yield; before = crop('sets_before')
         yield from ui.drag([(x, y), (x + 30, y)]); g = e.groups().copy(); assert set(np.unique(g)) == {1, 2}, keys; assert (pos() == p).all() and not cur().stroking
         ui.move(5, 5); yield; after = crop('sets_painted_' + keys)
-        if cur().renderer.native: assert np.abs(after - before).max() > .1, 'the colors follow'
+        assert np.abs(after - before).max() > .1, 'the colors follow'
         yield from ui.drag([(x, y + 90), (x + 30, y + 90)]); assert set(np.unique(e.groups())) == {1, 2, 3}, keys; h = e.groups().copy()
         yield from ui.drag([(x, y), (x - 60, y)], **inverts); i = e.groups().copy(); assert (i == 2).sum() > (h == 2).sum() and i.max() == 3, keys
         op('undo'); assert (cur().eng.groups() == h).all(); op('undo'); assert (cur().eng.groups() == g).all()
         ui.move(5, 5); yield; same = crop('sets_undone')
-        if cur().renderer.native: assert np.abs(same - after).max() < .02, 'the colors follow undo'
+        assert np.abs(same - after).max() < .02, 'the colors follow undo'
         op('redo'); op('redo'); assert (cur().eng.groups() == i).all(); S().leave(); assert (sets(mesh(o)) == i).all()
+
+
+def test_drawing_through_python():
+    """Vertex buffers, uniform buffers and a mix of them look the same, as on Vulkan. Also with face sets, hidden parts and lines."""
+    fresh(24, 3); d = mod('draw'); few, native = d.FEW, cur().renderer.native; v = view3d(); r = v['region']
+    def look(name, few_, engine=False):
+        s = cur(); s.renderer.free(); s.renderer = d.Renderer(s.eng); s.renderer.native = engine; d.FEW = few_; redraw(); redraw()
+        assert s.renderer.native == engine; return pixels(name)[r.y + 100:r.y + r.height - 100, r.x + 200:r.x + r.width - 200]
+    same = lambda a, b: np.abs(a - b).max() < .03
+    try:
+        for step in ('plain', 'sets', 'hidden', 'lines'):
+            e = cur().eng; w, h = sculpt_view(e, cur().obj)
+            if step == 'sets': e.mask_shape([(w / 2, 0), (w, 0), (w, h), (w / 2, h)]); e.group_new(); e.stroke_begin('FACE_SET', size=80, strength=1.0); e.stroke_sample(w / 2 - 60, h / 2); e.stroke_end()
+            if step == 'hidden': e.hide_shape([(0, 0), (w, 0), (w, h / 2 - 40), (0, h / 2 - 40)], keep=False)
+            if step == 'lines': v['space_data'].overlay.show_wireframes = True
+            pics = [look(f'python_{step}_{f}', f) for f in (0, 400)]; hot = cur().renderer.levels[3].hot; assert hot.any() and same(*pics), step
+            # The engine also smooths the lines, which Python cannot.
+            if native and step != 'lines': assert same(look(f'python_{step}_engine', 400, True), pics[0]), step
+            # Sculpted after it was drawn from vertex buffers: now both kinds are on the screen.
+            before = look('python_before', 0); d.FEW = 400; sculpt_view(e, cur().obj); e.stroke_begin('DRAW', size=50, strength=1.0); e.stroke_sample(w / 2, h / 2 + 60); e.stroke_end(); e.stroke_begin('FACE_SET', size=50, strength=1.0); e.stroke_sample(w / 2, h / 2 + 60); e.stroke_end(); redraw(); redraw()
+            mixed = pixels('python_mixed')[r.y + 100:r.y + r.height - 100, r.x + 200:r.x + r.width - 200]; assert not same(mixed, before) and same(mixed, look('python_all', 0)), step
+        # What was out of view is brought to the graphics card while idle, and is right once it comes into view.
+        v['space_data'].overlay.show_wireframes = False; cur().eng.show_all(); front_view(1.3); look('python_near', 400); redraw(4); b = cur().renderer.levels[3]; assert (b.created & ~b.hot).any() and cur().renderer.reserve and not cur().renderer.waiting
+        front_view(); redraw(2); got = pixels('python_turned')[r.y + 100:r.y + r.height - 100, r.x + 200:r.x + r.width - 200]; assert same(got, look('python_whole', 0)), 'loaded in advance'
+    finally: d.FEW = few; v['space_data'].overlay.show_wireframes = False; cur().renderer.native = native
 
 
 def test_shift_brush_and_sizes():

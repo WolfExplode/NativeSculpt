@@ -46,6 +46,6 @@ is not slower than before.
 
 **1.0 Finish**
 - Painting colors, matcaps, sharp shading on cut edges
-- Vulkan without hitches. This needs vertex buffer updates in Blender's Python API
+- Whole-surface changes on Vulkan as fast as on OpenGL. Strokes are (built)
 
 Quad retopology (as ZRemesher) is not planned yet; Blender's own can be used on a finished sculpt.

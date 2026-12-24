@@ -41,6 +41,7 @@ def lib():
             'ns_chunk_sizes': (None, vp, vp), 'ns_lod_build': (i, vp, i, vp), 'ns_lod_copy': (None, vp), 'ns_lods': (i, vp),
             'ns_gl_draw': (i, vp, vp, vp, f, f, i, i, vp), 'ns_gl_wire': (i, vp, vp, vp, f, f), 'ns_gl_free': (None,), 'ns_gl_release': (None,),
             'ns_update_draw': (i, vp, vp), 'ns_fill_verts': (None, vp, vp, i, vp, vp),
+            'ns_tint_state': (i, vp, vp, vp), 'ns_fill_tints': (None, vp, vp, i, vp, vp),
             'ns_wire': (i, vp, vp, vp, f, f, vp, vp, vp), 'ns_wire_lines': (i, vp, i, i, vp, vp),
             'ns_visible': (i, vp, vp, vp, f, f, vp, vp), 'ns_bounds': (None, vp, vp),
             'ns_view': (None, vp, vp, vp, f, f), 'ns_raycast': (i, vp, f, f, vp),
@@ -70,7 +71,7 @@ def lib():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 12:
+        if d.ns_abi() != 13:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d
@@ -163,7 +164,19 @@ class Engine:
         return a[:lib().ns_update_draw(self.h, a.ctypes.data)]
 
     def fill_verts(self, chunks, offsets, out):
-        lib().ns_fill_verts(self.h, chunks.ctypes.data, len(chunks), offsets.ctypes.data, out.ctypes.data)
+        c, o = np.ascontiguousarray(chunks, np.int32), np.ascontiguousarray(offsets, np.int64)
+        lib().ns_fill_verts(self.h, c.ctypes.data, len(c), o.ctypes.data, out.ctypes.data)
+
+    def tint_state(self, n):
+        """A number that changes when the colors of all polygroups do (0: no groups), and the chunks whose colors
+        changed since the last call."""
+        a, k = np.empty(n, np.int32), C.c_int()
+        return lib().ns_tint_state(self.h, a.ctypes.data, C.addressof(k)), a[:k.value]
+
+    def fill_tints(self, chunks, offsets, out):
+        """Polygroup colors, 4 bytes per vertex, laid out like fill_verts."""
+        c, o = np.ascontiguousarray(chunks, np.int32), np.ascontiguousarray(offsets, np.int64)
+        lib().ns_fill_tints(self.h, c.ctypes.data, len(c), o.ctypes.data, out.ctypes.data)
 
     # order='C' in these: numpy would keep the columns of a Blender matrix.
     def visible(self, mvp, cam, width, height, n):

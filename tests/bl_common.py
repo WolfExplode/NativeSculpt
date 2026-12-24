@@ -11,6 +11,15 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, 'tests')]
 ARGS = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
 
 
+ERRORS = []  # that drawing and the timer caught during a test
+
+
+def note_errors(session):
+    class Noted:
+        def print_exc(self): ERRORS.append(repr(sys.exc_info()[1])); len(ERRORS) < 3 and traceback.print_exc()
+    session.traceback = Noted()
+
+
 def enable():
     for m in ('native_sculpt', 'bl_ext.user_default.native_sculpt'):
         if m in bpy.context.preferences.addons and m in sys.modules:
@@ -143,10 +152,11 @@ def run_tests(tests, before=None):
         for t in mine:
             if pick and t.__name__ not in pick: continue
             if before: yield from before()
-            a = time.perf_counter()
+            a = time.perf_counter(); ERRORS.clear()
             try:
                 r = t()
                 if hasattr(r, '__next__'): yield from r
+                assert not ERRORS, f'{len(ERRORS)} errors in the background, first: {ERRORS[0]}'
                 print(f'PASS {t.__name__} {time.perf_counter() - a:.2f}s', flush=True)
             except Exception: bad += 1; print(f'FAIL {t.__name__}', flush=True); traceback.print_exc()
             yield

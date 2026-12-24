@@ -139,8 +139,6 @@ def draw_overlays(self, context):
     if not running():
         return
     l, st = self.layout, context.scene.native_sculpt
-    if context.space_data.overlay.show_sculpt_face_sets and session.current.eng.info['grouped'] and not session.current.renderer.native:
-        l.label(text='Colors need the OpenGL backend', icon='INFO')
     r = l.row(align=True)
     r.prop(st, 'silhouette')
     r = r.row(align=True)

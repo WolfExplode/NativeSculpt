@@ -13,7 +13,8 @@ been tested by scripts, so keep backups of important files.
 
 1. In Blender: **Edit > Preferences > Get Extensions**, open the menu at the top right, choose
    **Install from Disk** and pick `native_sculpt-<version>.zip` (made by `scripts/package.ps1`, in `dist/`).
-2. Keep **Preferences > System > Display Graphics > Backend** on **OpenGL**. Vulkan works but hitches.
+2. Both graphics backends work (**Preferences > System > Display Graphics > Backend**). Sculpting is as fast on **Vulkan** as on
+   **OpenGL**; changes to the whole surface of very dense meshes are faster on OpenGL.
 
 Needs a CPU with AVX2.
 
@@ -213,7 +214,8 @@ mesh then stops at that level, while the full sculpt is stored in the .blend fil
 
 - Blender's brush shelf takes 4 to 6 ms of every redraw, with or without NativeSculpt. Hide it for the highest frame rates.
 - Matcaps are not used: the sculpt keeps the lights of Studio lighting.
-- **Vulkan:** occasional 50-130 ms hitches while sculpting.
+- **Vulkan:** at 41M vertices, the strength of a layer that covers everything takes about 0.3 s per step, and the first level change
+  after such an edit about 1 s. In the first second after a level is shown, a few redraws can take 0.15 s. The wireframe is not smoothed.
 - Above about 40M vertices, changes to the whole surface stay slow: at 100M, the strength of a layer that covers
   everything takes 0.4 s, and the first level change after such an edit 2.3 s. After local edits these are fast.
 - At 100M the display can stall for about 0.2 s a few times in the first second after a level is first shown, while
@@ -234,7 +236,7 @@ mesh then stops at that level, while the full sculpt is stored in the .blend fil
 - After a cut the shading is smoothed over the sharp edge, along one row of faces.
 - After a cut at 41M vertices, the next write to Blender takes about 7 s once.
 - Cuts through the open border of a mesh stay open there.
-- Polygroup colors need the OpenGL backend. A closed cut gets the polygroup of one of its edges.
+- A closed cut gets the polygroup of one of its edges.
 - Face sets have Blender's palette, but usually not the same color for the same set: Blender picks a random start for each mesh and
   does not tell add-ons which. Face set numbers above 65535 are replaced by lower ones.
 - Edit Face Set other than grow and shrink, the box and lasso tools for face sets, and face sets from materials, UV seams and so on need Blender's

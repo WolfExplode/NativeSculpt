@@ -3072,7 +3072,7 @@ template <class F> static auto guard(F &&f, decltype(f()) bad) -> decltype(f()) 
 }
 #define S(x) (*(Session *)(x))
 
-API int ns_abi() { return 12; }
+API int ns_abi() { return 13; }
 API const char *ns_error() { return g_err.c_str(); }
 API void ns_init() { if (!g_pool) g_pool = new Pool(); }
 API void ns_shutdown() { delete g_pool; g_pool = nullptr; }
@@ -3415,6 +3415,48 @@ static uint32_t groupColor(int g) {
   };
   return c(5) | c(3) << 8 | c(1) << 16;
 }
+// Colors for the drawn vertices of a chunk. A vertex takes the highest group around it, so borders are even and blend
+// over one face.
+static void fillTint(const Level &B, const uint16_t *gr, int ci, uint32_t *d) {
+  const Chunk &c = B.ch[ci];
+  uint32_t color = 0;
+  int last = -1;
+  auto put = [&](int v) {
+    int id = 0;
+    for (int j = B.vfo[v]; j < B.vfo[v + 1]; j++) id = std::max<int>(id, gr[B.vf[j]]);
+    if (id != last) color = groupColor(last = id);
+    *d++ = color;
+  };
+  for (int v = c.v0; v < c.v1; v++) put(v);
+  for (int v : c.foreign) put(v);
+}
+// Chunks that draw a vertex of a face the brush has changed.
+static std::vector<int> retint(Session &s) {
+  std::vector<int> r;
+  if (s.gv.painted.empty()) return r;
+  Level &B = s.L();
+  std::vector<uint8_t> own(B.ch.size(), 0);
+  for (int c : s.gv.painted) { own[c] = 1; for (int o : B.ch[c].owners) own[o] = 1; }
+  own = B.withUsers(own);
+  for (size_t c = 0; c < own.size(); c++) if (own[c]) r.push_back((int)c);
+  return r;
+}
+// For drawing through Python. Returns a number that changes when all colors do (0: no groups) and lists the chunks
+// whose colors changed since the last call.
+API int ns_tint_state(void *h, int *list, int *n) {
+  Session &s = S(h);
+  *n = 0;
+  if (!s.groups()) return 0;
+  for (int c : retint(s)) list[(*n)++] = c;
+  s.gv.painted.clear();
+  return s.gv.serial;
+}
+// Colors of the listed chunks, 4 bytes per vertex in the order of ns_fill_verts. off: start vertex of each in out.
+API void ns_fill_tints(void *h, const int *list, int n, const int64_t *off, uint32_t *out) {
+  Session &s = S(h);
+  const uint16_t *gr = s.groups();
+  if (gr) pfor(n, 1, [&](int i) { fillTint(s.L(), gr, list[i], out + off[i]); });
+}
 static int drawnVerts(const Chunk &c) { return c.v1 - c.v0 + (int)c.foreign.size(); }
 static bool buildGL(GLLevel &g, const std::shared_ptr<Level> &sp) {
   constexpr int PAGE = 1024;
@@ -3545,16 +3587,10 @@ API int ns_gl_draw(void *h, const float *m, const float *cam, float W, float H, 
       }
       g_gl.upload((int)q, ids.data(), at.data(), bytes.data(), [&](int i, float *o) { fillChunk(B, need[i], o); });
     }
-    // Colors of polygroups: a vertex takes the highest group around it, so borders are even and blend over one face.
     const uint16_t *gr = tint ? s.groups() : nullptr;
     if (gr) {
       if (g->groups != s.gv.serial) { g->groups = s.gv.serial; g->tinted.assign(n, 0); }
-      else if (!s.gv.painted.empty()) {  // all chunks that draw a vertex of a changed face
-        std::vector<uint8_t> own(n, 0);
-        for (int c : s.gv.painted) { own[c] = 1; for (int o : B.ch[c].owners) own[o] = 1; }
-        own = B.withUsers(own);
-        for (int c = 0; c < n; c++) if (own[c]) g->tinted[c] = 0;
-      }
+      else for (int c : retint(s)) g->tinted[c] = 0;
       s.gv.painted.clear();
       need.clear();
       for (int i = 0; i < k; i++) {
@@ -3571,17 +3607,7 @@ API int ns_gl_draw(void *h, const float *m, const float *cam, float W, float H, 
         bytes[i] = (size_t)drawnVerts(B.ch[need[i]]) * 4;
       }
       if (q) g_gl.upload((int)q, ids.data(), at.data(), bytes.data(), [&](int i, float *o) {
-        const Chunk &c = B.ch[need[i]];
-        uint32_t *d = (uint32_t *)o, color = 0;
-        int last = -1;
-        auto put = [&](int v) {
-          int id = 0;
-          for (int j = B.vfo[v]; j < B.vfo[v + 1]; j++) id = std::max<int>(id, gr[B.vf[j]]);
-          if (id != last) color = groupColor(last = id);
-          *d++ = color;
-        };
-        for (int v = c.v0; v < c.v1; v++) put(v);
-        for (int v : c.foreign) put(v);
+        fillTint(B, gr, need[i], (uint32_t *)o);
       });
     }
     // Visible chunks come in order, so those of one page are next to each other.
