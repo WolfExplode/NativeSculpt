@@ -8,7 +8,8 @@ import numpy as np
 BRUSHES = ('DRAW', 'CLAY', 'SMOOTH', 'MOVE', 'INFLATE', 'CREASE', 'MASK', 'MORPH',
            'BUILDUP', 'FLATTEN', 'TRIM', 'PINCH', 'HOOK', 'LAYER')
 MASK_OPS = ('CLEAR', 'INVERT', 'FILL', 'GROW', 'SHRINK', 'BLUR', 'SHARPEN')
-FALLOFFS = ('SMOOTH', 'SPHERE', 'SHARP', 'LINEAR')
+FALLOFFS = ('SMOOTH', 'SPHERE', 'SHARP', 'LINEAR', 'TABLE')
+TABLE = 257  # values of a falloff given as an array, from the rim to the centre
 
 
 class EngineError(RuntimeError):
@@ -17,7 +18,7 @@ class EngineError(RuntimeError):
 
 class BrushParams(C.Structure):
     _fields_ = [
-        ('type', C.c_int), ('falloff', C.c_int), ('invert', C.c_int), ('sym_x', C.c_int),
+        ('type', C.c_int), ('falloff', C.c_int), ('invert', C.c_int), ('sym', C.c_int),
         ('size', C.c_float), ('strength', C.c_float), ('spacing', C.c_float),
         ('pressure_size', C.c_float), ('pressure_strength', C.c_float),
     ]
@@ -38,10 +39,12 @@ def lib():
             'ns_serialize': (i64, vp, vp), 'ns_deserialize': (vp, vp, i64),
             'ns_info': (None, vp, vp), 'ns_set_undo_limit': (None, vp, i64),
             'ns_chunk_sizes': (None, vp, vp), 'ns_lod_build': (i, vp, i, vp), 'ns_lod_copy': (None, vp), 'ns_lods': (i, vp),
-            'ns_gl_draw': (i, vp, vp, vp, f, f, i, i, vp), 'ns_gl_free': (None,), 'ns_gl_release': (None,),
+            'ns_gl_draw': (i, vp, vp, vp, f, f, i, i, vp), 'ns_gl_wire': (i, vp, vp, vp, f, f), 'ns_gl_free': (None,), 'ns_gl_release': (None,),
             'ns_update_draw': (i, vp, vp), 'ns_fill_verts': (None, vp, vp, i, vp, vp),
+            'ns_wire': (i, vp, vp, vp, f, f, vp, vp, vp), 'ns_wire_lines': (i, vp, i, i, vp, vp),
             'ns_visible': (i, vp, vp, vp, f, f, vp, vp), 'ns_bounds': (None, vp, vp),
             'ns_view': (None, vp, vp, vp, f, f), 'ns_raycast': (i, vp, f, f, vp),
+            'ns_falloff': (None, vp),
             'ns_radius_at': (f, vp, f, f, f, f),
             'ns_stroke_begin': (i, vp, vp), 'ns_stroke_sample': (i, vp, f, f, f), 'ns_stroke_end': (i, vp, i),
             'ns_undo': (i, vp), 'ns_redo': (i, vp), 'ns_divide': (i, vp, i), 'ns_cage': (i, vp), 'ns_delete_lower': (i, vp),
@@ -51,7 +54,8 @@ def lib():
             'ns_set_level': (i, vp, i),
             'ns_delete_higher': (i, vp), 'ns_mask_op': (i, vp, i),
             'ns_hide': (i, vp, i, vp, i, i), 'ns_hide_state': (i, vp, vp), 'ns_hide_tris': (i, vp, i, vp),
-            'ns_cut': (i, vp, vp, i, i, i, i), 'ns_delete_hidden': (i, vp, i), 'ns_remesh': (i, vp, i, i), 'ns_cut_mix': (i, vp, i, vp),
+            'ns_cut': (i, vp, vp, i, i, i, i), 'ns_delete_hidden': (i, vp, i), 'ns_remesh': (i, vp, i, i),
+            'ns_boolean': (i, vp, vp, vp, i, i, i), 'ns_cut_mix': (i, vp, i, vp),
             'ns_layer_add': (i, vp, C.c_char_p), 'ns_layer_op': (i, vp, i, i, f),
             'ns_layer_rename': (i, vp, i, C.c_char_p), 'ns_layer_get': (i, vp, i, vp, vp, vp, i),
             'ns_get_positions': (None, vp, vp), 'ns_sync_positions': (i64, vp, vp, f),
@@ -59,13 +63,14 @@ def lib():
             'ns_edge_count': (i64, vp), 'ns_get_topology': (None, vp, vp, vp, vp, vp),
             'ns_corner_attr': (i, vp, vp, i, vp), 'ns_copy': (None, vp, vp, i64), 'ns_hash': (C.c_uint64, vp, i64),
             'ns_ptr_positions': (vp, vp), 'ns_ptr_normals': (vp, vp), 'ns_ptr_mask': (vp, vp), 'ns_test_whole': (None, i),
-            'ns_mask_shape': (i, vp, vp, i, i, i), 'ns_group': (i, vp, i), 'ns_groups': (i, vp, vp), 'ns_alpha': (i, vp, vp, i),
+            'ns_mask_base': (None, vp, vp), 'ns_mask_set_base': (i, vp, vp),
+            'ns_mask_shape': (i, vp, vp, i, i, i), 'ns_group': (i, vp, i), 'ns_group_grow': (i, vp, f, f, i), 'ns_groups': (i, vp, vp), 'ns_get_face_sets': (i, vp, vp), 'ns_sync_face_sets': (i64, vp, vp, i), 'ns_alpha': (i, vp, vp, i),
         }
         for name, (res, *args) in sigs.items():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 6:
+        if d.ns_abi() != 11:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d
@@ -93,7 +98,7 @@ class Engine:
     """One sculpt session. Array arguments may be numpy arrays or raw addresses."""
 
     INFO = ('levels', 'level', 'verts', 'faces', 'chunks', 'undo', 'redo', 'layers', 'recording',
-            'active', 'version', 'memory', 'undo_memory', 'corners', 'stack', 'morph_level', 'hidden', 'grouped')
+            'active', 'version', 'memory', 'undo_memory', 'corners', 'stack', 'morph_level', 'hidden', 'grouped', 'state')
 
     def __init__(self, handle):
         if not handle:
@@ -160,18 +165,40 @@ class Engine:
     def fill_verts(self, chunks, offsets, out):
         lib().ns_fill_verts(self.h, chunks.ctypes.data, len(chunks), offsets.ctypes.data, out.ctypes.data)
 
+    # order='C' in these: numpy would keep the columns of a Blender matrix.
     def visible(self, mvp, cam, width, height, n):
         """Indices of chunks to draw, and the level of detail for each."""
         a, b = np.empty(n, np.int32), np.empty(n, np.int32)
-        m, c = np.array(mvp, np.float32), np.array(cam, np.float32)
+        m, c = np.array(mvp, np.float32, order='C'), np.array(cam, np.float32)
         k = lib().ns_visible(self.h, m.ctypes.data, c.ctypes.data, width, height, a.ctypes.data, b.ctypes.data)
         return a[:k], b[:k]
 
     def gl_draw(self, mvp, cam, width, height, spare=0, tint=False):
         """Draw the current level with the bound shader and upload up to `spare` chunks out of view.
         tint: also give the shader the polygroup colors, as attribute 1. Returns the number of uploaded chunks, -1 if not possible, and how many are still waiting."""
-        m, c, left = np.array(mvp, np.float32), np.array(cam, np.float32), C.c_int()
+        m, c, left = np.array(mvp, np.float32, order='C'), np.array(cam, np.float32), C.c_int()
         return lib().ns_gl_draw(self.h, m.ctypes.data, c.ctypes.data, width, height, spare, tint, C.addressof(left)), left.value
+
+    def gl_wire(self, mvp, cam, width, height):
+        """Draw the wireframe with the bound shader, after gl_draw. Returns the number of lines."""
+        m, c = np.array(mvp, np.float32, order='C'), np.array(cam, np.float32)
+        return lib().ns_gl_wire(self.h, m.ctypes.data, c.ctypes.data, width, height)
+
+    def wire(self, mvp, cam, width, height, chunks):
+        """Chunks that show lines, the finest level of each to draw (steps coarser than the current one) and the width
+        of its faces in pixels at a distance of 1."""
+        m, c = np.array(mvp, np.float32, order='C'), np.array(cam, np.float32)
+        a, b, w = np.empty(chunks, np.int32), np.empty(chunks, np.int32), np.empty(chunks, np.float32)
+        k = lib().ns_wire(self.h, m.ctypes.data, c.ctypes.data, width, height, a.ctypes.data, b.ctypes.data, w.ctypes.data)
+        return a[:k], b[:k], w[:k]
+
+    def wire_lines(self, chunk, level):
+        """Lines of a chunk as pairs of its vertices: those of the coarsest level, then what each finer one adds, down to `level`."""
+        end = np.empty(7, np.int32)
+        n = lib().ns_wire_lines(self.h, chunk, level, None, end.ctypes.data)
+        a = np.empty((n // 2, 2), np.int32)
+        lib().ns_wire_lines(self.h, chunk, level, a.ctypes.data, end.ctypes.data)
+        return np.split(a, end[end >= 0][:-1] // 2)
 
     def bounds(self):
         a = np.empty(6, np.float32)
@@ -189,6 +216,12 @@ class Engine:
 
     def stroke_begin(self, brush, size=50.0, strength=0.5, invert=False, sym_x=False, falloff='SMOOTH',
                      spacing=0.1, pressure_size=0.0, pressure_strength=0.0):
+        """sym_x: X symmetry, or the sum of 1 for X, 2 for Y and 4 for Z. falloff: a name or an array of TABLE values."""
+        if not isinstance(falloff, str):
+            t = np.ascontiguousarray(falloff, np.float32)
+            assert t.shape == (TABLE,)
+            lib().ns_falloff(t.ctypes.data)
+            falloff = 'TABLE'
         p = BrushParams(BRUSHES.index(brush), FALLOFFS.index(falloff), invert, sym_x, size, strength,
                         spacing, pressure_size, pressure_strength)
         self._check(lib().ns_stroke_begin(self.h, C.addressof(p)))
@@ -198,6 +231,10 @@ class Engine:
 
     def stroke_end(self, cancel=False):
         return self._check(lib().ns_stroke_end(self.h, cancel))
+
+    def radius_at(self, point, pixels):
+        """Length at a point of the surface that looks this many pixels long."""
+        return lib().ns_radius_at(self.h, *map(float, point), pixels)
 
     def undo(self):
         return bool(self._check(lib().ns_undo(self.h)))
@@ -255,18 +292,44 @@ class Engine:
         r = self._check(lib().ns_mask_shape(self.h, a.ctypes.data, len(a), on, sym))
         return None if r == 2 else bool(r)
 
-    # ---- polygroups
+    def mask_base(self):
+        """The mask at the vertices of the base mesh, in Blender's order."""
+        a = np.empty(self.base_sizes()[0], np.float32)
+        lib().ns_mask_base(self.h, a.ctypes.data)
+        return a
+
+    def set_mask_base(self, weights):
+        """Mask the visible part by a value per vertex of the base mesh. Returns whether anything changed."""
+        a = np.ascontiguousarray(weights, np.float32)
+        assert a.shape == (self.base_sizes()[0],)
+        return bool(self._check(lib().ns_mask_set_base(self.h, a.ctypes.data)))
+
+    # ---- polygroups, which are Blender's face sets. 1: the default, in no other group
     def group_new(self):
-        """Group the masked faces and clear the mask, or without a mask the visible faces."""
+        """Group the masked faces and clear the mask, or without a mask the visible faces. All of them: like group_clear."""
         return bool(self._check(lib().ns_group(self.h, 0)))
 
     def group_parts(self): return bool(self._check(lib().ns_group(self.h, 1)))
     def group_clear(self): return bool(self._check(lib().ns_group(self.h, 2)))
 
+    def group_grow(self, x, y, grow=True):
+        """Grow or shrink the polygroup under a pixel. None when there is no surface, otherwise whether it did."""
+        r = self._check(lib().ns_group_grow(self.h, x, y, grow))
+        return None if r == 2 else bool(r)
+
     def groups(self):
         """Polygroup per face of the current level, or None."""
         a = np.empty(self.info['faces'], np.uint16)
         return a if lib().ns_groups(self.h, a.ctypes.data) else None
+
+    def get_face_sets(self, out):
+        """Write an int32 per face of the current level in Blender's order. False, and nothing written, without groups."""
+        return bool(lib().ns_get_face_sets(self.h, _p(out)))
+
+    def sync_face_sets(self, sets=None, apply=True):
+        """Take over Blender's face sets, given like that. None: all are the default. Not an undo step. Returns how
+        many faces differed. apply=False: only count them."""
+        return self._check(lib().ns_sync_face_sets(self.h, None if sets is None else _p(sets), apply))
 
     def set_alpha(self, a=None):
         """Square array of 0..1, rows from the bottom, that shapes the brushes which build up. None: no alpha."""
@@ -317,6 +380,13 @@ class Engine:
         replaced by one. Returns 0 when nothing changed since the last remesh at this resolution, 1 when
         all is new, 2 when only the sculpted places are."""
         return self._check(lib().ns_remesh(self.h, res, maps))
+
+    def boolean(self, tool, op, res, matrix=None, maps=False):
+        """DynaMesh together with another engine's sculpt: UNION, SUBTRACT or INTERSECT. matrix leads from its
+        space to this one. res counts along the longest side of this sculpt. Returns 1 or 2 like remesh."""
+        m = np.array(np.eye(4) if matrix is None else matrix, np.float32)[:3].ravel()
+        return self._check(lib().ns_boolean(self.h, tool.h, m.ctypes.data, ('UNION', 'SUBTRACT', 'INTERSECT').index(op),
+                                            res, maps))
 
     def cut_mix(self, kind):
         """For vertices (0) or corners (1) between old ones: new index, three old indices or -1, weights."""

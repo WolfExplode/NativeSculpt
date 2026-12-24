@@ -32,6 +32,10 @@ struct GLDevice {
   void(APIENTRY *arrayIbo)(unsigned, unsigned) = nullptr;
   void(APIENTRY *multiDraw)(unsigned, const int *, unsigned, const void *const *, int, const int *) = nullptr;
 
+  void(APIENTRY *attrib4)(unsigned, float, float, float, float) = nullptr;
+  void(APIENTRY *enable)(unsigned) = nullptr;
+  void(APIENTRY *disable)(unsigned) = nullptr;
+
   static constexpr int SEGS = 6;
   static constexpr size_t SEG = (size_t)32 << 20;
   unsigned ring = 0;
@@ -53,7 +57,9 @@ struct GLDevice {
     if (!wgl || !context || !context()) return false;
     getIntegerv = (void(APIENTRY *)(unsigned, int *))GetProcAddress(gl, "glGetIntegerv");
     getError = (unsigned(APIENTRY *)())GetProcAddress(gl, "glGetError");
-    if (!getIntegerv || !getError) return false;
+    enable = (void(APIENTRY *)(unsigned))GetProcAddress(gl, "glEnable");
+    disable = (void(APIENTRY *)(unsigned))GetProcAddress(gl, "glDisable");
+    if (!getIntegerv || !getError || !enable || !disable) return false;
     auto get = [&](auto &f, const char *n) {
       f = (std::remove_reference_t<decltype(f)>)(void *)wgl(n);
       return f != nullptr;
@@ -67,7 +73,7 @@ struct GLDevice {
           get(disableAttrib, "glDisableVertexArrayAttrib") &&
           get(attribFormat, "glVertexArrayAttribFormat") && get(attribBinding, "glVertexArrayAttribBinding") &&
           get(arrayVbo, "glVertexArrayVertexBuffer") && get(arrayIbo, "glVertexArrayElementBuffer") &&
-          get(multiDraw, "glMultiDrawElementsBaseVertex")))
+          get(attrib4, "glVertexAttrib4f") && get(multiDraw, "glMultiDrawElementsBaseVertex")))
       return false;
     unsigned flags = 0x0002 | 0x0040 | 0x0080;  // WRITE | PERSISTENT | COHERENT
     createBuffers(1, &ring);
@@ -141,6 +147,20 @@ struct GLDevice {
     arrayVbo(vao, 0, vbo, 0, 16);
     arrayIbo(vao, ibo);
     multiDraw(0x0004, count, wide ? 0x1405 : 0x1403, start, n, base);
+  }
+  // Room for a small index buffer that is used once, in the ring itself. bytes: at most SEG.
+  size_t room(size_t bytes) {
+    if (used + bytes > SEG) advance();
+    size_t at = seg * SEG + used;
+    used += (bytes + 15) & ~(size_t)15;
+    return at;
+  }
+  // Lines from 32 bit indices in the ring. value: attribute 1 of all their vertices.
+  void lines(unsigned vbo, float value, int n, const int *count, const void *const *start, const int *base) {
+    arrayVbo(vao, 0, vbo, 0, 16);
+    arrayIbo(vao, ring);
+    attrib4(1, value, 0, 0, 1);
+    multiDraw(0x0001, count, 0x1405, start, n, base);
   }
   // Colors for the next draws, attribute 1.
   void colors(unsigned vbo) {

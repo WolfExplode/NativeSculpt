@@ -339,6 +339,16 @@ def test_mask_protects():
     e.undo(); assert e.mask_values().max() == 0
 
 
+def test_mask_by_base_vertices():
+    co, q = cube_sphere(6); perm = RNG.permutation(len(co)); inv = np.argsort(perm); e = make(co[perm], inv[q]); w = np.clip(co[perm][:, 0] * 2, 0, 1)
+    assert e.set_mask_base(w) and not e.set_mask_base(w); close(e.mask_base(), w, 0); e.undo(); assert not e.has_mask(); e.redo(); close(e.mask_base(), w, 0)
+    e.divide(); e.divide(); view(e); e.mask('CLEAR'); n = e.info['undo']; assert e.set_mask_base(w) and e.info['undo'] == n + 1; close(e.mask_base(), w, 0)
+    m, x = e.mask_values().copy(), e.positions()[:, 0]; assert m[x > .75].min() > .9 and m[x < -.2].max() == 0
+    e.set_level(0); close(e.mask_base(), w, 0); e.set_level(2); assert (e.mask_values() == m).all()
+    e.mask('CLEAR'); e.hide_shape([(300, 0), (600, 0), (600, 600), (300, 600)]); e.set_mask_base(np.ones(len(co))); m = e.mask_values(); assert m[x > .1].min() == 1 and m[x < -.4].max() == 0, 'hidden parts keep theirs'
+    e.set_mask_base(np.full(len(co), np.nan)); assert not e.mask_values().any()
+
+
 def test_pressure():
     d = []
     for pr in (.25, 1):
@@ -966,28 +976,35 @@ def centers(e): q = quads(e); return snap(e)[q].mean(1)
 def test_polygroups():
     e = fresh(3); assert e.groups() is None and not e.info['grouped'] and not e.group_clear()
     e.mask_shape(HALF); n = e.info['undo']; assert e.group_new(); assert e.info['undo'] == n + 1 and not e.has_mask(), 'grouping clears the mask in the same step'
-    g = e.groups(); x = centers(e)[:, 0]; assert (g[x > .05] == 1).all() and (g[x < -.05] == 0).all()
+    g = e.groups(); x = centers(e)[:, 0]; assert (g[x > .05] == 2).all() and (g[x < -.05] == 1).all()
     e.undo(); assert e.groups() is None and e.has_mask(); e.redo(); assert (e.groups() == g).all() and not e.has_mask()
-    assert e.hide_click(400, 300); assert e.info['hidden'] == (g == 0).sum()  # isolates the group
-    e.show_all(); e.hide_click(200, 300); assert e.info['hidden'] == (g == 1).sum(); assert e.group_new(); assert set(np.unique(e.groups())) == {1, 2}; e.show_all()
+    assert e.hide_click(400, 300); assert e.info['hidden'] == (g == 1).sum()  # isolates the group
+    e.show_all(); e.hide_click(200, 300); assert e.info['hidden'] == (g == 2).sum(); assert e.group_new(); assert set(np.unique(e.groups())) == {2, 3}; e.show_all()
     # Levels: finer ones inherit, coarser ones follow, and grouping on a low level keeps the rest.
     g = e.groups().copy(); e.divide(); assert (e.groups() == np.repeat(g, 4)).all(); e.set_level(1); c = e.groups().copy(); assert len(c) == e.info['faces'] and (c == g.reshape(-1, 16)[:, 0]).all()
-    e.mask_shape([(0, 300), (600, 300), (600, 600), (0, 600)]); e.group_new(); low = e.groups().copy(); assert set(np.unique(low)) == {1, 2, 3}; e.set_level(4); assert (e.groups().reshape(-1, 64) == low[:, None]).mean() > .99
+    e.mask_shape([(0, 300), (600, 300), (600, 600), (0, 600)]); e.group_new(); low = e.groups().copy(); assert set(np.unique(low)) == {2, 3, 4}; e.set_level(4); assert (e.groups().reshape(-1, 64) == low[:, None]).mean() > .99
     top = e.groups().copy(); e.set_level(2); e.delete_higher(); assert (e.groups() == top.reshape(-1, 16)[:, 0]).all(); e.undo(); e.set_level(4); assert (e.groups() == top).all()
     b = np.empty(e.serialized_size(), np.uint8); e.serialize(b); f = E.Engine.deserialize(b, len(b)); assert (f.groups() == top).all() and f.info['grouped']
     e.set_level(2); g2 = e.groups().copy(); e.delete_lower(); assert (e.groups() == g2).all(); e.set_level(2); assert (e.groups() == top).all()
     e.undo(); e.set_level(4); assert (e.groups() == top).all(); e.group_clear(); assert e.groups() is None; e.undo(); assert (e.groups() == top).all()
 
 
+def test_polygroups_grow():
+    e = fresh(4); assert e.group_grow(400, 300) is False, 'no groups'; e.mask_shape(HALF); e.group_new(); g = e.groups().copy(); n = e.info['undo']; assert e.group_grow(1, 1) is None and e.info['undo'] == n
+    assert e.group_grow(400, 300); a = e.groups().copy(); assert (a[g == 2] == 2).all() and 0 < ((a == 2) & (g == 1)).sum() < (g == 2).sum() / 2 and e.info['undo'] == n + 1
+    assert e.group_grow(400, 300, False); b = e.groups().copy(); assert (b == 2).sum() < (a == 2).sum() and set(np.unique(b)) == {1, 2}; e.undo(); assert (e.groups() == a).all(); e.undo(); assert (e.groups() == g).all()
+    e.group_grow(200, 300); assert (e.groups() == 1).sum() > (g == 1).sum(), 'the faces in no group grow too'; e.undo(); e.set_level(2); assert e.group_grow(400, 300); e.set_level(4); assert (e.groups() == 2).sum() > (g == 2).sum()
+
+
 def test_polygroups_reconstruct():
     e = single(3); e.mask_shape(HALF); e.group_new(); g = e.groups().copy(); e.reconstruct()
-    assert e.info['levels'] == 2; y = centers(e)[:, 0]; h = e.groups(); assert (h == 1).sum() == (g == 1).sum() and (h[y > .05] == 1).all() and (h[y < -.05] == 0).all(); e.undo(); assert (e.groups() == g).all()
+    assert e.info['levels'] == 2; y = centers(e)[:, 0]; h = e.groups(); assert (h == 2).sum() == (g == 2).sum() and (h[y > .05] == 2).all() and (h[y < -.05] == 1).all(); e.undo(); assert (e.groups() == g).all()
 
 
 def test_polygroups_cut():
     e = single(3); e.mask_shape(HALF); e.group_new(); assert e.cut([(0, 300), (600, 306)], 'KEEP'); c = centers_any(e); g = e.groups(); up = c[:, 1] > .05  # the cap has one group
-    assert (g[up & (c[:, 0] > .05)] == 1).all() and (g[up & (c[:, 0] < -.05)] == 0).all()
-    e.undo(); assert len(e.groups()) == e.info['faces']; assert e.cut([(0, 300), (600, 306)], 'SLICE'); g = e.groups(); c = centers_any(e); assert set(np.unique(g)) == {0, 1, 2, 3}
+    assert (g[up & (c[:, 0] > .05)] == 2).all() and (g[up & (c[:, 0] < -.05)] == 1).all()
+    e.undo(); assert len(e.groups()) == e.info['faces']; assert e.cut([(0, 300), (600, 306)], 'SLICE'); g = e.groups(); c = centers_any(e); assert set(np.unique(g)) == {1, 2, 3, 4}
     up = c[:, 1] > .05; down = c[:, 1] < -.05; assert not set(np.unique(g[up])) & set(np.unique(g[down]))
     e.group_parts(); assert set(np.unique(e.groups())) == {1, 2}; view(e); assert e.hide_click(300, 400) and 0 < e.info['hidden'] < e.info['faces']
 
@@ -1015,6 +1032,28 @@ def parts(q, n):
 
 
 CUBE = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], np.float32), [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]]
+
+
+def test_face_sets():
+    """Exchange with Blender: numbers in its face order, 1 for the rest."""
+    for e, level in ((single(3), 0), (fresh(3), 3)):
+        n = e.info['faces']; out = np.full(n, 7, np.int32); assert not e.get_face_sets(out) and (out == 7).all()
+        x = np.random.default_rng(1).integers(1, 9, n).astype(np.int32); k = (x != 1).sum(); u = e.info['undo']
+        assert e.sync_face_sets(x, apply=False) == k and not e.info['grouped']; assert e.sync_face_sets(x) == k and e.info['undo'] == u
+        assert e.get_face_sets(out) and (out == x).all() and e.sync_face_sets(x) == 0 and e.sync_face_sets(None, apply=False) == k
+        if level:  # changes on a low level leave the rest of the finer one alone
+            e.set_level(1); y = np.empty(e.info['faces'], np.int32); e.get_face_sets(y); assert e.sync_face_sets(y) == 0; y[0] = 50; assert e.sync_face_sets(y) == 1
+            e.set_level(3); z = np.empty(n, np.int32); e.get_face_sets(z); assert (z[:16] == 50).all() and (z[16:] == x[16:]).all(); e.sync_face_sets(x)
+        x[:5] = 0, -3, 1, 2, 70000; e.sync_face_sets(x); e.get_face_sets(out); assert out[0] == out[2] == 1 and out.max() < 10, 'large numbers are replaced'
+        old = np.abs(x); old[0] = 1; assert len(np.unique(old)) == len(np.unique(out)) == len(np.unique(old * 1000 + out)); assert e.sync_face_sets(x) == 0, 'the same way every time'
+        e.sync_face_sets(None); assert e.groups() is None
+    # Blender's order differs from the engine's on the base mesh: follow a face by its position.
+    e = single(3); cv, off = e.base_topology(); p = np.empty((e.info['verts'], 3), np.float32); e.get_positions(p); right = p[cv].reshape(-1, 4, 3).mean(1)[:, 0] > 0
+    e.sync_face_sets(np.where(right, 2, 1).astype(np.int32)); assert ((e.groups() == 2) == (centers_any(e)[:, 0] > 0)).all()
+    # Everything visible and no mask: all get the default. Files from before were numbered from 0.
+    e = fresh(3); assert not e.group_new(); e.mask_shape(HALF); e.group_new(); g = e.groups().copy(); b = np.empty(e.serialized_size(), np.uint8); e.serialize(b)
+    assert b[4] == 4; b[4] = 3; b[-2 * len(g):] = (g - 1).view(np.uint8); assert (E.Engine.deserialize(b, len(b)).groups() == g).all()
+    assert e.group_new() and e.groups() is None; e.undo(); assert (e.groups() == g).all()
 
 
 def test_remesh_shapes():
@@ -1066,8 +1105,8 @@ def test_remesh_many_times():
 def test_remesh_carries_mask_groups_levels():
     e = fresh(3); shape = [(300, 0), (600, 0), (600, 600), (300, 600)]; e.mask_shape(shape); e.group_new(); e.mask_shape(shape); top = snap(e); a = e.layer_add('A'); e.morph_store(); e.set_level(1); n = e.info['faces']; assert e.remesh(100) == 1
     q, p, v = solid(e); m = e.mask_values(); g = e.groups(); c = p[q].mean(1)[:, 0]; i = e.info; assert i['levels'] == 1 and i['layers'] == 0 and i['morph_level'] < 0
-    for x, y in ((m[p[:, 0] > .1], 1), (m[p[:, 0] < -.1], 0), (g[c > .1], 1), (g[c < -.1], 0)): assert (x == y).all()
-    view(e); stroke(e, 'INFLATE', strength=1); e.mask('CLEAR'); g = e.groups(); assert e.remesh(100) == 2; c = solid(e)[1][solid(e)[0]].mean(1)[:, 0]; h = e.groups(); assert (h[c > .1] == 1).all() and (h[c < -.1] == 0).all()
+    for x, y in ((m[p[:, 0] > .1], 1), (m[p[:, 0] < -.1], 0), (g[c > .1], 2), (g[c < -.1], 1)): assert (x == y).all()
+    view(e); stroke(e, 'INFLATE', strength=1); e.mask('CLEAR'); g = e.groups(); assert e.remesh(100) == 2; c = solid(e)[1][solid(e)[0]].mean(1)[:, 0]; h = e.groups(); assert (h[c > .1] == 2).all() and (h[c < -.1] == 1).all()
     f = E.Engine.deserialize(*(lambda b: (e.serialize(b), (b, len(b)))[1])(np.empty(e.serialized_size(), np.uint8))); close(snap(f), snap(e)); f.remesh(100); solid(f)
     e.divide(); view(e); stroke(e, 'CLAY'); e.set_level(0); assert e.info['levels'] == 2
     while e.info['levels'] != 4: assert e.undo()
@@ -1077,6 +1116,106 @@ def test_remesh_carries_mask_groups_levels():
 def test_remesh_refuses():
     e = fresh(2); p = snap(e); view(e); e.hide_shape(RECT); assert fails(e.remesh, 64); e.show_all(); e.stroke_begin('DRAW'); assert fails(e.remesh, 64); e.stroke_end()
     e = fresh(2); e.set_level(1); assert fails(e.remesh, 4096 * 4) or solid(e); f = make(np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], np.float32), [[0, 1, 2, 3]]); assert fails(f.remesh, 64) and f.info['faces'] == 1, 'a flat sheet has no volume'
+
+
+def lens(r, d): return np.pi * (1 + r - d) ** 2 * (d * d + 2 * d * r - 3 * r * r + 2 * d + 6 * r - 3) / (12 * d)  # what two balls share
+
+
+def ball_with(op, r, at, flip=False, scale=1):
+    S, Q = cube_sphere(48); e = make(S, Q[:, ::-1] if flip == 'sculpt' else Q); f = make(S, Q[:, ::-1] if flip is True else Q); m = np.eye(4); m[:3, :3] *= r; m[0, 0] *= scale; m[:3, 3] = at
+    assert e.boolean(f, op, 120, m) == 1; q, p, v = solid(e); return q, p, abs(v) if flip == 'sculpt' else v
+
+
+def test_boolean_volumes(): boolean_volumes(.8, .9)
+def test_boolean_volumes_large_tool(): boolean_volumes(1.5, 1.5)
+def test_boolean_volumes_small_tool(): boolean_volumes(.5, 1.2)
+
+
+def boolean_volumes(*sizes):
+    ball = 4 / 3 * np.pi; go = ball_with
+    for r, d in [sizes]:
+        c = lens(r, d); a = np.array([d, 0, 0]) @ np.linalg.qr(np.random.default_rng(2).normal(size=(3, 3)))[0]
+        for flip in (False, True, 'sculpt'):
+            for op, want in (('UNION', ball * (1 + r ** 3) - c), ('SUBTRACT', ball - c), ('INTERSECT', c)):
+                q, p, v = go(op, r, a, flip); assert abs(v - want) < .012 * ball * max(1, r ** 3), (op, r, flip, v, want); assert parts(q, len(p)) == 1
+                x, y = np.linalg.norm(p, axis=1), np.linalg.norm(p - a, axis=1) / r; assert np.minimum(abs(x - 1), abs(y - 1) * r).max() < .02, 'on one of the two surfaces'
+                if op == 'SUBTRACT': assert y.min() > .97 and x.max() < 1.01
+                if op == 'INTERSECT': assert y.max() < 1.03 and x.max() < 1.01
+
+
+def test_boolean_shapes():
+    S, Q = cube_sphere(48); ball = 4 / 3 * np.pi; C, K = CUBE; go = ball_with
+    assert abs(go('SUBTRACT', .8, [.9, 0, 0], scale=-1)[2] - ball + lens(.8, .9)) < .05, 'mirrored tool'
+    q, p, v = go('SUBTRACT', .5, [0, 0, 0]); assert parts(q, len(p)) == 2 and abs(v - ball * 7 / 8) < .05, 'a hollow'
+    q, p, v = go('UNION', .5, [3, 0, 0]); assert parts(q, len(p)) == 2 and abs(v - ball * 9 / 8) < .05, 'apart'
+    for size in (3, 500):  # a cube with one side through the middle, far out of the grid
+        e = make(S, Q); m = np.eye(4); m[:3, :3] *= size; m[2, 3] = size; assert e.boolean(make(C, K), 'SUBTRACT', 100, m) == 1; q, p, v = solid(e); assert abs(v - ball / 2) < .03 and p[:, 2].max() < 1e-5
+        e = make(S, Q); m[2, 3] = -size; e.boolean(make(C, K), 'INTERSECT', 100, m); q, p, v = solid(e); assert abs(v - ball / 2) < .03 and p[:, 2].max() < 1e-5
+    e = make(C, K); m = np.diag([.5, .5, 2, 1]); e.boolean(make(C, K), 'SUBTRACT', 80, m); q, p, v = solid(e); assert parts(q, len(p)) == 1 and abs(v - 6) < .03, 'a square hole'
+    c = S[Q].mean(1); f = make(S, Q[c[:, 2] < .8]); e = make(S, Q); m = np.eye(4); m[0, 3] = 1; e.boolean(f, 'SUBTRACT', 80, m); solid(e); assert abs(solid(e)[2] - ball + lens(.9999, 1)) < .15, 'an open tool is closed first'
+
+
+def test_boolean_again():
+    S, Q = cube_sphere(24); f = make(S, Q); e = fresh(4); assert e.remesh(100) == 1; a = snap(e); m = np.diag([.3, .3, .3, 1.]); m[0, 3] = 1; n = e.info['undo']
+    assert e.boolean(f, 'SUBTRACT', 100, m) == 2 and e.info['undo'] == n + 1; q, p, v = solid(e); b = snap(e); old = {tuple(x) for x in a.tolist()}
+    far = np.linalg.norm(b - [1, 0, 0], axis=1) > .4; assert far.sum() > 1000 and all(tuple(x) in old for x in b[far].tolist()), 'points far from the tool stay exactly'
+    assert e.undo() and (snap(e) == a).all() and e.redo() and (snap(e) == b).all(); assert e.remesh(100) == 0; view(e); stroke(e, 'DRAW', size=40); assert e.remesh(100) == 2; solid(e)
+    r = np.random.default_rng(9); e = fresh(4); e.remesh(64)
+    for k in range(40):  # carve and add at random, as a sculptor would
+        m = np.eye(4); m[:3, :3] = np.linalg.qr(r.normal(size=(3, 3)))[0] * r.uniform(.05, .5, 3); d = r.normal(size=3); m[:3, 3] = d / np.linalg.norm(d); before = solid(e)[2]; op = ('UNION', 'SUBTRACT')[k % 2]
+        try: assert e.boolean(make(*CUBE) if k % 3 else f, op, 64, m) == 2
+        except E.EngineError as x: assert 'overlap' in str(x); continue
+        now = solid(e)[2]; assert (now > before - .02) if op == 'UNION' else (now < before + .02)
+    m = np.eye(4); m[0, 3] = 1; before = solid(e)[2]; assert e.boolean(f, 'INTERSECT', 64, m) == 2; q, p, v = solid(e); assert 0 < v < before and np.linalg.norm(p - [1, 0, 0], axis=1).max() < 1.05
+
+
+def test_boolean_carries_and_refuses():
+    S, Q = cube_sphere(24); f = make(S, Q); m = np.diag([.5, .5, .5, 1.]); m[0, 3] = 1
+    e = fresh(3); shape = [(300, 0), (600, 0), (600, 600), (300, 600)]; e.mask_shape(shape); e.group_new(); e.mask_shape(shape); e.layer_add('A'); assert e.boolean(f, 'SUBTRACT', 100, m, maps=True) == 1
+    q, p, v = solid(e); g = e.groups(); c = p[q].mean(1); d = np.linalg.norm(c - [1, 0, 0], axis=1); assert e.info['levels'] == 1 and set(np.unique(g)) == {1, 2, 3} and (g[d < .505] == 3).mean() > .95 and (g[d > .54] < 3).all()
+    k = e.mask_values(); y = np.linalg.norm(p - [1, 0, 0], axis=1); assert (k[(y > .54) & (p[:, 0] > .1)] == 1).all() and (k[p[:, 0] < -.1] == 0).all()
+    e = fresh(3); p = snap(e); view(e); i = e.info; far = np.eye(4); far[0, 3] = 5; huge = np.diag([1e7, 1e7, 1e7, 1]); flat = make(np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], np.float32), [[0, 1, 2, 3]])
+    for x in ((f, 'SUBTRACT', 64, far), (f, 'INTERSECT', 64, far), (f, 'SUBTRACT', 64, np.diag([3, 3, 3, 1.])), (f, 'UNION', 64, huge), (f, 'SUBTRACT', 64, huge), (flat, 'SUBTRACT', 64), (f, 'SUBTRACT', 64, np.zeros((4, 4))), (f, 'UNION', 64, np.full((4, 4), np.nan)), (e, 'UNION', 64)):
+        assert fails(e.boolean, *x), x[1:]; assert (snap(e) == p).all() and e.info['undo'] == i['undo'] and e.info['level'] == i['level']
+
+
+def test_wire_lines():
+    """Every level of the wireframe is the edges of that coarser level, each drawn once."""
+    co, q = cube_sphere(5); e = make(co, q)
+    for _ in range(4): e.divide()
+    def globals_():  # chunk vertices -> positions, which are unique
+        n = e.chunk_sizes(); off = np.concatenate([[0], np.cumsum(n)]).astype(np.int64); a = np.empty((off[-1], 4), np.float32)
+        e.update_draw(len(n)); e.fill_verts(np.arange(len(n), dtype=np.int32), off[:-1].copy(), a)
+        _, inv = np.unique(a[:, :3], axis=0, return_inverse=True); return off, inv.reshape(-1)
+    off, ids = globals_(); chunks = len(off) - 1; base = len(q) * 2  # edges of a closed quad mesh
+    def pairs(level, part):
+        r = [np.sort(ids[off[c] + p[part]], 1) for c in range(chunks) for p in [e.wire_lines(c, level)]]
+        return np.concatenate(r)
+    for k in range(5):
+        piece = 1 << max(0, k - 1); total = np.concatenate([pairs(k, i) for i in range(5 - k)]); assert len(np.unique(total, axis=0)) == len(total), 'a line is drawn twice'
+        for i in range(5 - k):  # lines of level l are 2^l edges long and drawn in pieces
+            l = 4 - i; n = lambda l: base * 4 ** (4 - l) * 2 ** l if l < 5 else 0
+            assert len(pairs(k, i)) == (n(l) - n(l + 1)) // piece, (k, l)
+    for d in (300, 600, 2400):  # more pixels: finer level
+        c, k, w = e.wire(MVP, (0, 0, 1, 0), d, d, chunks); gap = w * 2.0 ** k; assert len(c) and (gap > 4).all() and ((gap <= 8) | (k == 0)).all()
+    # A matrix stored in columns, as Blender's are, means the same.
+    P = np.array([[1.4, 0, 0, 0], [0, 0, 2.3, 0], [0, 1, 0, 3.9], [0, 1, 0, 4]]); cam = (0, -4, 0, 1)
+    for f in (e.wire, e.visible):
+        x, y = (f(m, cam, 600, 600, chunks) for m in (P, np.asfortranarray(P))); assert len(x[0]) and all((i == j).all() for i, j in zip(x, y))
+    assert len(e.wire(MVP, (0, 0, 1, 0), 20, 20, chunks)[0]) == 0, 'too small for lines'
+    # Hidden faces take their lines with them, and the border keeps its own.
+    e.set_view(MVP, 600, 600); assert e.hide_shape([(150, 150), (420, 150), (420, 420), (150, 420)], keep=False); _, state = e.hide_state(chunks)
+    see = [c for c in range(chunks) if state[c] < 2]; assert (state == 1).any()
+    key = lambda x: set(map(tuple, np.sort(x, 1).tolist())); lines = np.concatenate([ids[off[c] + np.concatenate(e.wire_lines(c, 0))] for c in see])
+    tris = np.concatenate([ids[off[c] + e.visible_tris(c)] for c in see]); edges = key(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]))
+    assert len(key(lines)) == len(lines) == len(edges) - len(tris) // 2 and key(lines) <= edges  # all but the diagonals
+
+
+def test_wire_lines_of_other_faces():
+    """Triangles, ngons and open borders: all edges, once."""
+    co = np.array([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (2, 0, 0), (2, 1, 0), (1.5, 2, 0)], np.float32)
+    faces = [(0, 1, 2, 3), (1, 4, 2), (4, 5, 6, 2)]; e = make(co, faces); a, = e.wire_lines(0, 0)
+    assert len(a) == len({frozenset((f[i], f[i - 1])) for f in faces for i in range(len(f))}) == 9
 
 
 def main():

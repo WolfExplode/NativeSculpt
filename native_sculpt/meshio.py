@@ -59,6 +59,28 @@ def write_positions(eng, me):
     tag_positions(me)
 
 
+FACE_SETS = '.sculpt_face_set'
+
+
+def face_sets(me):
+    """Address of Blender's face sets, or None."""
+    a = me.attributes.get(FACE_SETS)
+    return address(a.data) if a and a.domain == 'FACE' and a.data_type == 'INT' and len(a.data) else None
+
+
+def write_face_sets(eng, me):
+    """Polygroups become the face sets of the mesh. Without any it gets none, as Blender itself leaves it."""
+    a = me.attributes.get(FACE_SETS)
+    grouped = eng.info['grouped']
+    if a and not (grouped and face_sets(me)):
+        me.attributes.remove(a)
+        a = None
+    if grouped:
+        if a is None:
+            me.attributes.new(FACE_SETS, 'INT', 'FACE')
+        eng.get_face_sets(face_sets(me))
+
+
 def write_base_topology(eng, me):
     nv, nf, nc = eng.base_sizes()
     cv, off = eng.base_topology()

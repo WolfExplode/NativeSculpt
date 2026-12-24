@@ -1,0 +1,7 @@
+# This is an Asset Catalog Definition file for Blender.
+#
+# The catalog is Blender's own, so that these brushes appear next to Smooth and Flatten.
+
+VERSION 1
+
+650ad315-0880-451e-8f49-7339af60808a:Brushes/Mesh Sculpt/General/Contrast:Brushes-Mesh Sculpt-General-Contrast

@@ -6,7 +6,7 @@ own takes 23-28 ms. At 100M vertices a typical sculpting frame takes about 5 ms 
 and an RTX 3090 ([BENCHMARKS.md](BENCHMARKS.md)).
 
 It has ZBrush-style subdivision levels, morph targets, sculpt layers, masks, polygroups, hiding, trimming, DynaMesh and shortcuts,
-and the controls of the BBrush add-on. What comes next is in [ROADMAP.md](ROADMAP.md). It is new and has only
+and the workflow of the BBrush add-on, which it replaces. What comes next is in [ROADMAP.md](ROADMAP.md). It is new and has only
 been tested by scripts, so keep backups of important files.
 
 ## Install
@@ -19,64 +19,125 @@ Needs a CPU with AVX2.
 
 ## Use
 
-Select a mesh, press **N**, open the **NativeSculpt** tab and press **Start Sculpting**. Press
-**Finish** when done. While a session runs the original object is hidden and the engine draws it.
+Select a mesh and enter **Sculpt Mode** as usual. NativeSculpt takes over by itself; its button in the header switches between
+it and Blender's own sculpting. Leave with Tab, Ctrl+Tab or the mode menu. There is nothing to start or finish.
+
+Everything is where Blender's Sculpt Mode has it, and is Blender's own unless noted:
+
+| Place | What is there |
+|---|---|
+| Brush shelf, tool header, right click | Blender's brushes with their size, strength, direction, pen pressure, spacing, falloff (also custom curves) and Stabilize Stroke. An **Alpha** for all brushes is in the Texture popover, because Blender's own brushes cannot take a texture from your file |
+| Toolbar | Box, Lasso and Line for **Mask**, **Hide** and **Trim**. Added: **Ellipse Hide**, **Line Slice** |
+| Header menus | **Sculpt**, **Mask** and **Face Sets** list what NativeSculpt does |
+| Tool header, right, and the sidebar (N) | Mirror X, Y and Z. **Remesh** is DynaMesh with booleans. Added: Held Keys, Subdivision, Layers, Morph Target |
+| Viewport Overlays | **Wireframe** and its opacity, drawn by NativeSculpt while sculpting (see below) |
+| Sculpt Mode Overlays | Face set colors (these are the polygroups) and their opacity, silhouette |
+
+The sculpt has the color and the lights of Solid shading.
+
+**Undo** is Blender's: strokes, moved objects and everything else are undone in the order they were made, also after leaving Sculpt
+Mode. The number of steps is **Preferences > System > Undo Steps** (32 unless you raise it). Sculpts using more than 4 GB of memory
+are let go when you leave the mode; undoing back into such a session shows the sculpt as it was last written.
+
+**Brushes** NativeSculpt has: Draw, Draw Sharp, Clay, Clay Strips, Clay Thumb, Layer, Inflate, Blob, Crease, Smooth, Flatten, Fill,
+Scrape, Plateau, Trim, Pinch, Grab, Snake Hook and Mask. The shelf also gets the add-on's own **Morph** brush, next to Smooth and Flatten. Some are close
+relatives rather than copies: Clay Thumb works like Clay, Blob like Inflate, and settings such as Auto-Smooth, Hardness and Normal Radius
+have no effect. For the others (Cloth, Pose, Paint, ...) a message says so; turn off NativeSculpt in the header to use them.
+
+**Held keys:** while Shift, or the key that masks, is held, the tool header shows the brush it picks, with the size and strength it will
+use. During the stroke that is Blender's active brush, so the shelf and the toolbar show it too, and its own falloff, spacing, pen
+pressure and texture apply. Afterwards the chosen brush is back. With the BBrush and ZBrush shortcuts, Ctrl+Shift shows the hide or cut tool.
+With the BBrush shortcuts that brush is Blender's active one as soon as the key is held: the shelf, the cursor and the header show it, and
+it has Blender's own size and strength for it. A brush picked in the shelf with Shift held is the Shift brush from then on.
+
+### Shortcuts
+
+Choose them in the add-on preferences. **BBrush** (the default) keeps your own keys of Sculpt Mode, whatever your keymap has, and
+adds those of the BBrush add-on:
 
 | Input | Action |
 |---|---|
-| Left drag | Sculpt. On empty space: rotate the view |
-| Shift + drag | The Shift brush: Smooth, unless you choose another |
-| Alt + drag | Invert the brush |
+| Drag, Alt, Shift, Ctrl, Ctrl+Alt | Sculpt, invert, smooth (or another Shift brush), paint mask, erase mask |
+| Ctrl or Ctrl+Shift held | The toolbar shows the mask tools, or the hide and trim tools. The one you click is remembered |
+| Ctrl + drag, click beside the sculpt | Mask with a shape, or clear the mask when it misses; invert the mask |
+| Ctrl + click on the sculpt, with Alt | Blur, sharpen mask |
+| Ctrl+Shift + drag | The chosen hide or trim tool. Trim Box and Lasso cut the inside away |
+| Ctrl+Shift + click on the sculpt, beside it | Isolate or hide the polygroup; show everything |
+| Ctrl+W | New face set from the mask, which is cleared, or from what is visible |
+| Ctrl + plus / minus | Grow / shrink the polygroup under the pointer; beside the sculpt, the mask |
+| Shift + wheel, Ctrl + wheel | Blender's size of the Shift brush, of the mask brush. One for all brushes when Size is unified |
+| Right click | Brush menu. Shift + right button is left to other add-ons |
+| Click on another object | Go on with that one |
+
+**Blender** has those of Blender's Sculpt Mode as it comes:
+
+| Input | Action |
+|---|---|
+| Drag, Ctrl, Shift, Alt | Sculpt, invert, smooth (or another Shift brush, see Held Keys), mask. Ctrl+Alt unmasks |
+| V, G, C, S, P, I, K, Shift+C, Shift+T, M | Blender's brushes. F, Shift+F, `[`, `]`: size and strength |
+| B, Ctrl+Shift + right drag, Ctrl + right drag | Box mask, lasso mask, lasso unmask |
+| A, Alt+W, Alt+M, Ctrl+I | Mask menu, face set menu, clear mask, invert mask |
+| H, Shift+H, Alt+H | Hide the face set or part under the pointer, show only that one, show all |
+| Ctrl+1 to 5, Alt+1, Alt+2 | Subdivision level, lower, higher |
+| Ctrl+R, R | Remesh, its resolution |
+| Ctrl+W | New face set from the mask, or without a mask from what is visible |
+| Ctrl+Alt+W | Shrink the face set under the pointer |
+| Alt+Q | Go on with the object under the pointer |
+| Ctrl with a tool of the toolbar | Unmask, keep instead of hide or cut |
+
+**ZBrush** changes these of Blender's:
+
+| Input | Action |
+|---|---|
+| Drag on empty space | Rotate the view |
+| Alt + drag | Invert the brush, or the tool of the toolbar |
 | Ctrl + drag, Ctrl+Alt + drag | Paint mask, erase mask |
 | Ctrl + drag from empty space | Mask with a rectangle (Alt: unmask). Clears the mask when it misses the sculpt, or remeshes when DynaMesh is on and there is no mask |
 | Ctrl + click on empty space | Invert mask |
 | Ctrl + click on the sculpt, with Alt | Blur, sharpen mask |
-| Ctrl+W | New polygroup from the mask, or without a mask from what is visible |
 | Ctrl + plus / minus | Grow / shrink mask |
 | Ctrl+Shift + drag | The chosen hide or cut tool (see below). Alt reverses it, Space moves the shape, Esc cancels |
 | Ctrl+Shift + drag / click on empty space | Invert what is hidden / show everything |
 | Ctrl+Shift + click on the sculpt | Isolate that polygroup, or hide it when something is hidden already |
 | Ctrl+Shift+A, Ctrl+Shift+I | Show everything, invert what is hidden |
-| D, Shift+D | Higher, lower subdivision level |
-| Ctrl+D | Divide (add a level) |
-| S or F | Brush size: move, then click |
-| U or Shift+F | Strength: move, then click |
-| Shift + wheel | Size of the Shift brush |
-| Ctrl + wheel, Ctrl + right drag | Size of the mask brush |
+| Ctrl+Shift + numpad plus, minus, * | Union, subtract, intersect with the selected objects. Without Shift too while an object is selected |
+| Ctrl+Shift+B | Boolean menu |
+| D, Shift+D, Ctrl+D | Higher level, lower level, divide |
+| S, U | Brush size, strength |
+| Shift + wheel; Ctrl + wheel, Ctrl + right drag | Size of the Shift brush; of the mask brush |
 | X | X symmetry on or off |
-| Ctrl+I | Invert mask |
-| 1 to 9, 0 | Clay, Draw, Move, Inflate, Crease, Smooth, Mask, Morph, Clay Buildup, Trim Dynamic |
-| Shift + number, Shift + click on a brush | Choose the Shift brush |
-| Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y | Undo, redo sculpt steps |
-| Esc or right click during a stroke | Cancel the stroke |
-| Tab | Finish and enter Edit Mode |
+| 1 to 9, 0 | Clay, Draw, Grab, Inflate, Crease Sharp, Smooth, Mask, Morph, Clay Strips, Scrape. With Shift: choose the Shift brush |
 
 **Layers:** `+` adds a layer and records into it. The dot switches recording, the slider sets the
 strength, the eye hides the layer. The bottom button merges a layer down, or into the base sculpt.
 
-**Brushes:** besides the usual ones there are **Clay Buildup**, **Flatten** (hPolish), **Trim Dynamic**, **Pinch**,
-**Snake Hook** and **Layer**, which raises by one even height per stroke.
+**Mask:** with the BBrush and ZBrush shortcuts, the shapes under Held Keys make Ctrl+drag draw that shape on the sculpt too. Shapes mask all the way through.
+The **Mask** menu also turns the mask into a **vertex group**, adds it to one, or takes the mask from one. With subdivision
+levels, Blender's vertex groups belong to level 1, so they are only as fine as that level.
 
-- **Alpha** shapes Draw, Clay, Clay Buildup, Inflate and Layer with a gray image. White is full strength.
-- **Lazy Mouse** pulls the brush on a string of that length, for steady lines. Move and Snake Hook ignore it.
-- **Shift Size** and **Mask Size** at 0 follow the brush size.
-
-**Mask:** **Rect** and **Lasso** in the Mask panel make Ctrl+drag draw that shape on the sculpt too. Shapes mask all the way through.
-
-**Polygroups:** **Group** does the same as Ctrl+W, **Auto Groups** gives every connected part its own. They follow
-subdivision levels and cuts, and are saved in the file. While only one group is visible, Ctrl+Shift+click uses
+**Polygroups:** **Face Set from Masked or Visible** does the same as Ctrl+W, **Face Sets from Loose Parts** gives every connected part its own. They
+are Blender's face sets: those a mesh already has are taken over, and what you make here is in the mesh afterwards, also for Blender's
+own tools. As in Blender, faces in no other set have number 1 and stay white, a new set gets the next number, and Ctrl+W with
+everything visible and no mask puts all faces back into one set. They follow subdivision levels and cuts. While only one group is visible, Ctrl+Shift+click uses
 connected parts instead.
 
-**Silhouette** shows the outline of the sculpt in a corner of the view.
+**Wireframe** (Viewport Overlays) draws only as many lines as fit on the screen, so it stays fast on dense sculpts. From far away
+you see the edges of a lower subdivision level; those of the higher ones fade in as you come closer. Sculpts without levels, such as
+after a remesh, have only their own edges, which appear once you are close enough. The angle threshold (the number on the Wireframe
+slider) has no effect. Outside Sculpt Mode Blender draws its own wireframe, with every edge.
 
-**Hide and cut:** pick what Ctrl+Shift+drag does in the **Hide and Cut** panel or the tool header.
+**Silhouette** (Sculpt Mode Overlays) shows the outline of the sculpt in a corner of the view. Drag it to move it, or drag
+its corner towards the middle of the view to resize it. Choosing a corner puts it back.
 
-- **Select Rect / Select Lasso** show only what the shape touches (green). With **Alt** they hide what is inside (red).
+**Hide and cut:** use the tools of the toolbar, or with the BBrush and ZBrush shortcuts pick what Ctrl+Shift+drag does under **Held Keys**.
+Ctrl+Shift works as in ZBrush, so a box or lasso keeps the inside there:
+
+- **Isolate Box / Isolate Lasso** show only what the shape touches (green). With **Alt** they hide what is inside (red).
   Hidden parts cannot be sculpted, masked or picked. Hiding works on every subdivision level and can be undone.
-- **Trim Curve** cuts off the red side of a line; **Alt** changes the side. **Trim Rect / Trim Lasso** keep the inside,
+- **Trim Line** cuts off the red side of a line; **Alt** changes the side. **Trim Box / Trim Lasso** keep the inside,
   with **Alt** they cut it away. Cuts go all the way through and are closed with faces as dense as the mesh.
-- **Slice Curve** cuts the sculpt into two closed parts. Ctrl+Shift+click then isolates one of them.
-- **Del Hidden** deletes the hidden parts and leaves the border open.
+- **Slice Line** cuts the sculpt into two closed parts. Ctrl+Shift+click then isolates one of them.
+- **Delete Hidden** (Sculpt menu) deletes the hidden parts and leaves the border open.
 - Cutting needs a sculpt without subdivision levels, as in ZBrush. **Keep Highest Level Only** gets you there, and undo
   brings the levels back. Layers, mask, morph target, UVs and materials are kept; the new faces have no UVs.
 - With **X Symmetry**, hiding also uses the mirrored shape. Trimming cuts the half you draw on and mirrors that cut.
@@ -84,18 +145,18 @@ connected parts instead.
 **Levels:** changes on a low level keep the detail of the higher ones. Levels are the engine's own;
 Blender's Multires modifier is not used.
 
-- **Divide** adds a level. With **Smt** on, the surface is smoothed and the lower levels move onto it,
-  as in ZBrush. With Smt off the shape does not change.
-- **SDiv** and the arrows change the level.
-- **Del Lower / Del Higher** remove the levels below or above the current one.
-- **Reconstruct Subdiv** finds the coarser mesh that the lowest level was divided from and adds it as
+- **Divide** adds a level. With **Smooth** on, the surface is smoothed and the lower levels move onto it,
+  as in ZBrush. With Smooth off the shape does not change.
+- **Level** and the arrows change the level.
+- **Delete Lower / Delete Higher** remove the levels below or above the current one.
+- **Reconstruct Lower Level** finds the coarser mesh that the lowest level was divided from and adds it as
   level 1. Press it again for more levels. Use it on imported meshes, or after applying a Multires modifier.
-- **Cage** recalculates a lower level so that dividing it leads back to the level above. It brings back the
+- **Recalculate Cage** recalculates a lower level so that dividing it leads back to the level above. It brings back the
   original base mesh when nothing was sculpted. After heavy sculpting the cage can get uneven.
 
-**DynaMesh:** rebuilds the sculpt from even quads, for building up a shape without caring about its faces.
+**DynaMesh** (the Remesh panel): rebuilds the sculpt from even quads, for building up a shape without caring about its faces.
 
-- **Resolution** is the number of faces along the longest side. The **DynaMesh** button remeshes, and turns on
+- **Resolution** is the number of faces along the longest side. The **Remesh** button remeshes. With the ZBrush shortcuts it turns on
   **Remesh with Ctrl+Drag**: from then on Ctrl+drag beside the sculpt remeshes it, as in ZBrush. With a mask, the first
   drag clears the mask. With subdivision levels, Ctrl+drag only clears the mask.
 - Parts that overlap become one, and holes are closed.
@@ -104,10 +165,16 @@ Blender's Multires modifier is not used.
 - Subdivision levels, layers and the morph target become part of the new mesh; undo brings them back. Mask, polygroups,
   materials, vertex groups and point colors are carried over, UVs are not. Sculpts with subdivision levels keep only
   mask, polygroups and materials.
+- **Union, Subtract and Intersect** combine the sculpt with other objects, for building a shape with booleans. Place them in
+  Object Mode, then pick one in the Remesh panel or select them in the Outliner. Modifiers count, and an object may be larger
+  than the sculpt. Objects are not changed, only hidden afterwards (**Hide Object After**). Intersect takes one at a time.
+- Bool Tool's Slice has no counterpart here, and there are no live booleans: Ctrl and Ctrl+Shift both apply at once.
+- Booleans use the same Resolution and remesh the sculpt, with the same rules: at the same resolution, points away from
+  the object stay exactly where they are. New faces get the first material, and a polygroup of their own if the
+  sculpt has polygroups.
 
 **Dense sculpts:** set **Blender Level** (Subdivision panel) to a lower level from about 40M vertices up. Blender's
-mesh then stops at that level, while the full sculpt is stored in the .blend file and opens again with **Start
-Sculpting**. Without it Blender keeps and draws its own copy of the whole mesh, which at 100M vertices can use up
+mesh then stops at that level, while the full sculpt is stored in the .blend file and opens again in Sculpt Mode. Without it Blender keeps and draws its own copy of the whole mesh, which at 100M vertices can use up
 64 GB. Renders, exports and other modes see the level that was written; 0 writes the sculpted level.
 
 | Vertices | Engine memory | Peak in the benchmark |
@@ -117,16 +184,23 @@ Sculpting**. Without it Blender keeps and draws its own copy of the whole mesh, 
 
 **Morph target:** one stored shape per object, tied to the level it was stored on.
 
-- **StoreMT**, **Switch** and **DelMT** store, exchange and delete it.
-- The **Morph brush** paints the stored shape back, down to the exact points. **Alt** pushes away from it.
+- **Store**, **Switch** and **Delete** store, exchange and delete it.
+- The **Morph brush** in the brush shelf paints the stored shape back, down to the exact points. With **Ctrl** (**Alt** with the
+  ZBrush shortcuts) it pushes away from it. It comes from an asset library named NativeSculpt, which the add-on adds to
+  Preferences > File Paths and turns off together with itself.
   It respects masks, symmetry, pressure and the recorded layer.
 - The **Morph** slider blends the whole surface: 100 is the target, negative values exaggerate.
-- **CreateDiff Mesh** makes a closed mesh of everything that changed, as a new object hidden in the Outliner.
+- **Create Difference Mesh** makes a closed mesh of everything that changed, as a new object hidden in the Outliner.
 
 ## Your data
 
-- The sculpt is written into the object's mesh when you finish, when you save, and every 3 minutes
-  while you pause (add-on preferences). Levels, layers and masks are stored in the .blend file.
+- While you sculpt, the object holds a tiny stand-in for its mesh, so that Blender does not have to handle the dense one. The sculpt
+  is written into the real mesh when you leave Sculpt Mode, save, render or open an export dialog, and every 3 minutes while you
+  pause (add-on preferences). Levels, layers and masks are stored in the .blend file.
+- Scripts that read or export the mesh during a session see the stand-in: leave Sculpt Mode first. The same goes for the vertex group
+  and UV lists in the Properties editor, which are empty meanwhile. Materials and mirror settings can be changed at any time.
+- An autosave made while sculpting repairs itself when it is opened with NativeSculpt enabled. Without the add-on the object looks
+  empty there, but its mesh is still in the file.
 - After a crash you can lose what was sculpted since the last write.
 - If the object is deleted during a session, undo the deletion or use **Recover Sculpt**.
 - If the mesh topology is changed outside a session, the old levels and layers no longer fit. They
@@ -134,37 +208,46 @@ Sculpting**. Without it Blender keeps and draws its own copy of the whole mesh, 
 
 ## Known problems
 
+- Blender's brush shelf takes 4 to 6 ms of every redraw, with or without NativeSculpt. Hide it for the highest frame rates.
+- Matcaps are not used: the sculpt keeps the lights of Studio lighting.
 - **Vulkan:** occasional 50-130 ms hitches while sculpting.
 - Above about 40M vertices, changes to the whole surface stay slow: at 100M, the strength of a layer that covers
   everything takes 0.4 s, and the first level change after such an edit 2.3 s. After local edits these are fast.
 - At 100M the display can stall for about 0.2 s a few times in the first second after a level is first shown, while
   the graphics driver takes in the hidden parts.
-- Del Lower writes the whole level to Blender once, whatever the Blender Level.
+- Delete Lower writes the whole level to Blender once, whatever the Blender Level.
 - Dividing stops at about 268M faces.
-- Dense meshes imported without subdivision levels draw slower when far away. Reconstruct Subdiv fixes that
+- Dense meshes imported without subdivision levels draw slower when far away. Reconstruct Lower Level fixes that
   where it applies.
 - Meshes with shape keys, or with a Multires modifier, are refused. Apply the modifier first.
+- Booleans have no live preview, and their edges are only as sharp as the DynaMesh resolution allows. New faces have no
+  vertex colors (black) or vertex groups. Unapplied Boolean modifiers on the sculpted object itself do nothing during
+  a session: apply them before.
+- From BBrush, polyline shapes and Line Project are missing.
 - What is hidden is not saved: a sculpt opens with everything visible.
-- DynaMesh has no subtracting, Groups, Polish or Blur yet. Parts thinner than one face of the chosen resolution get
+- DynaMesh has no Groups, Polish or Blur yet. Parts thinner than one face of the chosen resolution get
   holes or disappear, and floating bits of a few faces are removed. Where the surface runs through itself in a
   tight fold, a few faces can end up turned over.
 - After a cut the shading is smoothed over the sharp edge, along one row of faces.
 - After a cut at 41M vertices, the next write to Blender takes about 7 s once.
 - Cuts through the open border of a mesh stay open there.
 - Polygroup colors need the OpenGL backend. A closed cut gets the polygroup of one of its edges.
-- Polygroups are not turned into Blender's face sets.
+- Face sets have Blender's palette, but usually not the same color for the same set: Blender picks a random start for each mesh and
+  does not tell add-ons which. Face set numbers above 65535 are replaced by lower ones.
+- The Draw Face Sets brush, Edit Face Set other than grow and shrink, and face sets from materials, UV seams and so on need Blender's
+  own sculpting: turn NativeSculpt off in the header for them.
 - Not included from ZBrush: ZRemesher, painting, several sculpts at once, curves with several points, Project Morph and MorphDist, smooth UVs (Suv), Freeze Subdivision Levels, and
   dividing only the unmasked part. Divide always adds a level to the whole mesh.
-- UVs of divided levels are interpolated from level 1. After Reconstruct Subdiv, UVs that did not follow the
+- UVs of divided levels are interpolated from level 1. After Reconstruct Lower Level, UVs that did not follow the
   coarser mesh evenly shift slightly.
-- Hiding a layer that was sculpted on several levels can differ slightly after Del Lower or Reconstruct.
+- Hiding a layer that was sculpted on several levels can differ slightly after Delete Lower or Reconstruct.
 - Vertex groups, vertex colors and sharp edges stay on level 1 and are missing on higher levels. UVs
   and materials are carried over.
-- During a session the sculpt is shown with the add-on's own shading: no materials, textures,
-  modifiers, shadows or anti-aliasing.
+- During a session the sculpt is shown as in Solid shading in every shading mode: no textures, modifiers, shadows, cavity or
+  anti-aliasing.
 - Pen pressure is tested in the engine only, not with a real tablet.
 - On objects with uneven scale the brush is stretched with the object.
-- Sculpts with polygroups cannot restore their levels in versions before 0.6.
+- Sculpts with polygroups cannot restore their levels in versions before 0.8.
 - Files saved with 0.2 cannot restore their levels in 0.1. Files from 0.1 open in 0.2 and later.
 
 ## Development
@@ -173,6 +256,7 @@ Sculpting**. Without it Blender keeps and draws its own copy of the whole mesh, 
 - `python tests/test_engine.py`: engine tests (numpy)
 - `sh scripts/blender.sh tests/test_blender.py`: safety and control tests in a real window. Set `NS_OUT` and
   `NS_PROFILE` to different folders to run several parts at once, with `-- part=1/3` and so on
+- `sh scripts/blender.sh tests/bench_mode.py -- levels=6`: times entering, undoing and leaving at 41M vertices
 - `sh scripts/blender.sh tests/bench_cut.py`: times hiding and cutting
 - `python tests/bench_tools.py 64 6`: times masking and polygroups at 100M vertices
 - `sh scripts/verify_release.sh`: clean build, package, install in an empty profile, run everything

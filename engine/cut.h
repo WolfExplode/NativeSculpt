@@ -763,11 +763,11 @@ struct Cutter {
       t->grp = std::make_shared<Groups>();
       t->grp->F.alloc(nf);
       int64_t second = parts.size() > 1 ? at[1][0].f : nf;
-      int top = parts.size() > 1 ? Session::topGroup(og) + 1 : 0;
+      int top = parts.size() > 1 ? Session::topGroup(og) : 0;
       pblocks(nf, 65536, [&](int64_t a, int64_t b) {
         for (int64_t f = a; f < b; f++) {
           int g = og[from[f] >= 0 ? from[f] : -2 - from[f]];
-          t->grp->F[f] = (uint16_t)(f < second ? g : (g + top) % 65536);
+          t->grp->F[f] = (uint16_t)(f < second ? g : (g + top - 1) % 65535 + 1);
         }
       });
     }

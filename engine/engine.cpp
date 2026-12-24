@@ -15,7 +15,7 @@ static bool g_whole = false;  // tests: recalculate whole levels, never only wha
 
 enum BrushType { B_DRAW, B_CLAY, B_SMOOTH, B_MOVE, B_INFLATE, B_CREASE, B_MASK, B_MORPH,
                  B_BUILDUP, B_FLATTEN, B_TRIM, B_PINCH, B_HOOK, B_LAYER, B_COUNT };
-enum Falloff { F_SMOOTH, F_SPHERE, F_SHARP, F_LINEAR };
+enum Falloff { F_SMOOTH, F_SPHERE, F_SHARP, F_LINEAR, F_TABLE };
 
 using ChunkData = std::vector<Buf<V3>>;  // per chunk, empty when untouched
 
@@ -68,8 +68,8 @@ struct Hide {
   int level = 0;
   Buf<uint8_t> F;
 };
-// Polygroups: a number per face of one level. Finer levels inherit it, coarser ones take that of
-// their first part. 0: in no group. Never changed once made.
+// Polygroups, numbered like Blender's face sets: a number per face of one level. Finer levels inherit it, coarser
+// ones take that of their first part. Faces in no other group have 1, Blender's white default. Never changed once made.
 struct Groups {
   int level = 0;
   Buf<uint16_t> F;
@@ -105,6 +105,7 @@ struct Undo {
   std::shared_ptr<LayerData> ld;
   LayerState ls;
   int tag = 0;
+  int64_t id = 0;  // names the state after this step, for Blender's undo history
   // LAYERS records that leave the surface unchanged (merges). `ld` is data moved into the base
   // detail; `baked` tells whether it currently is.
   bool pure = false, baked = false;
@@ -135,7 +136,7 @@ struct BrushParams {
   int type;
   int falloff;
   int invert;
-  int symX;
+  int sym;         // mirrored along: 1 X, 2 Y, 4 Z
   float size;      // radius, pixels
   float strength;  // 0..1
   float spacing;   // fraction of the diameter
@@ -173,6 +174,8 @@ struct Session : Stack {
   int nextUid = 1, nextStack = 2;
   std::deque<Undo> undo, redo;
   size_t undoLimit = (size_t)2 << 30;
+  int64_t serial = 0, floor = 0;  // last id given out; state before the oldest step still known
+  int64_t state() const { return undo.empty() ? floor : undo.back().id; }
   uint64_t version = 1;  // bumped on each change
 
   // stroke state
@@ -557,7 +560,13 @@ struct Session : Stack {
     cur = l;
   }
   void interpMask(int l) {
-    Level &A = *lv[l - 1], &B = *lv[l];
+    interpValues(l, lv[l - 1]->M.p, lv[l]->M.p);
+    lv[l]->redrawAll();
+    if (l + 1 < nl()) lv[l + 1]->maskStale = true;
+  }
+  // Values per vertex of level l, from those of the level below.
+  void interpValues(int l, const float *from, float *to) const {
+    const Level &A = *lv[l - 1], &B = *lv[l];
     pblocks(B.nv, 32768, [&](int64_t a, int64_t b) {
       for (int64_t v = a; v < b; v++) {
         uint32_t s = B.src[v];
@@ -565,15 +574,13 @@ struct Session : Stack {
         float m = 0;
         if (s >> 30 == 2) {
           int x = A.fbeg(i), n = A.fend(i) - x;
-          for (int j = 0; j < n; j++) m += A.M[A.fv[x + j]];
+          for (int j = 0; j < n; j++) m += from[A.fv[x + j]];
           m /= n;
-        } else if (s >> 30 == 1) m = 0.5f * (A.M[A.e[i].v0] + A.M[A.e[i].v1]);
-        else m = A.M[i];
-        B.M[v] = m;
+        } else if (s >> 30 == 1) m = 0.5f * (from[A.e[i].v0] + from[A.e[i].v1]);
+        else m = from[i];
+        to[v] = m;
       }
     });
-    B.redrawAll();
-    if (l + 1 < nl()) lv[l + 1]->maskStale = true;
   }
   void setLevel(int l) {
     l = std::clamp(l, 0, nl() - 1);
@@ -751,13 +758,14 @@ struct Session : Stack {
   // ---------------------------------------------------------------- undo
   void push(Undo &&u) {
     redo.clear();
+    u.id = ++serial;
     undo.push_back(std::move(u));
     // Whole meshes have a limit of their own: on a dense one a single stroke would push out a trim.
     size_t s = 0, big = 0;
     auto count = [&](Undo &x, int k) { (x.stack ? big : s) += k * x.bytes(); };
     for (auto &x : undo) count(x, 1);
-    while ((s > undoLimit || big > undoLimit * 4) && undo.size() > 1) { count(undo.front(), -1); undo.pop_front(); }
-    while (undo.size() > 1 && undo.front().chain) undo.pop_front();  // never keep half a step
+    while ((s > undoLimit || big > undoLimit * 4) && undo.size() > 1) { count(undo.front(), -1); floor = undo.front().id; undo.pop_front(); }
+    while (undo.size() > 1 && undo.front().chain) { floor = undo.front().id; undo.pop_front(); }  // never keep half a step
   }
   static int steps(const std::deque<Undo> &d) {
     int n = 0;
@@ -1087,8 +1095,15 @@ struct Session : Stack {
   }
 
   // ---------------------------------------------------------------- brushes
+  static constexpr int FALL_N = 256;
+  inline static float fallTab[FALL_N + 1];  // a curve drawn in Blender, from the rim to the centre
   static float fall(int type, float t) {  // t = 1 at centre, 0 at rim
     switch (type) {
+      case F_TABLE: {
+        float x = std::clamp(t, 0.0f, 1.0f) * (float)FALL_N;
+        int i = std::min((int)x, FALL_N - 1);
+        return fallTab[i] + (fallTab[i + 1] - fallTab[i]) * (x - i);
+      }
       case F_SPHERE: return std::sqrt(std::max(0.0f, 1 - (1 - t) * (1 - t)));
       case F_SHARP: return t * t;
       case F_LINEAR: return t;
@@ -1178,24 +1193,28 @@ struct Session : Stack {
     n = norm(q, d.n);
   }
 
+  static constexpr int MIRRORS = 8;
+  // Fills f with the sign flips of every mirrored copy, the stroke itself first.
+  int mirrors(V3 *f) const {
+    int n = 0;
+    for (int i = 0; i < MIRRORS; i++)
+      if ((i & bp.sym) == i) f[n++] = {i & 1 ? -1.0f : 1.0f, i & 2 ? -1.0f : 1.0f, i & 4 ? -1.0f : 1.0f};
+    return n;
+  }
+  static V3 flip(V3 p, V3 f) { return {p.x * f.x, p.y * f.y, p.z * f.z}; }
   void applyDab(V3 c, V3 n, float r, float str) {
     Level &B = L();
-    Dab d[2];
-    d[0] = {c, n, r, str, c};
-    int nd = 1;
-    auto mirror = [](V3 p) { return V3{-p.x, p.y, p.z}; };
-    if (bp.symX) nd = 2;
-    d[1] = {mirror(c), mirror(n), r, str, mirror(c)};
+    Dab d[MIRRORS];
+    V3 fl[MIRRORS];
+    int nd = mirrors(fl);
+    for (int q = 0; q < nd; q++) d[q] = {flip(c, fl[q]), flip(n, fl[q]), r, str, flip(c, fl[q])};
     std::vector<int> cs = chunksIn(d, nd);
     if (cs.empty()) return;
     int type = bp.type;
     if (type != B_INFLATE && type != B_SMOOTH && type != B_MASK && type != B_MORPH) {
       V3 ac, an;
       areaSample(cs, d[0], ac, an);
-      d[0].n = an;
-      d[0].aux = ac;
-      d[1].n = mirror(an);
-      d[1].aux = mirror(ac);
+      for (int q = 0; q < nd; q++) { d[q].n = flip(an, fl[q]); d[q].aux = flip(ac, fl[q]); }
     }
     prepareTouch(cs);
     float sgn = bp.invert ? -1.0f : 1.0f, r2 = r * r, ir = 1 / r;
@@ -1203,12 +1222,11 @@ struct Session : Stack {
     if (type == B_SMOOTH) { smooth(cs, d, nd); return; }
     float amp = str * r * 0.1f;
     bool useAlpha = !alpha.empty() && (type == B_DRAW || type == B_CLAY || type == B_BUILDUP || type == B_INFLATE || type == B_LAYER);
-    V3 tx[2], ty[2];
+    V3 tx[MIRRORS], ty[MIRRORS];
     if (useAlpha) {
       tx[0] = norm(right - d[0].n * dot(right, d[0].n), {1, 0, 0});
       ty[0] = cross(d[0].n, tx[0]);
-      tx[1] = mirror(tx[0]);
-      ty[1] = mirror(ty[0]);
+      for (int q = 1; q < nd; q++) { tx[q] = flip(tx[0], fl[q]); ty[q] = flip(ty[0], fl[q]); }
     }
     if (type == B_LAYER && layW.size() < rec.uc.size()) layW.resize(rec.uc.size());
     const Buf<V3> *morph = type == B_MORPH ? &mt->P : nullptr;
@@ -1263,7 +1281,7 @@ struct Session : Stack {
             case B_LAYER: o = dn * w1; break;
             default: break;  // mask, morph: only the weight
           }
-          if (q == 0) first = o; else sum = o;
+          if (q == 0) first = o; else sum += o;
           wt += w1;
           wm = std::max(wm, w1);
         }
@@ -1311,11 +1329,10 @@ struct Session : Stack {
   // Snake hook: carry what is around the tip along with it.
   void hookBy(V3 by) {
     Level &B = L();
-    auto mirror = [](V3 p) { return V3{-p.x, p.y, p.z}; };
-    Dab d[2];
-    d[0] = {hookAt, grab.n, grabR, 1, by};
-    d[1] = {mirror(hookAt), mirror(grab.n), grabR, 1, mirror(by)};
-    int nd = bp.symX ? 2 : 1;
+    Dab d[MIRRORS];
+    V3 fl[MIRRORS];
+    int nd = mirrors(fl);
+    for (int q = 0; q < nd; q++) d[q] = {flip(hookAt, fl[q]), flip(grab.n, fl[q]), grabR, 1, flip(by, fl[q])};
     std::vector<int> cs = chunksIn(d, nd);
     if (cs.empty()) return;
     prepareTouch(cs);
@@ -1361,7 +1378,7 @@ struct Session : Stack {
           if (hd && hd[v]) continue;
           V3 p = B.P[v];
           float l2 = len2(p - d[0].c);
-          if (nd > 1) l2 = std::min(l2, len2(p - d[1].c));
+          for (int q = 1; q < nd; q++) l2 = std::min(l2, len2(p - d[q].c));
           if (l2 >= r2) continue;
           float w1 = fall(bp.falloff, 1 - std::sqrt(l2) * ir) * str * (1 - B.M[v]);
           if (w1 <= 0) continue;
@@ -1389,10 +1406,10 @@ struct Session : Stack {
 
   void moveBegin() {
     Level &B = L();
-    Dab d[2];
-    d[0] = {grab.p, grab.n, grabR, 1, {}};
-    d[1] = {{-grab.p.x, grab.p.y, grab.p.z}, grab.n, grabR, 1, {}};
-    int nd = bp.symX ? 2 : 1;
+    Dab d[MIRRORS];
+    V3 fl[MIRRORS];
+    int nd = mirrors(fl);
+    for (int q = 0; q < nd; q++) d[q] = {flip(grab.p, fl[q]), grab.n, grabR, 1, {}};
     grabChunks = chunksIn(d, nd);
     prepareTouch(grabChunks);
     grabW.clear();
@@ -1401,31 +1418,32 @@ struct Session : Stack {
     pfor((int)grabChunks.size(), 1, [&](int i) {
       Chunk &k = B.ch[grabChunks[i]];
       int n = k.v1 - k.v0;
-      Buf<float> wb((size_t)n * 2);
+      Buf<float> wb((size_t)n * nd);
       bool any = false;
       const uint8_t *hd = hiddenIn(grabChunks[i]);
       for (int j = 0; j < n; j++) {
-        float a[2] = {0, 0};
+        float a[MIRRORS] = {}, s = 0, m = 0;
         for (int q = 0; q < nd && !(hd && hd[k.v0 + j]); q++) {
           float l2 = len2(B.P[k.v0 + j] - d[q].c);
           if (l2 < r2) a[q] = fall(bp.falloff, 1 - std::sqrt(l2) / grabR);
+          s += a[q];
+          m = std::max(m, a[q]);
         }
-        float s = a[0] + a[1];
         if (s > 0) {
-          float f = std::max(a[0], a[1]) / s * (1 - B.M[k.v0 + j]);
-          a[0] *= f;
-          a[1] *= f;
+          float f = m / s * (1 - B.M[k.v0 + j]);
+          for (int q = 0; q < nd; q++) a[q] *= f;
           any = true;
         }
-        wb[2 * j] = a[0];
-        wb[2 * j + 1] = a[1];
+        for (int q = 0; q < nd; q++) wb[(size_t)nd * j + q] = a[q];
       }
       if (any) { saveP(grabChunks[i]); grabW[i] = std::move(wb); }
     });
   }
   void moveTo(V3 delta) {
     Level &B = L();
-    V3 m{-delta.x, delta.y, delta.z};
+    V3 by[MIRRORS];
+    int nd = mirrors(by);
+    for (int q = 0; q < nd; q++) by[q] = flip(delta, by[q]);
     pfor((int)grabChunks.size(), 1, [&](int i) {
       if (grabW[i].empty()) return;
       int c = grabChunks[i];
@@ -1433,8 +1451,11 @@ struct Session : Stack {
       const V3 *o = rec.uc[slot[c]].P.p;
       const float *g = grabW[i].p;
       for (int j = 0; j < k.v1 - k.v0; j++) {
-        float a = g[2 * j], b = g[2 * j + 1];
-        if (a > 0 || b > 0) B.P[k.v0 + j] = o[j] + (delta * a + m * b);
+        const float *a = g + (size_t)nd * j;
+        V3 sum = by[0] * a[0];
+        float any = a[0];
+        for (int q = 1; q < nd; q++) { sum += by[q] * a[q]; any = std::max(any, a[q]); }
+        if (any > 0) B.P[k.v0 + j] = o[j] + sum;
       }
     });
     markDraw(grabChunks);
@@ -1971,7 +1992,8 @@ struct Session : Stack {
     version++;
   }
   // id(face of the current level): its new group, or -1 to keep the old one.
-  template <class F> void regroup(F &&id) {
+  template <class F> void regroup(F &&id) { setGroups(regrouped(id)); }
+  template <class F> std::shared_ptr<Groups> regrouped(F &&id) {
     Level &B = L();
     auto g = std::make_shared<Groups>();
     int m = g->level = std::max(cur, grp ? grp->level : 0);
@@ -1983,19 +2005,65 @@ struct Session : Stack {
         auto [x, y] = children(cur, m, f);
         int k = id((int)f);
         if (k < 0 && fine) std::copy(grp->F.p + x, grp->F.p + y, g->F.p + x);
-        else std::fill(g->F.p + x, g->F.p + y, (uint16_t)(k >= 0 ? k : old ? old[f] : 0));
+        else std::fill(g->F.p + x, g->F.p + y, (uint16_t)(k >= 0 ? k : old ? old[f] : 1));
       }
     });
-    setGroups(g);
+    return g;
   }
-  // A new group from what is masked, which also clears the mask, or without a mask from what is visible.
+  // Take over Blender's face sets, one per face of the current level in Blender's order. null: all have the default.
+  // Not an undo step. Finer levels keep theirs where nothing differs. Returns the number of faces that did.
+  int64_t syncGroups(const int *in, bool apply) {
+    Level &B = L();
+    int nf = B.nf;
+    auto raw = [&](int f) { int64_t x = in ? in[cur ? f : B.origF[f]] : 1; return (int)std::min<int64_t>(x < 0 ? -x : x ? x : 1, INT_MAX); };
+    std::atomic<bool> big{false}, plain{true};
+    pblocks(nf, 65536, [&](int64_t a, int64_t b) {
+      for (int64_t f = a; f < b; f++) { int x = raw((int)f); if (x != 1 && plain) plain = false; if (x > 65535 && !big) big = true; }
+    });
+    // Numbers that do not fit here are replaced, and all others with them.
+    std::vector<int> ids;
+    if (big) {
+      std::mutex m;
+      pblocks(nf, 1 << 18, [&](int64_t a, int64_t b) {
+        std::vector<int> k;
+        for (int64_t f = a; f < b; f++) if (int x = raw((int)f); x != 1 && (k.empty() || k.back() != x)) k.push_back(x);
+        std::sort(k.begin(), k.end());
+        k.erase(std::unique(k.begin(), k.end()), k.end());
+        std::lock_guard<std::mutex> l(m);
+        std::vector<int> u;
+        std::set_union(ids.begin(), ids.end(), k.begin(), k.end(), std::back_inserter(u));
+        ids = std::move(u);
+      });
+      if (ids.size() > 65534) throw std::runtime_error("too many face sets");
+    }
+    auto id = [&](int f) { int x = raw(f); return ids.empty() || x == 1 ? x : 2 + (int)(std::lower_bound(ids.begin(), ids.end(), x) - ids.begin()); };
+    const uint16_t *old = groups();
+    std::atomic<int64_t> n{0};
+    pblocks(nf, 65536, [&](int64_t a, int64_t b) {
+      int64_t k = 0;
+      for (int64_t f = a; f < b; f++) k += id((int)f) != (old ? old[f] : 1);
+      n += k;
+    });
+    if (!n || !apply) return n;
+    if (plain && grp->level <= cur) grp = nullptr;
+    else grp = regrouped([&](int f) { int x = id(f); return x != (old ? old[f] : 1) ? x : -1; });
+    version++;
+    return n;
+  }
+  // A new group from what is masked, which also clears the mask, or without a mask from what is visible. When that
+  // is everything, all get the default, as in Blender.
   bool groupNew() {
     if (active) return false;
     Level &B = L();
-    int id = 1 + (grp ? topGroup(grp->F) : 0);
-    if (id > 65535) throw std::runtime_error("too many polygroups: use Auto Groups to number them again");
+    int id = 1 + (grp ? topGroup(grp->F) : 1);
+    if (id > 65535) throw std::runtime_error("too many face sets: use Face Sets from Loose Parts to number them again");
     const HideView *H = hidden();
     bool masked = B.hasMask();
+    if (!masked && !H) {
+      if (!grp) return false;
+      setGroups(nullptr);
+      return true;
+    }
     std::atomic<bool> any{false};
     auto in = [&](int f) {
       if (H && H->F[f]) return false;
@@ -2025,13 +2093,38 @@ struct Session : Stack {
     Buf<int> up = connect(hf), id;
     id.zalloc(B.nv);
     auto root = [&](int f) { int v = B.fv[B.fbeg(f)]; while (up[v] != v) v = up[v]; return v; };
-    int base = hf && grp ? topGroup(grp->F) : 0, n = 0;
+    int base = !hf ? 0 : grp ? topGroup(grp->F) : 1, n = 0;
     for (int f = 0; f < B.nf; f++) {
       if (hf && hf[f]) continue;
       int r = root(f);
       if (!id[r]) id[r] = 1 + (base + n++) % 65535;
     }
     regroup([&](int f) { return hf && hf[f] ? -1 : id[root(f)]; });
+    return true;
+  }
+
+  // The polygroup of a face takes the visible faces around it, or leaves those at its border to its neighbours.
+  bool groupGrow(int face, bool grow) {
+    const uint16_t *g = groups();
+    if (active || !g || face < 0) return false;
+    Level &B = L();
+    const HideView *H = hidden();
+    int id = g[face];
+    Buf<int> to;  // per vertex 1 + the group that faces around it change to, 0: none
+    to.zalloc(B.nv);
+    for (int f = 0; f < B.nf; f++)
+      if ((g[f] == id) == grow)
+        for (int c = B.fbeg(f); c < B.fend(f); c++) to[B.fv[c]] = std::max(to[B.fv[c]], g[f] + 1);
+    auto next = [&](int f) {
+      if ((g[f] == id) == grow || (H && H->F[f])) return -1;
+      int k = 0;
+      for (int c = B.fbeg(f); c < B.fend(f); c++) k = std::max(k, to[B.fv[c]]);
+      return k - 1;
+    };
+    std::atomic<bool> any{false};
+    pblocks(B.nf, 16384, [&](int64_t a, int64_t b) { for (int64_t f = a; f < b && !any; f++) if (next((int)f) >= 0) any = true; });
+    if (!any) return false;
+    regroup(next);
     return true;
   }
 
@@ -2191,6 +2284,37 @@ struct Session : Stack {
     });
     bool any = maskEnd();
     return any ? 1 : hit ? 0 : 2;
+  }
+  // The mask of the current level at the vertices of the base mesh, in Blender's order.
+  void maskToBase(float *out) const {
+    const Level &A = *lv[0];
+    pblocks(A.nv, 32768, [&](int64_t a, int64_t b) {
+      for (int64_t v = a; v < b; v++) {
+        int64_t x = v;
+        for (int l = 1; l <= cur; l++) x = lv[l]->cV[x];
+        out[A.origV[v]] = lv[cur]->M[x];
+      }
+    });
+  }
+  // The other way round: replaces the mask of what is visible, as one undo step.
+  bool maskFromBase(const float *in) {
+    if (active) return false;
+    Buf<float> w(lv[0]->nv);
+    for (int v = 0; v < lv[0]->nv; v++) {
+      float x = in[lv[0]->origV[v]];
+      w[v] = x > 0 ? std::min(x, 1.0f) : 0.0f;  // also for NaN
+    }
+    for (int l = 1; l <= cur; l++) {
+      Buf<float> t(lv[l]->nv);
+      interpValues(l, w.p, t.p);
+      w = std::move(t);
+    }
+    hidden();
+    std::vector<int> cs(L().ch.size());
+    for (size_t c = 0; c < cs.size(); c++) cs[c] = (int)c;
+    maskBegin();
+    maskStep(cs, [&](int v) { return w[v]; });
+    return maskEnd();
   }
   // 0 grow, 1 shrink, 2 blur, 3 sharpen. Only where the mask is not the same all around.
   bool maskFilter(int op) {
@@ -2675,7 +2799,7 @@ static void reconstruct(Session &s) {
 
 // -------------------------------------------------------------------- serialization
 
-constexpr uint32_t MAGIC = 0x4c43534e, FORMAT = 3;  // 2: morph target added at the end. 3: polygroups after it
+constexpr uint32_t MAGIC = 0x4c43534e, FORMAT = 4;  // 2: morph target added at the end. 3: polygroups after it. 4: numbered from 1
 struct Writer {
   uint8_t *p;
   size_t n = 0;
@@ -2706,7 +2830,7 @@ struct Reader {
 static size_t serialize(Session &s, uint8_t *p) {
   Writer w{p};
   Level &B = *s.lv[0];
-  w.v(MAGIC); w.v<uint32_t>(s.grp ? 3 : 2);  // older versions can still open files without groups
+  w.v(MAGIC); w.v<uint32_t>(s.grp ? FORMAT : 2);  // older versions can still open files without groups
   w.v<uint64_t>(0);
   w.v(s.blV); w.v(s.blF); w.v(s.blC); w.v<int>(B.quads);
   w.buf(B.fv); w.buf(B.foff); w.buf(B.origF); w.buf(B.origV); w.buf(B.origC);
@@ -2824,6 +2948,7 @@ static Session *deserialize(const uint8_t *p, size_t n) {
     s->grp = std::make_shared<Groups>();
     s->grp->level = l;
     r.buf(s->grp->F, s->lv[l]->nf);
+    for (size_t f = 0; f < s->grp->F.n; f++) if (uint16_t &g = s->grp->F[f]; !g || (fmt == 3 && g < 65535)) g++;
   }
   s->ls.recUid = rec;
   s->decode(0);
@@ -2844,7 +2969,7 @@ template <class F> static auto guard(F &&f, decltype(f()) bad) -> decltype(f()) 
 }
 #define S(x) (*(Session *)(x))
 
-API int ns_abi() { return 6; }
+API int ns_abi() { return 11; }
 API const char *ns_error() { return g_err.c_str(); }
 API void ns_init() { if (!g_pool) g_pool = new Pool(); }
 API void ns_shutdown() { delete g_pool; g_pool = nullptr; }
@@ -2875,7 +3000,7 @@ API void ns_info(void *h, int64_t *o) {
   for (auto &u : s.undo) um += u.bytes();
   int64_t v[] = {s.nl(), s.cur, s.L().nv, s.L().nf, (int64_t)s.L().ch.size(), Session::steps(s.undo), Session::steps(s.redo),
                  (int64_t)s.ls.layers.size(), s.ls.recUid, s.active, (int64_t)s.version, (int64_t)mem, (int64_t)um, s.L().nc,
-                 s.id, s.mt ? s.mt->level : -1, s.hidden() ? s.hv.faces : 0, s.grp ? 1 : 0};
+                 s.id, s.mt ? s.mt->level : -1, s.hidden() ? s.hv.faces : 0, s.grp ? 1 : 0, s.state()};
   std::memcpy(o, v, sizeof v);
 }
 API void ns_set_undo_limit(void *h, int64_t b) { S(h).undoLimit = (size_t)b; }
@@ -2986,9 +3111,11 @@ API void ns_fill_verts(void *h, const int *list, int n, const int64_t *off, floa
 }
 // Chunks that can be seen, with the coarsest index buffer whose triangles stay near pixel size.
 // m: row-major object-to-clip. cam: camera (w=1) or towards-camera direction (w=0), object space.
-static int visible(Level &B, const HideView *hide, const float *m, const float *cam, float W, float H, int *out, int *lod) {
+// width: mean width of a face in pixels, where the chunk is nearest. scale: pixels per length at a distance of 1.
+static int visible(Level &B, const HideView *hide, const float *m, const float *cam, float W, float H, int *out, int *lod, float *width = nullptr, float *scale = nullptr) {
   int n = 0;
   float unit = std::max(len({m[0], m[1], m[2]}) * W, len({m[4], m[5], m[6]}) * H) * 0.5f;
+  if (scale) *scale = unit;
   V3 eye{cam[0], cam[1], cam[2]};
   const float *w = m + 12;
   auto inside = [&](const Box &c) {
@@ -3020,12 +3147,127 @@ static int visible(Level &B, const HideView *hide, const float *m, const float *
     int l = px < 0.175f ? 3 : px < 0.35f ? 2 : px < 0.7f ? 1 : 0;
     if (hide && hide->fs[i]) l = 0;  // only the finest index buffer leaves hidden faces out
     out[n] = i;
+    if (width) width[n] = px;
     lod[n++] = std::min(l, B.lods - 1);
   } });
   return n;
 }
 API int ns_visible(void *h, const float *m, const float *cam, float W, float H, int *out, int *lod) {
   return visible(S(h).L(), S(h).hidden(), m, cam, W, H, out, lod);
+}
+
+// ---- wireframe. Only as many lines as the screen has room for: a dense mesh shows the edges of coarser subdivision
+// levels, which are edges of the mesh too. The shader fades every level in by the pixels between its lines.
+constexpr float WIRE_FAR = 4;  // pixels between lines where a level starts to appear, as in draw.py
+constexpr int WIRE_LODS = 7;   // up to the 4096 faces of a level 6 steps coarser
+struct WireLines {
+  int k = -1;                // steps from the current level to the finest one in here
+  std::vector<int> end;      // the coarsest level comes first, then what each finer one adds: where these end in ix
+  std::vector<uint32_t> ix;  // vertices of the chunk, two per line
+};
+// How many steps of coarser levels the face order of the current level has.
+static int wireLods(const Session &s) {
+  int k = 0;
+  while (k + 1 < WIRE_LODS && s.cur - k - 1 >= 0 && s.lv[s.cur - k - 1]->quads) k++;
+  return std::max(k, s.lv[s.cur]->lods - 1);
+}
+static int wireTop(const Chunk &c, int k) {
+  while (k && (c.f0 % (1 << 2 * k) || c.f1 % (1 << 2 * k))) k--;
+  return k;
+}
+// The finest level that can be seen with faces of this width in pixels, -1 for none.
+static int wireLevel(float px, int top) {
+  for (int k = 0; k <= top; k++) if (px * (1 << k) > WIRE_FAR) return k;
+  return -1;
+}
+static void wireLines(const Level &B, int ci, int top, int k, const uint8_t *hidden, WireLines &w) {
+  const Chunk &c = B.ch[ci];
+  w.k = k;
+  w.ix.clear();
+  w.end.clear();
+  int own = c.v1 - c.v0;
+  auto put = [&](int v) {
+    w.ix.push_back(v >= c.v0 ? v - c.v0 : own + (int)(std::lower_bound(c.foreign.begin(), c.foreign.end(), v) - c.foreign.begin()));
+  };
+  // Of the faces along an edge, the first one that is not hidden draws it. any: is one of them not hidden?
+  auto mine = [&](int f, int a, int b, bool any) {
+    if (!hidden || !hidden[f]) { if (any) return true; }
+    else if (!any) return false;
+    for (int j = B.vfo[a]; j < B.vfo[a + 1]; j++) {
+      int g = B.vf[j];
+      if (g >= f && !any) break;
+      if (g == f || (hidden && hidden[g])) continue;
+      int s = B.fbeg(g), n = B.fend(g) - s;
+      for (int i = 0; i < n; i++) {
+        int x = B.fv[s + i], y = B.fv[s + (i + 1) % n];
+        if ((x == a && y == b) || (x == b && y == a)) return any;
+      }
+    }
+    return !any;
+  };
+  // Blocks of faces as in chunkTris: corner i of one is the first corner of its child i.
+  auto corner = [&](int f, int n, int i) { return n == 1 ? B.fv[(size_t)f * 4 + i] : B.fv[(size_t)(f + i * (n / 4)) * 4]; };
+  // The first edge along side i of a block stands for all of it, unless faces are hidden.
+  auto draws = [&](int f, int n, int i, bool any) {
+    int g = n == 1 ? f : f + i * (n / 4), e = n == 1 ? i : 0;
+    return mine(g, B.fv[(size_t)g * 4 + e], B.fv[(size_t)g * 4 + ((e + 1) & 3)], any);
+  };
+  // Long lines follow the surface in pieces of the next finer level.
+  int piece = 1 << 2 * std::max(0, k - 1);
+  auto side = [&](auto &self, int f, int n, int i, bool any) -> void {
+    if (n > piece) {
+      self(self, f + i * (n / 4), n / 4, 0, any);
+      self(self, f + ((i + 1) & 3) * (n / 4), n / 4, 3, any);
+    } else if (!hidden || draws(f, n, i, any)) { put(corner(f, n, i)); put(corner(f, n, (i + 1) & 3)); }
+  };
+  int d = 1 << 2 * top;
+  if (d == 1) {
+    for (int f = c.f0; f < c.f1; f++) {
+      int s = B.fbeg(f), n = B.fend(f) - s;
+      for (int i = 0; i < n; i++) {
+        int a = B.fv[s + i], b = B.fv[s + (i + 1) % n];
+        if (mine(f, a, b, false)) { put(a); put(b); }
+      }
+    }
+  } else {
+    for (int f = c.f0; f < c.f1; f += d)
+      for (int i = 0; i < 4; i++) if (hidden || draws(f, d, i, false)) side(side, f, d, i, false);
+  }
+  w.end.push_back((int)w.ix.size());
+  // Every finer level adds a cross in each block.
+  for (int l = top - 1; l >= k; l--) {
+    int n = 1 << 2 * l;
+    for (int f = c.f0; f < c.f1; f += n) side(side, f, n, 1, true);
+    w.end.push_back((int)w.ix.size());
+  }
+}
+// For drawing through Python: the visible chunks, the finest level to draw of each, and the width of its faces in
+// pixels at a distance of 1.
+API int ns_wire(void *h, const float *m, const float *cam, float W, float H, int *out, int *level, float *width) {
+  Session &s = S(h);
+  Level &B = s.L();
+  float unit = 0;
+  int n = visible(B, s.hidden(), m, cam, W, H, out, level, width, &unit), most = wireLods(s), q = 0;
+  for (int i = 0; i < n; i++) {
+    int k = wireLevel(width[i], wireTop(B.ch[out[i]], most));
+    if (k < 0) continue;
+    out[q] = out[i]; level[q] = k; width[q++] = B.ch[out[i]].edge * unit;
+  }
+  return q;
+}
+// Lines of a chunk. out: null, or room for the number of indices this returns. end: WIRE_LODS numbers, see WireLines;
+// -1 after the last.
+API int ns_wire_lines(void *h, int c, int level, int *out, int *end) {
+  static WireLines w;
+  if (out) std::memcpy(out, w.ix.data(), w.ix.size() * 4);
+  else {
+    Session &s = S(h);
+    const HideView *H = s.hidden();
+    wireLines(s.L(), c, wireTop(s.L().ch[c], wireLods(s)), level, H && H->fs[c] == 1 ? H->F.p : nullptr, w);
+    std::fill(end, end + WIRE_LODS, -1);
+    std::copy(w.end.begin(), w.end.end(), end);
+  }
+  return (int)w.ix.size();
 }
 
 // ---- drawing with OpenGL. Buffers belong to a level and are made when it is first drawn.
@@ -3042,6 +3284,9 @@ struct GLLevel {
   int serial = 0;               // HideView it was made for, 0 for none
   int groups = 0;               // GroupView the colors were made for
   std::vector<uint8_t> tinted;  // chunks that have their colors
+  std::vector<WireLines> wire;  // per chunk: the lines last shown
+  size_t wired = 0;             // indices in there
+  int wireSerial = 0;           // HideView they were made for
 };
 static GLDevice g_gl;
 static std::vector<GLLevel> g_levels;
@@ -3049,13 +3294,21 @@ static std::vector<GLLevel> g_levels;
 static void dropGL(GLLevel &g) {
   for (auto &p : g.pages) { g_gl.dead.push_back(p.vbo); g_gl.dead.push_back(p.ibo); if (p.tint) g_gl.dead.push_back(p.tint); }
 }
-// Color of a polygroup. The last byte is 0 for a group and 255 for none.
+// Blender's hash of a number, 0..1 (BLI_hash_int_01).
+static float hash01(uint32_t k) {
+  uint32_t a = 0xdeadbeefu + (2 << 2) + 13, b = a, c = a;
+  auto mix = [](uint32_t &x, uint32_t y, int r) { x ^= y; x -= y << r | y >> (32 - r); };
+  a += k;
+  mix(c, b, 14); mix(a, c, 11); mix(b, a, 25); mix(c, b, 16); mix(a, c, 4); mix(b, a, 14); mix(c, b, 24);
+  return (float)(c / 4294967295.0);
+}
+// The palette of Blender's face sets. Blender turns it by a random number in each mesh, which add-ons cannot read.
 static uint32_t groupColor(int g) {
-  if (!g) return 0xff000000u;
-  float h = std::fmod(g * 0.61803399f, 1.0f) * 6, s = 0.45f + 0.15f * (g % 3);
+  if (g <= 1) return 0xffffffu;
+  float h = (float)std::fmod(g * 0.618033988749895, 1.0) * 6, s = 0.6f + 0.25f * hash01(g + 1), v = 1 - 0.35f * hash01(g + 2);
   auto c = [&](float o) {
     float k = std::fmod(o + h, 6.0f), x = std::clamp(std::min(k, 4 - k), 0.0f, 1.0f);
-    return (uint32_t)((0.92f - 0.92f * s * x) * 255);
+    return (uint32_t)((v - v * s * x) * 255 + 0.5f);
   };
   return c(5) | c(3) << 8 | c(1) << 16;
 }
@@ -3257,6 +3510,88 @@ API int ns_gl_draw(void *h, const float *m, const float *cam, float W, float H, 
     return (int)need.size();
   }, -1);
 }
+// Draws the wireframe over what ns_gl_draw has drawn. Attribute 1 of the shader: pixels between the lines at a distance of 1.
+// Returns the number of lines.
+API int ns_gl_wire(void *h, const float *m, const float *cam, float W, float H) {
+  return guard([&] {
+    Session &s = S(h);
+    Level &B = s.L();
+    GLLevel *g = nullptr;
+    for (auto &x : g_levels) if (x.lv.lock() == s.lv[s.cur]) g = &x;
+    if (!g || !g_gl.ok) return 0;
+    const HideView *hide = s.hidden();
+    int n = (int)B.ch.size(), serial = hide ? hide->serial : 0, most = wireLods(s);
+    if (g->wireSerial != serial || (int)g->wire.size() != n || g->wired > ((size_t)64 << 20)) {
+      g->wire.clear();
+      g->wire.resize(n);
+      g->wireSerial = serial;
+      g->wired = 0;
+    }
+    static std::vector<int> vis, lod, level, need;
+    static std::vector<float> px;
+    float unit = 0;
+    vis.resize(n); lod.resize(n); px.resize(n); need.clear();
+    int k = visible(B, hide, m, cam, W, H, vis.data(), lod.data(), px.data(), &unit);
+    level.assign(k, -1);
+    for (int i = 0; i < k; i++) {
+      int c = vis[i];
+      if (!g->have[c]) continue;
+      level[i] = wireLevel(px[i], wireTop(B.ch[c], most));
+      if (level[i] >= 0 && g->wire[c].k != level[i]) { need.push_back(i); g->wired -= g->wire[c].ix.size(); }
+    }
+    pfor((int)need.size(), 1, [&](int j) {
+      int i = need[j], c = vis[i];
+      wireLines(B, c, wireTop(B.ch[c], most), level[i], hide && hide->fs[c] == 1 ? hide->F.p : nullptr, g->wire[c]);
+    });
+    for (int i : need) g->wired += g->wire[vis[i]].ix.size();
+    // One draw call per page and spacing, in steps of an eighth of a level.
+    struct Item { int page, step, chunk, from, count; };
+    static std::vector<Item> items;
+    items.clear();
+    for (int i = 0; i < k; i++) {
+      if (level[i] < 0) continue;
+      const WireLines &w = g->wire[vis[i]];
+      int from = 0, l = w.k + (int)w.end.size() - 1;
+      for (int to : w.end) {
+        float gap = B.ch[vis[i]].edge * unit * (1 << l--);
+        if (to > from) items.push_back({g->page[vis[i]], (int)std::lround(std::log2(gap) * 8), vis[i], from, to - from});
+        from = to;
+      }
+    }
+    if (items.empty()) return 0;
+    std::sort(items.begin(), items.end(), [](const Item &a, const Item &b) {
+      return std::tie(a.page, a.step, a.chunk) < std::tie(b.page, b.step, b.chunk);
+    });
+    static std::vector<int> count, base;
+    static std::vector<const void *> start;
+    int64_t total = 0;
+    g_gl.beginDraw();
+    g_gl.enable(0x0B20);  // smooth lines
+    for (size_t a = 0; a < items.size();) {
+      size_t b = a, bytes = 0;
+      while (b < items.size() && items[b].page == items[a].page && items[b].step == items[a].step &&
+             bytes + items[b].count * 4ull <= GLDevice::SEG) bytes += items[b++].count * 4ull;
+      if (b == a) { a++; continue; }  // more lines in one chunk than there is room for: only a pile of loose faces
+      size_t at = g_gl.room(bytes);
+      count.clear(); base.clear(); start.clear();
+      for (size_t i = a; i < b; i++) {
+        const Item &t = items[i];
+        std::memcpy(g_gl.map + at, g->wire[t.chunk].ix.data() + t.from, t.count * 4ull);
+        count.push_back(t.count);
+        base.push_back(g->base[t.chunk]);
+        start.push_back((const void *)at);
+        at += t.count * 4ull;
+        total += t.count / 2;
+      }
+      g_gl.lines(g->pages[items[a].page].vbo, std::exp2(items[a].step / 8.0f), (int)(b - a), count.data(), start.data(), base.data());
+      a = b;
+    }
+    g_gl.disable(0x0B20);
+    g_gl.attrib4(1, 0, 0, 0, 1);
+    g_gl.endDraw();
+    return (int)std::min<int64_t>(total, INT32_MAX);
+  }, -1);
+}
 // Free all graphics memory. Without a current context the buffers go at the next draw.
 API void ns_gl_free() {
   for (auto &g : g_levels) dropGL(g);
@@ -3283,6 +3618,7 @@ API int ns_raycast(void *h, float x, float y, float *o) {
   o[0] = t.p.x; o[1] = t.p.y; o[2] = t.p.z; o[3] = t.n.x; o[4] = t.n.y; o[5] = t.n.z;
   return 1;
 }
+API void ns_falloff(const float *t) { std::copy(t, t + Session::FALL_N + 1, Session::fallTab); }
 API float ns_radius_at(void *h, float x, float y, float z, float px) { return S(h).radiusAt({x, y, z}, px); }
 API int ns_stroke_begin(void *h, const BrushParams *b) { return guard([&] { return (int)S(h).strokeBegin(*b); }, -1); }
 API int ns_stroke_sample(void *h, float x, float y, float p) { return guard([&] { return S(h).strokeSample(x, y, p); }, -1); }
@@ -3315,6 +3651,14 @@ API int ns_cut(void *h, const float *pts, int n, int mode, int sym, int maps) {
 }
 // DynaMesh. res: lattice steps along the longest side. Returns 0: nothing to do, 1: all new, 2: only where it changed.
 API int ns_remesh(void *h, int res, int maps) { return guard([&] { return remesh(S(h), res, maps != 0); }, -1); }
+// The same with another sculpt added (op 0), subtracted (1) or intersected (2).
+// m: from its space to that of h, three rows of four.
+API int ns_boolean(void *h, void *tool, const float *m, int op, int res, int maps) {
+  return guard([&] {
+    if (op < 0 || op > 2 || !tool || tool == h) throw std::runtime_error("bad argument");
+    return remesh(S(h), res, maps != 0, &S(tool), m, op);
+  }, -1);
+}
 API int ns_delete_hidden(void *h, int maps) { return guard([&] { return (int)deleteHidden(S(h), maps != 0); }, -1); }
 // op: 0 store, 1 delete, 2 switch
 API int ns_morph(void *h, int op) {
@@ -3376,6 +3720,9 @@ API int ns_hide_tris(void *h, int c, int *out) {
 // op: 0 clear, 1 invert, 2 fill, 3 grow, 4 shrink, 5 blur, 6 sharpen
 API int ns_mask_op(void *h, int op) { return guard([&] { if (op < 3) S(h).maskOp(op); else S(h).maskFilter(op - 3); return 1; }, -1); }
 // Returns like ns_hide.
+// One value per vertex of the base mesh, in Blender's order. set: returns whether the mask changed.
+API void ns_mask_base(void *h, float *out) { S(h).maskToBase(out); }
+API int ns_mask_set_base(void *h, const float *in) { return guard([&] { return S(h).maskFromBase(in) ? 1 : 0; }, -1); }
 API int ns_mask_shape(void *h, const float *pts, int n, int on, int sym) {
   return guard([&] { Session &s = S(h); return s.maskShape(Shape(s.vp.m, s.w, s.h, pts, n), on != 0, sym != 0); }, -1);
 }
@@ -3390,11 +3737,33 @@ API int ns_group(void *h, int op) {
     return 1;
   }, -1);
 }
+// Grow or shrink the polygroup under a pixel. Returns 2 when there is no surface, otherwise whether it did.
+API int ns_group_grow(void *h, float x, float y, int grow) {
+  return guard([&]() -> int {
+    Session &s = S(h);
+    V3 o, d;
+    if (!s.rayAt(x, y, o, d)) return 2;
+    Hit t = s.raycast(o, d);
+    return t.ok ? s.groupGrow(t.face, grow != 0) : 2;
+  }, -1);
+}
 // Polygroup per face of the current level. False when there are none.
 API int ns_groups(void *h, uint16_t *o) {
   const uint16_t *g = S(h).groups();
   if (g) pcopy(o, g, (size_t)S(h).L().nf * 2);
   return g != nullptr;
+}
+// The same as Blender's face sets, in its order.
+API int ns_get_face_sets(void *h, int *o) {
+  Session &s = S(h);
+  const uint16_t *g = s.groups();
+  if (!g) return 0;
+  Level &B = s.L();
+  pblocks(B.nf, 65536, [&](int64_t a, int64_t b) { for (int64_t f = a; f < b; f++) o[s.cur ? f : B.origF[f]] = g[f]; });
+  return 1;
+}
+API int64_t ns_sync_face_sets(void *h, const int *in, int apply) {
+  return guard([&]() -> int64_t { return S(h).syncGroups(in, apply != 0); }, -1);
 }
 // Alpha for the brushes that build up, n x n values 0..1, rows from the bottom. n = 0: none.
 API int ns_alpha(void *h, const float *p, int n) {

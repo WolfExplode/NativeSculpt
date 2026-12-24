@@ -13,7 +13,7 @@ def main():
     clear(); o = cube_sphere(41); v = view3d(); yield
     S.start(o); e = S.current.eng
     for _ in range(5): e.divide()
-    S.end(); d = o.data.native_sculpt; d.blob = None; d.base = None; d.level = 0  # plain 10M mesh
+    S.leave(); d = o.data.native_sculpt; d.blob = None; d.base = None; d.level = 0  # plain 10M mesh
     front_view(2.6); w, h = v['region'].width, v['region'].height; cx, cy = w / 2, h / 2; yield
     print('mesh', len(o.data.vertices), 'region', w, h, flush=True)
 
@@ -33,22 +33,22 @@ def main():
     for size in (75, 230):
         for tool in ('NativeSculpt', 'Blender'):
             res, ends = [], []; ui = UI(); before = coords(o)
+            bpy.context.scene.native_sculpt.enabled = tool != 'Blender'
             if tool == 'Blender':
                 a = pc(); bpy.ops.object.mode_set(mode='SCULPT'); yield; print(f'  enter Sculpt Mode {pc() - a:.2f} s')
-                with bpy.context.temp_override(**v):
-                    bpy.ops.brush.asset_activate(asset_library_type='ESSENTIALS', relative_asset_identifier='brushes\\essentials_brushes-mesh_sculpt.blend\\Brush\\Draw')
-                ts = bpy.context.tool_settings.sculpt; u = getattr(ts, 'unified_paint_settings', None) or bpy.context.tool_settings.unified_paint_settings
-                b = ts.brush; u.use_unified_size = False; b.size = 2 * size if bpy.app.version >= (5, 0, 0) else size; b.strength = .3; b.spacing = 2
-                o.data.use_mirror_x = False; yield
+                yield
                 print('  brush', b.name, 'size', b.size, b.bl_rna.properties['size'].description)
             else:
                 a = pc(); S.start(o); redraw(); print(f'  start session {pc() - a:.2f} s')
-                with bpy.context.temp_override(**v): bpy.ops.wm.tool_set_by_id(name='native_sculpt.tool')
-                st = bpy.context.scene.native_sculpt; st.brush = 'DRAW'; st.size = size; st.strength = .3; st.symmetry_x = False; st.spacing = .02
+            with bpy.context.temp_override(**v):
+                bpy.ops.brush.asset_activate(asset_library_type='ESSENTIALS', relative_asset_identifier='brushes\\essentials_brushes-mesh_sculpt.blend\\Brush\\Draw')
+            ts = bpy.context.tool_settings.sculpt; u = getattr(ts, 'unified_paint_settings', None) or bpy.context.tool_settings.unified_paint_settings
+            b = ts.brush; u.use_unified_size = False; b.size = 2 * size if bpy.app.version >= (5, 0, 0) else size; b.strength = .3; b.spacing = 2
+            o.data.use_mirror_x = False
             yield; yield
             yield from strokes(ui)
             if tool == 'Blender': bpy.ops.object.mode_set(mode='OBJECT')
-            else: S.end()
+            else: S.leave()
             report(f'{tool} radius {size}px', before, coords(o)); shot(f'compare_{tool}_{size}'); yield
             o.data.vertices.foreach_set('co', before.ravel()); o.data.update(); yield
 

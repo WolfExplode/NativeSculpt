@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-import bpy
-from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty,
-                       IntProperty, PointerProperty, StringProperty)
+import os
 
-from . import session
+import bpy
+import bpy.utils.previews
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty,
+                       IntProperty, IntVectorProperty, PointerProperty, StringProperty)
+
+from . import brush, session, tools
+
+_previews = None
 
 BRUSH_ITEMS = [
     ('DRAW', 'Draw', 'Raise the surface (Standard)'),
@@ -23,32 +28,78 @@ BRUSH_ITEMS = [
 ]
 
 CUT_ITEMS = [
-    ('SELECT_RECT', 'Select Rect', 'Show only what the rectangle touches. Alt hides what is inside'),
-    ('SELECT_LASSO', 'Select Lasso', 'Show only what the lasso touches. Alt hides what is inside'),
-    ('TRIM_LINE', 'Trim Curve', 'Cut off the shaded side of a line and close the cut. Alt changes the side'),
-    ('SLICE_LINE', 'Slice Curve', 'Cut along a line into two closed parts. Ctrl+Shift+click then isolates one'),
-    ('TRIM_RECT', 'Trim Rect', 'Keep only the inside of a rectangle. Alt cuts the inside away'),
-    ('TRIM_LASSO', 'Trim Lasso', 'Keep only the inside of a lasso. Alt cuts the inside away'),
+    ('SELECT_RECT', 'Isolate Box', 'Show only what the rectangle touches. Alt hides what is inside'),
+    ('SELECT_LASSO', 'Isolate Lasso', 'Show only what the lasso touches. Alt hides what is inside'),
+    ('TRIM_LINE', 'Trim Line', 'Cut off the shaded side of a line and close the cut. Alt changes the side'),
+    ('SLICE_LINE', 'Slice Line', 'Cut along a line into two closed parts. Ctrl+Shift+click then isolates one'),
+    ('TRIM_RECT', 'Trim Box', 'Keep only the inside of a rectangle. Alt cuts the inside away. The other way round with the '
+     'BBrush shortcuts'),
+    ('TRIM_LASSO', 'Trim Lasso', 'Keep only the inside of a lasso. Alt cuts the inside away. The other way round with the '
+     'BBrush shortcuts'),
+    ('SELECT_LINE', 'Hide Line', 'Hide the shaded side of a line. Alt changes the side'),
+    ('SELECT_CIRCLE', 'Isolate Circle', 'Show only what the circle touches. Alt hides what is inside'),
+    ('SELECT_ELLIPSE', 'Isolate Ellipse', 'Show only what the ellipse touches. Alt hides what is inside'),
 ]
 
 MASK_ITEMS = [
     ('BRUSH', 'Brush', 'Ctrl+drag on the sculpt paints the mask'),
-    ('RECT', 'Rect', 'Ctrl+drag masks what lies in a rectangle'),
+    ('RECT', 'Box', 'Ctrl+drag masks what lies in a rectangle'),
     ('LASSO', 'Lasso', 'Ctrl+drag masks what lies in a lasso'),
+    ('LINE', 'Line', 'Ctrl+drag masks the shaded side of a line'),
+    ('CIRCLE', 'Circle', 'Ctrl+drag masks what lies in a circle'),
+    ('ELLIPSE', 'Ellipse', 'Ctrl+drag masks what lies in an ellipse'),
 ]
+
+
+def load_pictures():
+    global _previews
+    _previews = bpy.utils.previews.new()
+    path = os.path.join(bpy.utils.system_resource('DATAFILES'), 'assets', 'brushes', 'essentials_brushes-mesh_sculpt.blend')
+    for idn, name in brush.ASSET.items():
+        p = os.path.join(brush.ASSETS, 'brushes.blend') if idn == 'MORPH' else path
+        if os.path.exists(p):
+            _previews.load(idn, f'{p}/Brush/{name}', 'BLEND')
+
+
+def brush_icon(idn):
+    return _previews[idn].icon_id if _previews and idn in _previews else 0
+
+
+def brush_props():
+    """Needs the pictures, so it cannot be part of the class body."""
+    items = [(*b, brush_icon(b[0]), i) for i, b in enumerate(b for b in BRUSH_ITEMS if b[0] != 'MASK')]
+    NSSettings.__annotations__['shift_brush'] = EnumProperty(
+        name='Shift Brush', items=items, default='SMOOTH', update=_shift,
+        description='Brush used while holding Shift. With the ZBrush shortcuts also Shift + number')
 
 
 def _alpha_ok(self, image):
     return image.type != 'RENDER_RESULT'
 
 
+def _cutter_ok(self, o):
+    return o.type == 'MESH' and not (session.current and session.current.obj == o)
+
+
+def _shift(self, _):
+    self.shift_asset = ''
+
+
+def _corner(self, _):
+    self.silhouette_shift = 0, 0
+
+
+def _enabled(self, _):
+    if not self.enabled and session.current:
+        session.end()
+
+
 class NSSettings(bpy.types.PropertyGroup):
-    brush: EnumProperty(name='Brush', items=BRUSH_ITEMS, default='CLAY')
-    size: IntProperty(name='Size', description='Brush radius in pixels', default=60, min=1, max=2000, soft_max=500,
-                      subtype='PIXEL')
-    strength: FloatProperty(name='Strength', default=0.5, min=0, max=1, subtype='FACTOR')
-    shift_brush: EnumProperty(name='Shift Brush', items=[b for b in BRUSH_ITEMS if b[0] != 'MASK'], default='SMOOTH',
-                              description='Brush used while holding Shift. Shift+click a brush to choose it')
+    # shift_brush: see brush_props
+    shift_asset: StringProperty()  # the very brush, when it was picked in the shelf with Shift held
+    enabled: BoolProperty(name='NativeSculpt', default=True, update=_enabled,
+                          description='Sculpt with the fast engine of NativeSculpt. Off: with Blender\'s own, which has '
+                          'brushes that NativeSculpt lacks')
     smooth_strength: FloatProperty(name='Shift Strength', description='Strength of the brush used while holding Shift',
                                    default=0.7, min=0, max=1, subtype='FACTOR')
     shift_size: IntProperty(name='Shift Size', description='Size of the Shift brush, also Shift+wheel. 0: same as the brush',
@@ -56,39 +107,34 @@ class NSSettings(bpy.types.PropertyGroup):
     mask_size: IntProperty(name='Mask Size', description='Size of the mask brush, also Ctrl+wheel and Ctrl+right drag. '
                            '0: same as the brush', default=0, min=0, max=2000, soft_max=500, subtype='PIXEL')
     mask_tool: EnumProperty(name='Ctrl', description='What Ctrl+drag does on the sculpt. On empty space it is always a shape',
-                            items=MASK_ITEMS)
-    lazy: IntProperty(name='Lazy Mouse', description='Length of the string the brush is pulled by, for steady lines. 0: off',
-                      default=0, min=0, max=500, soft_max=150, subtype='PIXEL')
+                            items=MASK_ITEMS, update=tools.choose)
     alpha: PointerProperty(type=bpy.types.Image, name='Alpha', poll=_alpha_ok,
-                           description='Gray image that shapes Draw, Clay, Clay Buildup, Inflate and Layer')
-    show_groups: BoolProperty(name='Show Polygroups', description='Color the polygroups', default=True)
+                           description='Gray image that shapes the brushes which build up, when the brush has no texture')
     silhouette: BoolProperty(name='Silhouette', description='Show the outline of the sculpt in a corner')
     silhouette_size: IntProperty(name='Size', default=25, min=10, max=50, subtype='PERCENTAGE')
-    silhouette_corner: EnumProperty(name='Corner', default='BL', items=[
+    silhouette_shift: IntVectorProperty(size=2)  # away from the corner
+    silhouette_corner: EnumProperty(name='Corner', default='BL', update=_corner, items=[
         ('BL', 'Bottom Left', ''), ('BR', 'Bottom Right', ''), ('TL', 'Top Left', ''), ('TR', 'Top Right', '')])
-    falloff: EnumProperty(name='Falloff', default='SMOOTH', items=[
-        ('SMOOTH', 'Smooth', ''), ('SPHERE', 'Sphere', ''), ('SHARP', 'Sharp', ''), ('LINEAR', 'Linear', '')])
-    spacing: FloatProperty(name='Spacing', description='Distance between dabs relative to brush diameter',
-                           default=0.1, min=0.02, max=1, subtype='FACTOR')
-    pressure_size: BoolProperty(name='Pressure Size', description='Pen pressure changes the size')
-    pressure_strength: BoolProperty(name='Pressure Strength', description='Pen pressure changes the strength',
-                                    default=True)
-    divide_smooth: BoolProperty(name='Smt', default=True,
+    divide_smooth: BoolProperty(name='Smooth', default=True,
                                 description='Smooth the surface when dividing. Off: divide without changing the shape')
     remesh_res: IntProperty(name='Resolution', default=128, min=8, max=4096, soft_min=16, soft_max=1024,
                             description='Number of faces along the longest side of the sculpt')
     remesh_drag: BoolProperty(name='Remesh with Ctrl+Drag', description='Ctrl+drag beside the sculpt remeshes it, as in '
                               'ZBrush. With a mask, the first drag clears the mask')
-    cut_tool: EnumProperty(name='Ctrl+Shift', description='What Ctrl+Shift+drag does', items=CUT_ITEMS)
-    symmetry_x: BoolProperty(name='X Symmetry', default=True)
-    color: FloatVectorProperty(name='Color', description='Display color of the sculpt', subtype='COLOR_GAMMA',
-                               default=(0.62, 0.42, 0.34), min=0, max=1)
+    cutter: PointerProperty(type=bpy.types.Object, name='Object', poll=_cutter_ok,
+                            description='Object to add to the sculpt, subtract from it or intersect it with. '
+                            'Its modifiers count. Selected objects are used instead')
+    cutter_hide: BoolProperty(name='Hide Object After', default=True,
+                              description='Hide the other object afterwards, so that it does not cover the result')
+    cut_tool: EnumProperty(name='Ctrl+Shift', description='What Ctrl+Shift+drag does', items=CUT_ITEMS, update=tools.choose)
 
 
 class NSMeshData(bpy.types.PropertyGroup):
     blob: PointerProperty(type=bpy.types.Mesh)
     base: PointerProperty(type=bpy.types.Mesh)
+    real: PointerProperty(type=bpy.types.Mesh)  # on a stand-in: the mesh it stands for
     level: IntProperty()
+    sets: BoolProperty()  # its face sets are up to date: having none means that there are none
     topology: StringProperty()
     stack: StringProperty()
 
@@ -97,7 +143,7 @@ def _strength(self, _):
     s = session.current
     if s and not session.syncing():
         s.eng.layer_strength(self.uid, self.strength)
-        s.touched()
+        s.touched(later=True)
         session.sync_layers()
         session.redraw()
 
@@ -106,7 +152,7 @@ def _visible(self, _):
     s = session.current
     if s and not session.syncing():
         s.eng.layer_visible(self.uid, self.visible)
-        s.touched()
+        s.touched(later=True)
         session.sync_layers()
         session.redraw()
 
@@ -119,7 +165,7 @@ def _name(self, _):
 
 
 def _edited(s):
-    s.touched()
+    s.touched(later=True)
     session.sync_layers()
     session.redraw()
 
@@ -169,11 +215,14 @@ CLASSES = (NSSettings, NSMeshData, NSLayer)
 
 
 def register():
+    load_pictures()
+    brush_props()
     for c in CLASSES:
         bpy.utils.register_class(c)
     bpy.types.Scene.native_sculpt = PointerProperty(type=NSSettings)
     bpy.types.Mesh.native_sculpt = PointerProperty(type=NSMeshData)
-    bpy.types.Object.native_sculpt_active = BoolProperty()
+    bpy.types.Object.native_sculpt_active = BoolProperty()  # hidden by a session of a version before 0.8
+    bpy.types.Object.native_sculpt_step = StringProperty()  # see Session.tag
     bpy.types.Object.native_sculpt_write_level = IntProperty(
         name='Blender Level', min=0, max=16, update=_write_level,
         description='Highest subdivision level given to the Blender mesh. A lower one saves memory and time on '
@@ -181,16 +230,19 @@ def register():
     bpy.types.WindowManager.native_sculpt_layers = CollectionProperty(type=NSLayer)
     bpy.types.WindowManager.native_sculpt_layer_index = IntProperty()
     bpy.types.WindowManager.native_sculpt_level = IntProperty(
-        name='SDiv', description='Subdivision level. 1 is the lowest', min=1, max=16, get=_get_level, set=_set_level)
+        name='Level', description='Subdivision level. 1 is the lowest', min=1, max=16, get=_get_level, set=_set_level)
     bpy.types.WindowManager.native_sculpt_morph = FloatProperty(
         name='Morph', description='Blend towards the morph target. 100: onto it, negative: away from it',
         min=-100, max=100, precision=0, subtype='PERCENTAGE', get=_get_morph, set=_set_morph)
 
 
 def unregister():
+    global _previews
     del bpy.types.Scene.native_sculpt, bpy.types.Mesh.native_sculpt, bpy.types.Object.native_sculpt_active
-    del bpy.types.Object.native_sculpt_write_level
+    del bpy.types.Object.native_sculpt_write_level, bpy.types.Object.native_sculpt_step
     del bpy.types.WindowManager.native_sculpt_layers, bpy.types.WindowManager.native_sculpt_layer_index
     del bpy.types.WindowManager.native_sculpt_level, bpy.types.WindowManager.native_sculpt_morph
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
+    bpy.utils.previews.remove(_previews)
+    _previews = None

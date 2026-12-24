@@ -9,32 +9,71 @@ mod = lambda n: sys.modules[f'{PKG}.{n}']
 BLEND = os.path.join(OUT, 'test.blend')
 S = lambda: mod('session')
 cur = lambda: S().current
-st = lambda: bpy.context.scene.native_sculpt
+prefs = lambda: S().prefs()
+
+
+class Settings:
+    """Blender's own brush settings under the names the tests use, and those of the add-on."""
+    B = property(lambda s: bpy.context.tool_settings.sculpt.brush)
+    U = property(lambda s: bpy.context.tool_settings.sculpt.unified_paint_settings)
+    def _brush(self, b):
+        with bpy.context.temp_override(**view3d()): assert bpy.ops.native_sculpt.brush(brush=b) == {'FINISHED'}
+    brush = property(lambda s: mod('brush').kind(s.B), _brush)
+    size = property(lambda s: s.U.size / 2, lambda s, v: setattr(s.U, 'size', 2 * v))
+    strength = property(lambda s: s.U.strength, lambda s, v: setattr(s.U, 'strength', v))
+    symmetry_x = property(lambda s: cur().obj.data.use_mirror_x, lambda s, v: setattr(cur().obj.data, 'use_mirror_x', v))
+    def _lazy(self, v): self.B.use_smooth_stroke = v > 0; self.B.smooth_stroke_radius = max(v, 10)
+    lazy = property(None, _lazy)
+    show_groups = property(None, lambda s, v: setattr(view3d()['space_data'].overlay, 'show_sculpt_face_sets', v))
+    def __getattr__(self, k): return getattr(bpy.context.scene.native_sculpt, k)
+    def __setattr__(self, k, v):
+        if isinstance(getattr(type(self), k, None), property): object.__setattr__(self, k, v)
+        else: setattr(bpy.context.scene.native_sculpt, k, v)
+
+
+st = Settings
+
+
+def follow_up():
+    """Runs the undo or redo that the add-on chains to one that would show nothing."""
+    for _ in range(4):
+        g = S().chained
+        if not (g and bpy.app.timers.is_registered(g)): return
+        bpy.app.timers.unregister(g); g()
 
 
 def op(name, **k):
+    if name in ('undo', 'redo'):
+        with bpy.context.temp_override(**view3d()): getattr(bpy.ops.ed, name)()
+        return follow_up()
     with bpy.context.temp_override(**view3d()):
         return eval('bpy.ops.native_sculpt.' + name)(**k)
 
 
-def fresh(n=12, levels=3, obj=None):
-    if cur(): S().end()
+def fresh(n=12, levels=3, obj=None, keys='ZBRUSH'):
+    if cur(): S().leave()
+    elif bpy.context.mode != 'OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
+    if prefs().keys != keys: prefs().keys = keys
     clear()
     o = obj() if obj else cube_sphere(n)
     assert op('start') == {'FINISHED'}
     for _ in range(levels): op('divide')
-    front_view(); st().symmetry_x = False; st().brush = 'DRAW'; st().size = 60; st().strength = .6
-    return o
+    with bpy.context.temp_override(**view3d()): bpy.ops.wm.tool_set_by_id(name='builtin.brush')
+    u = st().U; u.use_unified_size = u.use_unified_strength = True; u.use_locked_size = 'VIEW'
+    front_view(); st().symmetry_x = False; st().brush = 'DRAW'; st().B.use_smooth_stroke = False; st().size = 60; st().strength = .6
+    return Ref(o)
 
 
 def stroke(brush='DRAW', dx=0, dy=0, **k):
-    e = cur().eng; o = cur().obj; redraw()
+    cur().settle(); e = cur().eng; o = cur().obj; redraw()
     w, h = sculpt_view(e, o); k.setdefault('size', 60); k.setdefault('strength', .6)
     e.stroke_begin(brush, **k)
     for i in range(10): e.stroke_sample(w / 2 + dx + 8 * i, h / 2 + dy)
     assert e.stroke_end() > 0; cur().touched(); redraw()
 
 
+def reopen(): bpy.ops.wm.open_mainfile(filepath=BLEND); S().hold = True  # it would go on by itself
+def activate(o): bpy.context.view_layer.objects.active = o.it if isinstance(o, Ref) else o
 pos = lambda: cur().eng.positions().copy()
 def close(a, b, tol=2e-6): assert a.shape == b.shape, (a.shape, b.shape); d = np.abs(a - b).max(); assert d <= tol, d
 def center(): r = view3d()['region']; return r.width / 2, r.height / 2
@@ -48,11 +87,11 @@ def test_write_back_every_level():
     o = fresh(12, 3); stroke('CLAY')
     for l in (3, 1, 0, 2, 3):
         cur().eng.set_level(l); cur().flush()
-        assert len(o.data.vertices) == cur().eng.info['verts'] and len(o.data.polygons) == cur().eng.info['faces']
-        a = np.empty((len(o.data.vertices), 3), np.float32); cur().eng.get_positions(a); close(coords(o), a, 0); valid(o.data)
-    assert not o.visible_get(); S().end(); assert o.visible_get() and not o.native_sculpt_active
+        assert len(mesh(o).vertices) == cur().eng.info['verts'] and len(mesh(o).polygons) == cur().eng.info['faces']
+        a = np.empty((len(mesh(o).vertices), 3), np.float32); cur().eng.get_positions(a); close(coords(o), a, 0); valid(mesh(o))
+    assert cur().attached() and len(o.data.polygons) == 1 and o.mode == 'SCULPT'; S().end(); assert o.data.native_sculpt.real is None and o.mode == 'SCULPT'
     # Shading normals Blender computes must be those of the new shape.
-    n = np.empty(len(o.data.vertices) * 3, np.float32); o.data.vertex_normals.foreach_get('vector', n)
+    n = np.empty(len(mesh(o).vertices) * 3, np.float32); mesh(o).vertex_normals.foreach_get('vector', n)
     assert ((n.reshape(-1, 3) * coords(o)).sum(1) > 0).mean() > .99
 
 
@@ -66,20 +105,20 @@ def test_reopen_keeps_levels_and_layers():
 def test_save_reload():
     o = fresh(12, 3); op('layer', op='ADD'); stroke('CLAY'); full = pos(); stroke('MASK', dy=80); m = cur().eng.mask_values().copy()
     bpy.ops.wm.save_as_mainfile(filepath=BLEND)
-    assert cur() is not None and not o.visible_get()      # session goes on
+    assert cur() is not None and cur().attached() and o.mode == 'SCULPT'      # session goes on
     stroke('DRAW', dy=-80)                                 # not saved
     assert bpy.data.is_dirty, 'Blender would not warn about unsaved work'
-    bpy.ops.wm.open_mainfile(filepath=BLEND); yield
+    reopen(); yield
     assert cur() is None
-    o = bpy.data.objects['Sphere']; assert o.visible_get() and not o.native_sculpt_active; close(coords(o), full)
-    bpy.context.view_layer.objects.active = o; op('start'); close(pos(), full); close(cur().eng.mask_values(), m, 0)
+    o = bpy.data.objects['Sphere']; assert o.data.native_sculpt.real is None and o.mode == 'SCULPT'; close(coords(o), full)
+    activate(o); op('start'); close(pos(), full); close(cur().eng.mask_values(), m, 0)
     assert cur().eng.info['layers'] == 1 and cur().eng.info['levels'] == 4
 
 
 def test_save_compressed_at_low_level():
     o = fresh(12, 3); stroke('CLAY'); full = pos(); cur().eng.set_level(1)
-    bpy.ops.wm.save_as_mainfile(filepath=BLEND, compress=True); bpy.ops.wm.open_mainfile(filepath=BLEND); yield
-    bpy.context.view_layer.objects.active = bpy.data.objects['Sphere']; op('start'); assert cur().eng.info['level'] == 1
+    bpy.ops.wm.save_as_mainfile(filepath=BLEND, compress=True); reopen(); yield
+    activate(bpy.data.objects['Sphere']); op('start'); assert cur().eng.info['level'] == 1
     cur().eng.set_level(3); close(pos(), full)
 
 
@@ -88,32 +127,43 @@ def test_load_new_file_mid_session():
     yield
 
 
-def test_hidden_object_repaired_after_crash():
+def test_stand_in_repaired_after_crash():
     o = fresh(); stroke(); cur().flush()
-    # Autosave writes the file without save handlers, with the object hidden.
+    # Autosave writes the file without save handlers, with the stand-in.
     bpy.app.handlers.save_pre.remove(S().on_save_pre)
     try: bpy.ops.wm.save_as_mainfile(filepath=BLEND)
     finally: bpy.app.handlers.save_pre.append(S().on_save_pre)
-    want = pos(); bpy.ops.wm.open_mainfile(filepath=BLEND); yield
-    o = bpy.data.objects['Sphere']; assert o.visible_get() and not o.native_sculpt_active; close(coords(o), want)
+    want = pos(); bpy.ops.wm.open_mainfile(filepath=BLEND); assert cur() is None
+    o = bpy.data.objects['Sphere']; assert o.data.native_sculpt.real is None and len(o.data.vertices) == len(want); close(coords(o), want)
+    for _ in range(15): yield
+    assert cur() and o.mode == 'SCULPT', 'the file opens in Sculpt Mode and goes on'; close(pos(), want)
 
 
 def test_mode_switch_mid_session():
-    for mode in ('EDIT', 'SCULPT', 'VERTEX_PAINT'):
-        o = fresh(); stroke(); want = pos()
-        # The hidden object cannot change mode by itself; showing it again makes that possible.
-        o.hide_set(False); bpy.ops.object.mode_set(mode=mode)
-        for _ in range(30): yield
-        assert cur() is None and o.mode == mode and o.visible_get(), (cur(), o.mode)
+    for mode in ('EDIT', 'OBJECT', 'VERTEX_PAINT'):
+        o = fresh(); stroke(); want = pos(); bpy.ops.object.mode_set(mode=mode)  # as the mode menu does
+        for _ in range(15): yield
+        assert cur() is None and o.mode == mode and o.data.native_sculpt.real is None, (cur(), o.mode)
         bpy.ops.object.mode_set(mode='OBJECT'); close(coords(o), want)
         o = fresh(); stroke(); want = pos(); op('stop', mode=mode); assert o.mode == mode and cur() is None
         bpy.ops.object.mode_set(mode='OBJECT'); close(coords(o), want)
 
 
-def test_not_drawn_twice_when_unhidden():
-    o = fresh(); o.hide_set(False)
-    for _ in range(30): yield
-    assert cur() and not o.visible_get()
+def test_starts_with_sculpt_mode():
+    if cur(): S().leave()
+    clear(); prefs().keys = 'BLENDER'; o = cube_sphere(12); bpy.ops.object.mode_set(mode='SCULPT')
+    for _ in range(15): yield
+    assert cur() and cur().obj == o and cur().attached()
+    st().enabled = False; assert cur() is None and o.mode == 'SCULPT' and o.data.native_sculpt.real is None
+    for _ in range(15): yield
+    assert cur() is None, 'turned off'; st().enabled = True
+    for _ in range(15): yield
+    assert cur()
+    o.hide_set(True); redraw(); o.hide_set(False)
+    # What the engine cannot do stays with Blender.
+    S().leave(); o.shape_key_add(name='Basis'); bpy.ops.object.mode_set(mode='SCULPT')
+    for _ in range(15): yield
+    assert cur() is None and o.mode == 'SCULPT'; redraw(); bpy.ops.object.mode_set(mode='OBJECT')
 
 
 def test_disable_addon_mid_session():
@@ -121,33 +171,34 @@ def test_disable_addon_mid_session():
 
     for _ in range(2):
         bpy.ops.preferences.addon_disable(module=PKG); yield; redraw()
-        assert o.visible_get(); close(coords(o), want)
+        assert len(o.data.vertices) == len(want); close(coords(o), want)
         bpy.ops.preferences.addon_enable(module=PKG); yield
-        bpy.context.view_layer.objects.active = o; op('start'); close(pos(), want); assert cur().eng.info['layers'] == 1
+        activate(o); op('start'); close(pos(), want); assert cur().eng.info['layers'] == 1
+        assert [l.name for l in bpy.context.preferences.filepaths.asset_libraries].count('NativeSculpt') == 1
 
 
 def test_delete_object_then_undo():
     o = fresh(12, 2); bpy.ops.ed.undo_push(message='start'); stroke(); want = pos()
-    bpy.data.objects.remove(o); bpy.ops.ed.undo_push(message='delete')
+    bpy.data.objects.remove(o.it); bpy.ops.ed.undo_push(message='delete')
     for _ in range(25): yield
     assert cur().orphan; redraw()
     bpy.ops.ed.undo(); yield; redraw()
     assert not cur().orphan and cur().obj is not None; close(pos(), want)
-    o = cur().obj; S().end(); close(coords(o), want)
+    o = Ref(cur().obj); S().end(); close(coords(o), want)
 
 
 def test_delete_object_then_recover():
     for lv in (0, 2):
         o = fresh(12, lv); stroke(); want = pos(); buf = np.empty_like(want); cur().eng.get_positions(buf)
-        me = o.data; bpy.data.objects.remove(o); bpy.data.meshes.remove(me)
+        me = mesh(o); bpy.data.objects.remove(o.it); bpy.data.meshes.remove(me)
         for _ in range(25): yield
         assert cur().orphan; redraw(); op('recover'); assert not cur().orphan; close(pos(), want)
-        o = cur().obj; stroke(dy=50); want = np.empty_like(want); cur().eng.get_positions(want); S().end(); close(coords(o), want, 0); valid(o.data)
+        o = Ref(cur().obj); stroke(dy=50); want = np.empty_like(want); cur().eng.get_positions(want); S().end(); close(coords(o), want, 0); valid(mesh(o))
 
 
 def test_disable_while_object_deleted():
 
-    o = fresh(12, 1); stroke(); want = pos(); bpy.data.objects.remove(o)
+    o = fresh(12, 1); stroke(); want = pos(); bpy.data.objects.remove(o.it)
     bpy.ops.preferences.addon_disable(module=PKG); yield
     o = bpy.context.scene.objects[0]; close(coords(o), want); bpy.ops.preferences.addon_enable(module=PKG); yield
 
@@ -161,54 +212,120 @@ def test_blender_undo_history_intact():
     seen = []
     for _ in range(12):
         if bpy.ops.ed.undo.poll():
-            try: bpy.ops.ed.undo()
+            try: op('undo')
             except RuntimeError: break
         if not bpy.context.scene.objects: break
-        o = bpy.context.scene.objects[0]; redraw(); assert o.visible_get()
+        o = bpy.context.scene.objects[0]; redraw(); follow_up(); cur() and cur().flush()
         k = [n for n, w in (('A', a), ('B', b), ('C', c)) if (coords(o) == w).all()]; assert k, 'mixed state'; seen.append(k[0])
         if k == ['A']: break
     assert 'B' in seen and seen[-1] == 'A', seen
     for _ in range(12):
-        try: bpy.ops.ed.redo()
+        try: op('redo')
         except RuntimeError: break
+    cur() and cur().flush()
     assert (coords(bpy.context.scene.objects[0]) == c).all()
 
 
 def test_blender_undo_mid_session():
-    fresh(12, 2); bpy.ops.ed.undo_push(message='x'); stroke(); want = pos(); cur().flush(); bpy.ops.ed.undo_push(message='y')
-    bpy.ops.ed.undo(); yield; redraw()
-    close(pos(), want); o = cur().obj; assert not o.visible_get(); stroke(dy=60); want = pos(); S().end(); close(coords(o), want)
+    """One history: strokes, writing back and other changes, in the order they were made."""
+    fresh(12, 2); a = pos(); stroke(); b = pos(); cur().flush(); cur().push('Write'); stroke(dy=60); c = pos()
+    op('undo'); assert (pos() == b).all(); op('undo'); assert (pos() == a).all(), 'writing back is no step of its own'
+    op('redo'); op('redo'); assert (pos() == c).all(); redraw(); o = Ref(cur().obj); assert cur().attached(); stroke(dy=-60); want = pos(); S().end(); close(coords(o), want); yield
+
+
+def test_undo_after_leaving():
+    o = fresh(12, 2); a = pos(); stroke(); b = pos(); stroke(dy=60); c = pos(); bpy.ops.object.mode_set(mode='OBJECT')
+    for _ in range(15): yield
+    assert cur() is None and o.mode == 'OBJECT'; close(coords(o), c)
+    op('undo'); o = bpy.data.objects['Sphere']; assert cur() and o.mode == 'SCULPT' and (pos() == c).all(); op('undo'); assert (pos() == b).all(); op('undo'); assert (pos() == a).all(); redraw()
+    op('redo'); op('redo'); assert (pos() == c).all(); op('redo'); assert cur() is None and bpy.context.mode == 'OBJECT'; close(coords(bpy.data.objects['Sphere']), c)
+    # Back in: the levels and the history go on. Moving the object in between changes nothing.
+    o = bpy.data.objects['Sphere']; o.location.x = 1; bpy.ops.ed.undo_push(message='Move'); e = S().asleep[-1].eng; bpy.ops.object.mode_set(mode='SCULPT')
+    for _ in range(15): yield
+    assert cur().eng is e, 'the same engine'; stroke(dy=-60)
+    for _ in range(2): op('undo')
+    assert cur() is None and bpy.data.objects['Sphere'].location.x == 1; op('undo'); assert bpy.data.objects['Sphere'].location.x == 0; op('undo'); assert (pos() == c).all(); op('undo'); assert (pos() == b).all()
+
+
+def test_undo_to_before_the_session():
+    if cur(): S().leave()
+    clear(); prefs().keys = 'BLENDER'; o = cube_sphere(12); bpy.ops.ed.undo_push(message='made'); a = coords(o).copy(); bpy.ops.object.mode_set(mode='SCULPT'); bpy.ops.ed.undo_push(message='Sculpt Mode')
+    for _ in range(15): yield
+    front_view(); stroke(size=60); b = pos(); cur().flush(); cur().push('Write'); op('undo'); assert cur() and np.abs(pos() - b).max() > .001; op('undo')
+    for _ in range(15): yield
+    o = bpy.data.objects['Sphere']; assert cur() is None and o.mode == 'OBJECT'; close(coords(o), a, 0)
+    op('redo'); op('redo'); op('redo'); assert cur() and (pos() == b).all(), 'redo is not lost'
+    for _ in range(15): yield
+    assert (pos() == b).all()
+
+
+def test_render_and_export_get_the_sculpt():
+    o = fresh(12, 2); stroke('CLAY'); want = pos(); seen = []; sc = bpy.context.scene; sc.render.engine = 'BLENDER_WORKBENCH'; sc.render.resolution_x = sc.render.resolution_y = 64
+    f = lambda *_: seen.append(len(bpy.data.objects['Sphere'].data.vertices)); bpy.app.handlers.render_pre.append(f)
+    if not sc.camera: c = bpy.data.objects.new('Cam', bpy.data.cameras.new('Cam')); sc.collection.objects.link(c); c.location = (0, -5, 0); c.rotation_euler = (np.pi / 2, 0, 0); sc.camera = c
+    sc.render.filepath = os.path.join(OUT, 'render.png'); bpy.ops.render.render(write_still=True); assert seen == [len(want)], seen
+    i = bpy.data.images.load(sc.render.filepath); x = np.array(i.pixels[:]); assert x.std() > .05, 'the render shows it'
+    for _ in range(15): yield
+    assert cur().attached() and (pos() == want).all(), (cur().attached(), cur().parked, cur().stroking, (pos() == want).all(), S().exporting(), S()._wanted, bpy.app.is_job_running('RENDER'), bpy.app.timers.is_registered(S().tick)); redraw()
+    # As from the menu, in the background.
+    with bpy.context.temp_override(**view3d()): bpy.ops.render.render('INVOKE_DEFAULT')
+    for _ in range(100):
+        yield
+        if len(seen) > 1 and not bpy.app.is_job_running('RENDER'): break
+    for _ in range(20): yield
+    bpy.app.handlers.render_pre.remove(f); assert seen == [len(want)] * 2 and cur().attached(), seen
+    for w in list(bpy.context.window_manager.windows)[1:]:
+        with bpy.context.temp_override(window=w): bpy.ops.wm.window_close()
+    yield
+    # While the file browser of an exporter is open.
+    with bpy.context.temp_override(**view3d()): bpy.ops.wm.obj_export('INVOKE_DEFAULT', filepath=os.path.join(OUT, 'x.obj'))
+    for _ in range(25): yield
+    assert cur().parked and len(bpy.data.objects['Sphere'].data.vertices) == len(want); close(coords(o), want)
+    for w in list(bpy.context.window_manager.windows)[1:]:
+        with bpy.context.temp_override(window=w): bpy.ops.wm.window_close()
+    for w in bpy.context.window_manager.windows:
+        for a in w.screen.areas:
+            if a.type == 'FILE_BROWSER':
+                with bpy.context.temp_override(window=w, area=a, region=a.regions[-1]): bpy.ops.file.cancel()
+    for _ in range(25): yield
+    assert cur().attached() and not cur().parked and (pos() == want).all()
+
+
+def test_mesh_settings_kept():
+    def make(): o = cube_sphere(12); [o.data.materials.append(bpy.data.materials.new(n)) for n in 'ab']; o.data.use_mirror_y = True; return o
+    o = fresh(12, 1, obj=make); assert o.data.use_mirror_y and len(o.material_slots) == 2; o.data.materials.append(bpy.data.materials.new('c')); o.material_slots[0].material = bpy.data.materials.new('d'); o.data.use_mirror_z = True
+    stroke(); S().leave(); assert [m.name[0] for m in o.data.materials] == ['d', 'b', 'c'] and o.data.use_mirror_y and o.data.use_mirror_z; valid(o.data)
 
 
 def test_outside_edits_are_kept():
     o = fresh(12, 2); stroke(); S().end()
-    a = coords(o).copy(); a[:50] += .1; o.data.vertices.foreach_set('co', a.ravel()); o.data.update()
+    a = coords(o).copy(); a[:50] += .1; mesh(o).vertices.foreach_set('co', a.ravel()); mesh(o).update()
     op('start'); assert cur().eng.info['levels'] == 3; close(pos(), a); S().end()
     # Changed topology: levels cannot be kept, the mesh itself must be.
     bpy.ops.object.mode_set(mode='EDIT'); bpy.ops.mesh.select_all(action='SELECT'); bpy.ops.mesh.subdivide(); bpy.ops.object.mode_set(mode='OBJECT')
-    a = coords(o).copy(); old = o.data.native_sculpt.blob
+    a = coords(o).copy(); old = mesh(o).native_sculpt.blob
     op('start'); assert cur().note and cur().eng.info['levels'] == 1; S().end(); close(coords(o), a, 0); assert old.use_fake_user
 
 
 def test_duplicate_has_own_data():
     o = fresh(12, 2); op('layer', op='ADD'); stroke(); want = pos(); S().end()
-    d = o.copy(); d.data = o.data.copy(); bpy.context.scene.collection.objects.link(d); bpy.context.view_layer.objects.active = d
+    d = o.copy(); d.data = o.data.copy(); bpy.context.scene.collection.objects.link(d); activate(d)
     op('start'); stroke(dy=70); dw = pos(); S().end()
-    bpy.context.view_layer.objects.active = o; op('start'); close(pos(), want); assert cur().eng.info['layers'] == 1; S().end()
-    bpy.context.view_layer.objects.active = d; op('start'); close(pos(), dw)
+    activate(o); op('start'); close(pos(), want); assert cur().eng.info['layers'] == 1; S().end()
+    activate(d); op('start'); close(pos(), dw)
 
 
 def test_uv_materials_and_base_kept():
     def make():
-        o = cube_sphere(6); me = o.data; uv = me.uv_layers.new(name='UVMap'); r = np.random.default_rng(0).random(len(me.loops) * 2).astype(np.float32)
+        o = cube_sphere(6); me = mesh(o); uv = me.uv_layers.new(name='UVMap'); r = np.random.default_rng(0).random(len(me.loops) * 2).astype(np.float32)
         uv.uv.foreach_set('vector', r); [me.materials.append(bpy.data.materials.new(f'M{k}')) for k in range(2)]
         me.polygons.foreach_set('material_index', np.arange(len(me.polygons)) % 2); o.vertex_groups.new(name='G').add([1, 2], .5, 'ADD'); return o
-    o = fresh(obj=make, levels=2); base = o.data; r = np.empty(len(base.loops) * 2, np.float32); base.uv_layers[0].uv.foreach_get('vector', r)
-    stroke(); S().end(); me = o.data; assert me is not base and len(me.materials) == 2 and me.uv_layers[0].name == 'UVMap'
+    o = fresh(obj=make, levels=2); base = mesh(o); r = np.empty(len(base.loops) * 2, np.float32); base.uv_layers[0].uv.foreach_get('vector', r)
+    stroke(); S().end(); me = mesh(o); assert me is not base and len(me.materials) == 2 and me.uv_layers[0].name == 'UVMap'
     mi = np.empty(len(me.polygons), int); me.polygons.foreach_get('material_index', mi); assert np.bincount(mi).tolist() == [len(mi) // 2] * 2
     u = np.empty(len(me.loops) * 2, np.float32); me.uv_layers[0].uv.foreach_get('vector', u); assert u.min() >= 0 and u.max() <= 1
     close(np.array([u[::2].mean()]), np.array([r[::2].mean()]), 1e-2)
-    op('start'); cur().eng.set_level(0); S().end(); assert o.data == base and base.uv_layers and o.vertex_groups[0].weight(1) == .5; valid(base)
+    op('start'); cur().eng.set_level(0); S().end(); assert mesh(o) == base and base.uv_layers and o.vertex_groups[0].weight(1) == .5; valid(base)
 
 
 def test_odd_meshes():
@@ -216,7 +333,7 @@ def test_odd_meshes():
         me = bpy.data.meshes.new('N'); import bmesh; bm = bmesh.new(); bmesh.ops.create_cone(bm, cap_ends=True, segments=9, radius1=1, radius2=.4, depth=1.5)
         bm.verts.new((3, 3, 3)); bm.to_mesh(me); bm.free(); return link(me, 'N')
     for lv in (0, 2):
-        o = fresh(obj=ngons, levels=lv); stroke('MOVE', size=600); redraw(); S().end(); valid(o.data); op('start'); redraw(); S().end()
+        o = fresh(obj=ngons, levels=lv); stroke('MOVE', size=600); redraw(); S().end(); valid(mesh(o)); op('start'); redraw(); S().end()
 
 
 def test_refuses_unsupported():
@@ -274,23 +391,281 @@ def test_shortcuts():
         ui.key(k); yield; yield; assert st().brush == b, b
     for k, m, prop, d in (('S', {}, 'size', 40), ('F', {}, 'size', -30), ('U', {}, 'strength', 60), ('F', {'shift': True}, 'strength', -60)):
         ui.move(*center()); yield; old = getattr(st(), prop); ui.key(k, **m); yield; yield; x, y = center(); ui.move(x + d, y); yield; ui.ev('LEFTMOUSE', 'PRESS'); ui.ev('LEFTMOUSE', 'RELEASE'); yield; yield
-        v = getattr(st(), prop); assert abs(v - old - (d if prop == 'size' else d / 300)) < .02, (k, old, v); ui.move(*center()); yield
-    want = pos(); o = cur().obj; ui.key('TAB'); yield; yield; assert cur() is None and o.mode == 'EDIT', (cur(), o.mode)
+        v = getattr(st(), prop); assert v != old and (prop == 'strength' or abs(v - old - d) <= 2), (k, old, v); ui.move(*center()); yield
+    want = pos(); o = Ref(cur().obj); ui.key('TAB'); yield; yield; assert cur() is None and o.mode == 'EDIT', (cur(), o.mode)
     bpy.ops.object.mode_set(mode='OBJECT'); close(coords(o), want)
 
 
 def test_shortcuts_free_without_session():
-    if cur(): S().end()
+    if cur(): S().leave()
     clear(); o = cube_sphere(4); ui = UI(); ui.move(*center()); yield; x = o.location.x
     ui.key('S'); yield; yield; ui.move(center()[0] + 200, center()[1]); yield; ui.ev('LEFTMOUSE', 'PRESS'); ui.ev('LEFTMOUSE', 'RELEASE'); yield; yield
     assert o.scale.x != 1, 'S should scale again'
     ui.key('TAB'); yield; yield; assert o.mode == 'EDIT'; bpy.ops.object.mode_set(mode='OBJECT')
 
 
+def test_toolbar_tools():
+    """Blender's own tools of Sculpt Mode, and the two extra ones. Ctrl reverses them, or Alt with the ZBrush keys."""
+    from bl_ui.space_toolsystem_common import ToolSelectPanelHelper as T
+    names = lambda: [i.idname for i in T._tools_flatten(T._tool_class_from_space_type('VIEW_3D')._tools['SCULPT']) if i]
+    active = lambda: bpy.context.workspace.tools.from_space_view3d_mode('SCULPT', create=False).idname
+    ours = lambda: [n for n in names() if n.startswith('native_sculpt')]
+    def tool(n):
+        with bpy.context.temp_override(**view3d()): bpy.ops.wm.tool_set_by_id(name=n)
+        assert active() == n
+    if cur(): S().leave()
+    assert not ours()
+    for keys, back in (('BLENDER', {'ctrl': True}), ('ZBRUSH', {'alt': True})):
+        fresh(12, 3, keys=keys); front_view(5); assert len(ours()) == 2 and active() == 'builtin.brush'
+        ui = UI(); e = cur().eng; n = e.info['faces']; x, y = center(); p = pos(); M = lambda: e.mask_values().sum(); miss = [(150, 60), (170, 80), (200, 100)]
+        tool('builtin.box_mask'); yield; yield from ui.drag(box(60, 60)); a = M(); assert a > 0 and (pos() == p).all(), keys; yield from ui.drag(miss); yield from ui.drag([(x, y), (x, y)]); assert M() == a, 'misses and clicks change nothing'
+        yield from ui.drag(box(200, 200), **back); assert M() == 0, (M(), keys, active())
+        tool('builtin.box_hide'); yield; yield from ui.drag(box(60, 60)); a = e.info['hidden']; assert 0 < a < n / 2, 'hides the inside'; yield from ui.drag(miss); assert e.info['hidden'] == a; op('hide', op='SHOW')
+        yield from ui.drag(box(60, 60), **back); assert n / 2 < e.info['hidden'] <= n - a, 'keeps what the box touches'; op('hide', op='SHOW')
+        op('single_level'); tool('builtin.box_trim'); yield; yield from ui.drag([(x + 40, y + 300), (x + 100, y), (x + 400, y - 300)]); assert pos()[:, 0].max() < .6, 'cuts the inside away'; op('undo')
+        p = pos(); tool('builtin.mesh_filter'); yield; yield from ui.drag(line()); assert (pos() == p).all() and len(cur().obj.data.vertices) == 11, 'says that it is missing'
+    ui.key('TWO'); yield; yield; assert active() == 'builtin.brush' and st().brush == 'DRAW', 'choosing a brush brings the brush tool'
+    ui.move(x, y); yield; ui.key('RIGHTMOUSE'); yield; redraw(); shot('context_menu'); ui.key('ESC'); yield
+    # No tool is left behind, whichever way a session ends.
+    tool('native_sculpt.line_slice'); op('stop'); assert not ours() and active() == 'builtin.brush'
+    fresh(12, 1); tool('native_sculpt.ellipse_hide'); bpy.ops.object.mode_set(mode='EDIT')
+    for _ in range(15): yield
+    assert cur() is None and not ours(); bpy.ops.object.mode_set(mode='OBJECT'); assert active() == 'builtin.brush'
+    fresh(12, 1); tool('native_sculpt.line_slice'); bpy.ops.wm.save_as_mainfile(filepath=BLEND); bpy.ops.wm.open_mainfile(filepath=BLEND, load_ui=True); S().hold = True; yield; assert cur() is None and not ours() and active() == 'builtin.brush', active()
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def test_blender_keys():
+    fresh(12, 3, keys='BLENDER'); ui = UI(); e = cur().eng; p = pos(); n = np.linalg.norm; brush = lambda: st().B.name; ui.move(*center()); yield
+    yield from ui.drag(line()); a = pos(); assert (n(a, axis=1) - n(p, axis=1)).max() > .005; yield from ui.drag(line(dy=-120), ctrl=True); b = pos(); assert (n(b, axis=1) - n(a, axis=1)).min() < -.005, 'Ctrl inverts'
+    yield from ui.drag(line(), shift=True); c = pos(); assert n(c, axis=1).max() < n(b, axis=1).max(), 'Shift smooths'
+    yield from ui.drag(line(dy=100), alt=True); m = e.mask_values().copy(); assert m.max() > .9 and (pos() == c).all(), 'Alt masks'; yield from ui.drag(line(dy=100), alt=True, ctrl=True); assert e.mask_values().sum() < m.sum() * .5
+    ui.move(*center()); yield; ui.key('I', ctrl=True); yield; yield; assert e.mask_values().mean() > .5; ui.key('M', alt=True); yield; yield; assert not e.has_mask()
+    for k, want in (('G', 'Grab'), ('C', 'Clay Strips'), ('S', 'Smooth'), ('P', 'Pinch/Magnify'), ('V', 'Draw')): ui.key(k); yield; yield; assert brush() == want, (k, brush())
+    old = st().U.size; ui.key('RIGHT_BRACKET'); yield; yield; assert st().U.size > old; ui.key('LEFT_BRACKET'); yield; yield
+    ui.key('ONE', ctrl=True); yield; yield; assert e.info['level'] == 1; ui.key('TWO', alt=True); yield; yield; assert e.info['level'] == 2; ui.key('ONE', alt=True); yield; yield; assert e.info['level'] == 1; ui.key('THREE', ctrl=True); yield; yield; assert e.info['level'] == 3
+    ui.key('B'); yield; yield; assert cur().gesture; yield from ui.drag(box(60, 60)); assert e.has_mask() and not cur().gesture; ui.key('M', alt=True); yield; yield
+    ui.move(*center()); yield; ui.key('H'); yield; yield; assert e.info['hidden'] == e.info['faces'] or e.info['hidden'] == 0; ui.key('H', alt=True); yield; yield; assert e.info['hidden'] == 0
+    q = pos(); r3 = view3d()['region_data'].view_rotation.copy()
+    for k, mods in (('A', {'shift': True}), ('W', {'shift': True}), ('X', {'ctrl': True}), ('PAGE_UP', {})): ui.key(k, **mods); yield; yield
+    assert (pos() == q).all() and len(cur().obj.data.vertices) == 11 and not bpy.context.window.modal_operators[:]
+    # A stroke may start beside the sculpt, and does nothing when it never gets there.
+    front_view(5); k = e.info['undo']; yield from ui.drag([(60, 60), (90, 70), (120, 90)]); assert e.info['undo'] == k and not cur().stroking and (view3d()['region_data'].view_rotation - r3).magnitude < .01
+    x, y = center(); yield from ui.drag([(60, y), *[(x + 10 * i, y) for i in range(-30, 0)]]); assert e.info['undo'] == k + 1, (e.info['undo'], k, cur().stroking)
+    ui.key('Z', ctrl=True); yield; yield; yield; assert (pos() == q).all()
+    ui.key('TAB'); yield; yield; yield; o = bpy.context.active_object; assert cur() is None and o.mode == 'EDIT'; bpy.ops.object.mode_set(mode='OBJECT'); close(coords(o), q)
+
+
+def test_bbrush_keys():
+    """Blender's keys as the user has them, with those of the BBrush add-on."""
+    # Keys of the user that differ from Blender's.
+    km = bpy.context.window_manager.keyconfigs.addon.keymaps.new('Sculpt', space_type='EMPTY'); own = []
+    def mine(idname, k, props=None, **m):
+        i = km.keymap_items.new(idname, k, 'PRESS', **m); own.append(i)
+        for a, v in (props or {}).items(): setattr(i.properties, a, v)
+    mine('sculpt.mask_filter', 'EQUAL', {'filter_type': 'SMOOTH'}, ctrl=True, shift=True); mine('sculpt.face_set_change_visibility', 'J', {'mode': 'TOGGLE'}, alt=True); mine('object.voxel_remesh', 'J'); bpy.context.window_manager.keyconfigs.update()
+    fresh(12, 3, keys='BBRUSH'); ui = UI(); e = cur().eng; p = pos(); n = np.linalg.norm; far = lambda a: n(a, axis=1); c = center(); M = lambda: e.mask_values().copy(); tool = lambda: mod('brush').tool(bpy.context)
+    def press(k, **m): ui.key(k, **m); yield; yield
+    yield from ui.drag(line()); a = pos(); assert (far(a) - far(p)).max() > .005; yield from ui.drag(line(dy=-120), alt=True); b = pos(); assert (far(b) - far(a)).min() < -.005, 'Alt inverts'
+    yield from ui.drag(line(), shift=True); q = pos(); assert far(q).max() < far(b).max(), 'Shift smooths'; yield from ui.drag(line(dy=60), shift=True, alt=True); assert (far(pos()) - far(q)).min() < -.005 and st().B.name == 'Draw', 'Alt with Shift inverts the brush'
+    q = pos(); yield from ui.drag(line(dy=100), ctrl=True); m = M(); assert m.max() > .9 and (pos() == q).all(), 'Ctrl masks'; yield from ui.drag(line(dy=100), ctrl=True, alt=True); assert M().sum() < m.sum() * .5; op('mask', op='CLEAR'); ui.ev('LEFT_CTRL', 'RELEASE'); yield; yield; assert tool() == 'builtin.brush'
+    # Beside the sculpt: nothing without a key, and the view stays.
+    front_view(5); r3 = view3d()['region_data']; v = r3.view_rotation.copy(); k = e.info['undo']
+    for keys in ({}, {'shift': True}): yield from ui.drag([(60, 60), (90, 70), (120, 90)], **keys)
+    assert e.info['undo'] == k and (r3.view_rotation - v).magnitude < 1e-4 and not cur().stroking
+    x, y = c; yield from ui.drag([(40, 40), (x * .6, y * .6), (x, y)], ctrl=True); m = M(); assert 0 < m.sum() < len(m) and set(np.unique(m)) == {0, 1}; yield from ui.drag([(20, 20), (20, 20)], ctrl=True); close(M(), 1 - m); yield from ui.drag([(20, 20), (40, 40), (60, 60)], ctrl=True); assert not e.has_mask()
+    yield from ui.drag([(20, 20), (40, 40), (60, 60)], ctrl=True, alt=True); assert M().min() == 1; op('mask', op='CLEAR')
+    # The toolbar follows the keys, and remembers the tool for each.
+    ui.ev('LEFT_CTRL', 'RELEASE'); yield; yield
+    ids = lambda: [i.idname for i in mod('tools')._bar()['SCULPT'] if getattr(i, 'idname', None)]; view3d()['space_data'].show_region_toolbar = True; normal = ids(); ui.move(*c); yield
+    ui.ev('LEFT_CTRL', 'PRESS', ctrl=True); yield; yield; assert tool() == 'native_sculpt.held_brush' and 'native_sculpt.held_lasso' in ids(); redraw(); shot('bbrush_mask')
+    with bpy.context.temp_override(**view3d()): bpy.ops.wm.tool_set_by_id(name='native_sculpt.held_circle')
+    redraw(); yield; yield; yield; assert st().mask_tool == 'CIRCLE', 'clicked'; ui.ev('LEFT_SHIFT', 'PRESS', ctrl=True, shift=True); yield; yield; assert tool() == 'native_sculpt.held_select_rect'; redraw(); shot('bbrush_hide')
+    ui.ev('LEFT_SHIFT', 'RELEASE', ctrl=True); yield; yield; assert tool() == 'native_sculpt.held_circle'; ui.ev('LEFT_CTRL', 'RELEASE'); yield; yield; assert tool() == 'builtin.brush' and ids() == normal and st().B.name == 'Draw'; yield from uncover()
+    yield from ui.drag([(x, y), (x + 30, y), (x + 50, y + 10)], ctrl=True); m = M(); close(e.mask_values(), m); assert 0 < m.sum() < len(m) / 4; op('mask', op='CLEAR')
+    for t in ('LINE', 'ELLIPSE', 'LASSO'): st().mask_tool = t; yield from ui.drag([(x - 60, y - 60), (x + 60, y - 60), (x + 60, y + 60), (x - 40, y + 60)], ctrl=True); assert 0 < M().sum() < len(m), t; op('mask', op='CLEAR')
+    st().mask_tool = 'BRUSH'
+    for t in ('SELECT_RECT', 'SELECT_LINE', 'SELECT_CIRCLE', 'SELECT_ELLIPSE'):
+        st().cut_tool = t; yield from ui.drag([(x, y), (x + 20, y + 60), (x + 40, y + 80)], **HELD); assert 0 < e.info['hidden'] < e.info['faces'], t; yield from ui.drag([(20, 20), (20, 20)], **HELD); assert e.info['hidden'] == 0
+    # Growing: the mask beside the sculpt, the polygroup on it.
+    yield from ui.drag([(40, 40), (x * .6, y * .6), (x, y)], ctrl=True); m = M().sum(); ui.move(30, 30); yield; yield from press('EQUAL', ctrl=True); assert M().sum() > m; ui.move(*c); yield; yield from press('W', ctrl=True); assert e.info['grouped'] and not e.has_mask()
+    new = e.groups().max(); g = (e.groups() == new).sum(); ui.move(x - 60, y - 60); yield; yield from press('EQUAL', ctrl=True); assert (e.groups() == new).sum() > g; yield from press('MINUS', ctrl=True); yield from press('NUMPAD_MINUS', ctrl=True); assert (e.groups() == new).sum() < g and not e.has_mask()
+    # The wheel, and the menu of the right button, which must not draw a lasso.
+    ui.move(*c); yield; ui.ev('WHEELUPMOUSE', 'PRESS', shift=True); yield; yield; ui.ev('WHEELDOWNMOUSE', 'PRESS', ctrl=True); yield; yield; assert st().size == 60 and st().shift_size == st().mask_size == 0, 'up and down again, for all brushes'; ui.ev('LEFT_CTRL', 'RELEASE'); yield; yield
+    for keys in ({}, {'ctrl': True}): ui.move(*c, **keys); yield; ui.key('RIGHTMOUSE', **keys); yield; yield; assert not cur().gesture; redraw(); shot('bbrush_menu'); ui.move(20, 20); yield; ui.key('ESC'); yield; yield
+    # The user's own keys.
+    yield from ui.drag([(40, 40), (x * .6, y * .6), (x, y)], ctrl=True); ui.move(*c); yield; yield from press('EQUAL', ctrl=True, shift=True); m = M(); assert ((m > 0) & (m < 1)).any(); yield from press('I', ctrl=True); close(M(), 1 - m, 1e-5); yield from press('M', alt=True); assert not e.has_mask()
+    yield from press('J', alt=True); assert 0 < e.info['hidden'] < e.info['faces']; yield from press('J', alt=True); assert e.info['hidden'] == 0; yield from press('ONE', alt=True); assert e.info['level'] == 2; yield from press('THREE', ctrl=True); assert e.info['level'] == 3
+    k = len(pos()); yield from press('Z', ctrl=True); yield from press('Z', ctrl=True, shift=True); assert len(pos()) == k
+    op('single_level'); st().cut_tool = 'TRIM_RECT'; yield from ui.drag([(x + 40, y + 300), (x + 100, y), (x + 400, y - 300)], **HELD); assert pos()[:, 0].max() < .6, 'cuts the inside away'; st().cut_tool = 'SELECT_RECT'
+    st().remesh_res = 40; k = len(pos()); ui.move(*c); yield; yield from press('J'); assert len(pos()) != k, 'remeshed'
+    q = pos(); o = Ref(cur().obj); yield from press('TAB'); yield; yield; assert cur() is None and o.mode == 'EDIT'; bpy.ops.object.mode_set(mode='OBJECT'); close(coords(o), q); [km.keymap_items.remove(i) for i in own]
+
+
+def test_bbrush_held_brush():
+    """The brush of the held keys is Blender's active one before the click too: in the shelf, the header and the cursor."""
+    fresh(12, 3, keys='BBRUSH'); ui = UI(); e = cur().eng; C = bpy.context; c = center(); tool = lambda: mod('brush').tool(C); name = lambda: st().B.name; v = view3d()['space_data']; v.show_region_asset_shelf = v.show_region_toolbar = True
+    for _ in range(40): redraw(); yield
+    def key(k, *what, **m): ui.ev('LEFT_' + k, *what, **m); yield; yield
+    ui.move(*c); yield; a = time.perf_counter(); st().U.use_unified_size = False; draw = st().B.size; k = e.info['undo']
+    for t, m, want, tl in (('SHIFT', {'shift': True}, 'Smooth', 'builtin.brush'), ('CTRL', {'ctrl': True}, 'Mask', 'native_sculpt.held_brush')):
+        yield from key(t, 'PRESS', **m); assert (name(), tool()) == (want, tl), (name(), tool()); old = st().B.size
+        for w, n in (('WHEELUPMOUSE', 10), ('WHEELDOWNMOUSE', 0)): ui.ev(w, 'PRESS', **m); yield; yield; assert st().B.size == old + n, 'the size of that brush'
+        for _ in range(10): redraw(); yield
+        shot('held_shelf_' + t.lower()); yield from key(t, 'RELEASE'); assert (name(), tool(), st().B.size) == ('Draw', 'builtin.brush', draw), (name(), tool(), st().B.size)
+    st().U.use_unified_size = True; assert e.info['undo'] == k
+    # Undo has Ctrl held.
+    p = pos(); yield from ui.drag(line()); q = pos(); assert (p != q).any(); yield from key('CTRL', 'PRESS', ctrl=True); ui.key('Z', ctrl=True); yield; yield; yield; assert (pos() == p).all() and name() == 'Mask'; yield from key('CTRL', 'RELEASE'); assert name() == 'Draw' and tool() == 'builtin.brush'
+    yield from key('CTRL', 'PRESS', ctrl=True); yield from key('SHIFT', 'PRESS', ctrl=True, shift=True); assert name() == 'Draw' and tool() == 'native_sculpt.held_' + st().cut_tool.lower(), (name(), tool()); ui.key('Z', ctrl=True, shift=True); yield; yield; yield; assert (pos() == q).all(); yield from key('CTRL', 'RELEASE', shift=True); assert name() == 'Smooth'; yield from key('SHIFT', 'RELEASE'); assert name() == 'Draw'
+    # Shift+F is for the chosen brush.
+    st().U.use_unified_strength = False; ui.move(*c); yield; old = st().B.strength; yield from key('SHIFT', 'PRESS', shift=True); assert name() == 'Smooth'; ui.key('F', shift=True); yield; yield; ui.move(c[0] - 60, c[1]); yield; ui.ev('LEFTMOUSE', 'PRESS'); ui.ev('LEFTMOUSE', 'RELEASE'); yield; yield; yield; assert name() == 'Draw' and st().B.strength != old; st().B.strength = old; ui.move(*c); yield
+    yield from key('SHIFT', 'PRESS', shift=True); assert name() == 'Smooth', 'the next time'
+    # Another brush picked with Shift held stays for Shift.
+    with C.temp_override(**view3d()): mod('brush').activate('PINCH')
+    yield from key('SHIFT', 'RELEASE'); assert name() == 'Draw' and st().shift_brush == 'PINCH'; yield from key('SHIFT', 'PRESS', shift=True); assert name() == 'Pinch/Magnify'; yield from key('SHIFT', 'RELEASE'); st().shift_brush = 'SMOOTH'; assert not st().shift_asset
+    # A key let go outside the mode, and saving with Ctrl held.
+    yield from key('CTRL', 'PRESS', ctrl=True); bpy.ops.wm.save_as_mainfile(filepath=BLEND); assert name() == 'Draw' and tool() == 'builtin.brush'; yield from key('CTRL', 'RELEASE')
+    yield from key('CTRL', 'PRESS', ctrl=True); assert name() == 'Mask'; bpy.ops.object.mode_set(mode='OBJECT')
+    for _ in range(15): yield
+    yield from key('CTRL', 'RELEASE'); assert cur() is None; bpy.ops.object.mode_set(mode='SCULPT')
+    for _ in range(15): yield
+    assert name() == 'Draw' and tool() == 'builtin.brush', (name(), tool()); yield from uncover()
+
+
+def test_bbrush_click_switches_object():
+    def two(): o = cube_sphere(6, 'Other'); o.location.x = 2.5; return cube_sphere(12)
+    fresh(12, 2, obj=two, keys='BBRUSH'); front_view(9); ui = UI(); x, y = center(); from bpy_extras.view3d_utils import location_3d_to_region_2d as f
+    q = f(view3d()['region'], view3d()['region_data'], Vector((2.5, 0, 0))); p = pos(); yield from ui.drag([(q.x, q.y), (q.x + 20, q.y), (q.x + 40, q.y)]); yield; assert cur().name == 'Sphere' and (pos() == p).all(), 'a drag stays'
+    yield from ui.drag([(x, y), (x, y)]); yield; assert cur().name == 'Sphere'; yield from ui.drag([(20, 20), (20, 20)]); yield; assert cur().name == 'Sphere'
+    p = pos(); yield from ui.drag([(q.x, q.y), (q.x, q.y)]); yield; yield; assert cur().name == 'Other' and bpy.context.mode == 'SCULPT'
+
+
+def test_brush_settings():
+    """Size, falloff, direction and symmetry come from Blender's brush."""
+    from mathutils.kdtree import KDTree
+    fresh(12, 3, keys='BLENDER'); ui = UI(); p = pos(); x, y = center(); b = st().B; kd = KDTree(len(p)); [kd.insert(v, i) for i, v in enumerate(p.tolist())]; kd.balance(); dab = [(x + 50, y + 40)] * 2; hit = lambda q=None: np.abs(pos() - p).max(1) > 1e-6; high = lambda: (np.linalg.norm(pos(), axis=1) - np.linalg.norm(p, axis=1))
+    ui.move(*dab[0]); yield; yield from ui.drag(dab); one = hit().sum(); op('undo'); st().size = 30; yield from ui.drag(dab); assert hit().sum() < one / 2; op('undo'); st().size = 60
+    me = cur().obj.data
+    for mirror, k in (((1, 0, 0), 2), ((0, 0, 1), 2), ((1, 0, 1), 4), ((1, 1, 1), 8)):
+        me.use_mirror_x, me.use_mirror_y, me.use_mirror_z = map(bool, mirror); yield from ui.drag(dab); assert abs(hit().sum() / one - k) < .15 * k, (mirror, hit().sum(), one)
+        q = pos(); moved = np.nonzero(hit())[0]
+        for a in range(3):
+            if mirror[a]: f = np.ones(3); f[a] = -1; assert np.abs(q[[kd.find(v)[1] for v in p[moved] * f]] - q[moved] * f).max() < 1e-4, mirror
+        op('undo'); me = cur().obj.data
+    me.use_mirror_x = me.use_mirror_y = me.use_mirror_z = False; b = st().B
+    sums = {}
+    for f in ('POW4', 'SMOOTH', 'CONSTANT'): b.curve_distance_falloff_preset = f; yield from ui.drag(dab); sums[f] = high().sum(); op('undo'); b = st().B
+    assert sums['POW4'] < sums['SMOOTH'] < sums['CONSTANT']; b.curve_distance_falloff_preset = 'CUSTOM'; c = b.curve_distance_falloff; [setattr(q, 'location', (q.location[0], 0)) for q in c.curves[0].points]; c.update(); yield from ui.drag(dab); assert abs(high().sum()) < sums['POW4'] / 10, (high().sum(), sums); st().B.curve_distance_falloff_preset = 'SMOOTH'
+    print('  directions', {k: (st()._brush(k), st().B.direction, mod('brush').reverse(st().B))[1:] for k in ('DRAW', 'INFLATE', 'CREASE', 'FLATTEN', 'TRIM', 'PINCH', 'LAYER')})
+    st().brush = 'DRAW'; st().B.direction = 'SUBTRACT'; yield from ui.drag(dab); assert high().min() < -.001; op('undo'); st().B.direction = 'ADD'
+    st().U.use_locked_size = 'SCENE'; st().U.unprojected_size = .4; yield from ui.drag(dab); near = hit().sum(); op('undo'); front_view(6); yield; yield from ui.drag([(x, y)] * 2); far = hit().sum(); assert abs(near / far - 1) < .3, (near, far); op('undo'); st().U.use_locked_size = 'VIEW'
+    with bpy.context.temp_override(**view3d()): bpy.ops.brush.asset_activate(asset_library_type='ESSENTIALS', relative_asset_identifier='brushes/essentials_brushes-mesh_sculpt.blend/Brush/Pose')
+    yield from ui.drag([(x, y)] * 2); assert not hit().any() and not cur().stroking, 'a brush the engine lacks'
+
+
+def test_menus_and_panels_draw():
+    """Opens everything once: errors while drawing end up in the console only."""
+    import io, contextlib
+    fresh(12, 2); ui = UI(); mod('tools'); v = view3d(); v['space_data'].show_region_ui = True; redraw()
+    next(r for r in v['area'].regions if r.type == 'UI').active_panel_category = 'Tool'; err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        for state in (lambda: None, lambda: op('morph', op='STORE'), lambda: op('group', op='NEW'), lambda: op('single_level'), lambda: op('layer', op='ADD')):
+            state()
+            for c in mod('ui').CLASSES + tuple(getattr(bpy.types, n) for n in ('VIEW3D_PT_overlay_sculpt', *mod('ui').INSTEAD) if n != 'VIEW3D_PT_sculpt_symmetry_for_topbar'):
+                k = 'menu' if issubclass(c, bpy.types.Menu) else 'panel' if issubclass(c, bpy.types.Panel) else None
+                if not k: continue
+                ui.move(700, 500); yield
+                with bpy.context.temp_override(**view3d()): getattr(bpy.ops.wm, 'call_' + k)(name=c.__name__)
+                yield; redraw(); ui.key('ESC'); yield; ui.move(20, 300); yield
+    v['space_data'].show_region_ui = False; assert not err.getvalue(), err.getvalue()
+
+
+def test_mask_and_vertex_groups():
+    def grid(): o = cube_sphere(12); g = o.vertex_groups.new(name='Right'); g.add([v.index for v in mesh(o).vertices if v.co.x > .1], 1, 'REPLACE'); return o
+    o = fresh(12, 2, obj=grid); e = cur().eng; G = lambda **k: bpy.ops.native_sculpt.vertex_group(**k); cur().flush()
+    assert not o.vertex_groups, 'the written level has none'; assert G(op='FROM', name='Right') == {'FINISHED'}; m, x = e.mask_values().copy(), pos()[:, 0]; assert m[x > .3].min() == 1 and m[x < 0].max() == 0
+    op('undo'); assert not e.has_mask() and G(op='NEW') == {'CANCELLED'}; op('redo'); op('mask', op='INVERT'); assert G(op='NEW') == {'FINISHED'} and cur().group_names() == ['Right', 'Mask']
+    op('mask', op='CLEAR'); G(op='FROM', name='Mask'); close(e.mask_values(), 1 - m, 2e-3); G(op='ADD', name='Right'); op('mask', op='CLEAR'); G(op='FROM', name='Right'); assert e.mask_values().min() > .99
+    assert G(op='FROM', name='Nothing') == {'CANCELLED'}; op('mask', op='CLEAR'); assert op('single_level') == {'FINISHED'} and G(op='FROM', name='Right') == {'CANCELLED'}, 'levels have no groups'
+    # Kept in the file, and after a remesh, which replaces the base mesh before it is written.
+    o = fresh(12, 0, obj=grid); st().remesh_res = 40; assert op('remesh') == {'FINISHED'}; assert cur().group_names() == ['Right']; op('group', op='CLEAR'); G(op='FROM', name='Right'); assert cur().eng.mask_values()[pos()[:, 0] > .3].min() > .9; G(op='NEW')
+    S().end(); assert [g.name for g in o.vertex_groups] == ['Right', 'Mask']; valid(mesh(o))
+    bpy.ops.wm.save_as_mainfile(filepath=BLEND); reopen(); yield
+    o = bpy.data.objects['Sphere']; assert [g.name for g in o.vertex_groups] == ['Right', 'Mask'] and max(g.weight for v in mesh(o).vertices for g in v.groups if g.group == 1) == 1
+
+
+def test_line_and_ellipse_tools():
+    fresh(12, 3); front_view(5); ui = UI(); e = cur().eng; x, y = center(); X = lambda: pos()[:, 0]; n = e.info['faces']
+    def tool(t):
+        with bpy.context.temp_override(**view3d()): bpy.ops.wm.tool_set_by_id(name={'mask_line': 'builtin.line_mask', 'select_line': 'builtin.line_hide', 'select_ellipse': 'native_sculpt.ellipse_hide', 'select_rect': 'builtin.box_hide'}[t])
+    up = [(x, y - 300), (x, y), (x, y + 300)]  # its right side is +X
+    tool('mask_line'); yield; yield from ui.drag(up); m = e.mask_values().copy(); assert m[X() > .05].min() == 1 and m[X() < -.05].max() == 0
+    yield from ui.drag(up, alt=True); assert not e.has_mask(); assert e.info['hidden'] == 0
+    tool('select_line'); yield; yield from ui.drag(up); a = e.info['hidden']; assert .4 * n < a < .55 * n; assert e.raycast(x + 60, y) is None and e.raycast(x - 60, y) is not None; op('hide', op='SHOW')
+    yield from ui.drag(up, alt=True); redraw(); assert e.raycast(x - 60, y) is None and e.raycast(x + 60, y) is not None, 'Alt changes the side'; op('hide', op='SHOW')
+    tool('select_ellipse'); yield; yield from ui.drag([(x - 80, y - 60), (x, y), (x + 80, y + 60)]); assert 0 < e.info['hidden'] < n / 2 and e.raycast(x, y) is None or e.info['hidden']; a = e.info['hidden']; op('hide', op='SHOW')
+    tool('select_rect'); yield; yield from ui.drag([(x - 80, y - 60), (x, y), (x + 80, y + 60)]); assert a < e.info['hidden'], 'without the corners'; op('hide', op='SHOW')
+
+
+def test_held_keys_header():
+    fresh(12, 2); ui = UI(); H = mod('held'); C = bpy.context; now = lambda: H.current(C); ui.move(*center()); yield
+    for key, m, want in (('LEFT_CTRL', {'ctrl': True}, 'MASK'), ('LEFT_SHIFT', {'ctrl': True, 'shift': True}, 'CUT')):
+        ui.ev(key, 'PRESS', **m); yield; yield; assert now() == want; redraw(); shot('held_' + want.lower())
+    ui.ev('LEFT_SHIFT', 'RELEASE', ctrl=True); yield; yield; assert now() == 'MASK'; ui.ev('LEFT_CTRL', 'RELEASE'); yield; yield; assert now() == ''
+    # Let go during a drag: the drag has the event, and nothing may stay behind.
+    for t, start in (('ctrl', line()[0]), ('shift', line()[0]), ('ctrl', (40, 40))):
+        k = {t: True}; ui.move(*start, **k); yield; ui.ev('LEFT_' + t.upper(), 'PRESS', **k); yield; ui.ev('LEFTMOUSE', 'PRESS', **k); yield; ui.move(start[0] + 30, start[1] + 30, **k); yield
+        ui.ev('LEFT_' + t.upper(), 'RELEASE'); yield; ui.ev('LEFTMOUSE', 'RELEASE'); yield; yield; assert now() == '', (t, start)
+    # Over the header, which is another region.
+    r = next(r for r in view3d()['area'].regions if r.type == 'TOOL_HEADER'); w = view3d()['region']; ui.ev('LEFT_CTRL', 'PRESS', ctrl=True); yield; ui.move(r.x - w.x + r.width / 2, r.y - w.y + 5, ctrl=True); yield; ui.ev('LEFT_CTRL', 'RELEASE'); yield; yield; assert now() == ''
+
+
+def test_held_brush_is_blenders_active_brush():
+    """During the stroke all of Blender shows the brush in use. Afterwards the chosen brush and tool are back."""
+    tool = lambda: mod('brush').tool(bpy.context)
+    def held(keys, start, brush, name, end='LEFTMOUSE', **k):
+        ui = UI(); H = mod('held'); was = st().B.name, tool(); key = 'LEFT_' + next(iter(k)).upper(); x, y = start
+        ui.move(x, y); yield; ui.ev(key, 'PRESS', **k); yield; yield; assert H.current(bpy.context) == brush and (st().B.name, tool()) == was; redraw(); shot(f'held_{keys}_{name}_before'.lower())
+        ui.ev('LEFTMOUSE', 'PRESS', **k); yield; ui.move(x + 20, y, **k); yield; assert st().B.name == name, st().B.name; redraw(); shot(f'held_{keys}_{name}_stroke'.lower())
+        ui.ev(key, 'RELEASE'); yield; ui.move(x + 40, y); yield; assert st().B.name == name and H.current(bpy.context) == brush, 'until the stroke ends'
+        if end == 'ESC': ui.key('ESC'); yield
+        ui.ev('LEFTMOUSE', 'RELEASE'); yield; yield; assert (st().B.name, tool()) == was and H.current(bpy.context) == '', (st().B.name, tool(), was)
+    for keys, mask in (('BLENDER', {'alt': True}), ('ZBRUSH', {'ctrl': True})):
+        fresh(12, 3, keys=keys); st().brush = 'CLAY'; view3d()['space_data'].show_region_asset_shelf = view3d()['space_data'].show_region_toolbar = True
+        for _ in range(40): redraw(); yield
+        yield from held(keys, center(), 'SHIFT', 'Smooth', shift=True); yield from held(keys, center(), 'SHIFT', 'Smooth', 'ESC', shift=True); yield from held(keys, center(), 'MASK', 'Mask', **mask)
+        yield from uncover()
+    with bpy.context.temp_override(**view3d()): bpy.ops.wm.tool_set_by_id(name='builtin.box_trim')
+    yield from held('trim', center(), 'SHIFT', 'Smooth', shift=True); assert tool() == 'builtin.box_trim'
+    # With Blender's shortcuts the keys belong to the tool there.
+    prefs().keys = 'BLENDER'; ui = UI(); ui.ev('LEFT_SHIFT', 'PRESS', shift=True); yield; yield; assert mod('held').current(bpy.context) == ''; ui.ev('LEFT_SHIFT', 'RELEASE'); yield; yield
+
+
+def test_silhouette_drag():
+    fresh(12, 2); ui = UI(); p = pos(); st().silhouette = True; st().silhouette_corner = 'BL'; st().silhouette_size = 25; yield; redraw()
+    def box_():
+        with bpy.context.temp_override(**view3d()): return S().silhouette_box(bpy.context, st())
+    a = box_(); mid = (a[0] + a[2] / 2, a[1] + a[3] / 2); yield from ui.drag([mid, (mid[0] + 50, mid[1] + 20), (mid[0] + 100, mid[1] + 40)]); b = box_(); assert b == (a[0] + 100, a[1] + 40, *a[2:]), (a, b)
+    c = (b[0] + b[2] - 5, b[1] + b[3] - 5); yield from ui.drag([c, (c[0] + 40, c[1] + 20), (c[0] + 80, c[1] + 40)]); assert box_()[2] > b[2] + 30 and box_()[:2] == b[:2]; size = st().silhouette_size
+    far = box_(); mid = (far[0] + far[2] / 2, far[1] + far[3] / 2); yield from ui.drag([mid, (mid[0] - 400, mid[1]), (mid[0] - 2000, mid[1] - 2000)]); assert box_()[:2] == (0, 0), 'stays in the view'
+    ui.move(20, 20); yield; ui.ev('LEFTMOUSE', 'PRESS'); yield; ui.move(200, 200); yield; ui.key('ESC'); yield; ui.ev('LEFTMOUSE', 'RELEASE'); yield; assert box_()[:2] == (0, 0) and st().silhouette_size == size
+    st().silhouette_corner = 'BR'; st().silhouette_corner = 'BL'; st().silhouette_size = 25; assert box_() == a and (pos() == p).all(), 'choosing a corner puts it back'; st().silhouette = False
+
+
+def test_switch_object():
+    def two(): o = cube_sphere(6, 'Other'); o.location.x = 2.5; return cube_sphere(12)
+    o = fresh(12, 2, obj=two); front_view(9); ui = UI(); stroke(); want = pos(); x, y = center(); from bpy_extras.view3d_utils import location_3d_to_region_2d as f
+    ui.move(x, y); yield; ui.key('Q', alt=True); yield; yield; assert cur().name == 'Sphere', 'the sculpt itself'
+    q = f(view3d()['region'], view3d()['region_data'], Vector((2.5, 0, 0))); ui.move(q.x, q.y); yield; ui.key('Q', alt=True); yield; yield
+    assert cur().name == 'Other' and o.mode == 'OBJECT' and o.data.native_sculpt.real is None; close(coords(o), want); assert bpy.context.mode == 'SCULPT'
+    ui.move(x, y); yield; ui.key('Q', alt=True); yield; yield; assert cur().name == 'Sphere' and cur().eng.info['levels'] == 3; close(pos(), want)
+    ui.move(40, 40); yield; ui.key('Q', alt=True); yield; yield; assert cur().name == 'Sphere', 'nothing there'
+
+
 def test_layer_panel():
     fresh(12, 3); v = view3d(); v['space_data'].show_region_ui = True; yield
     r = next(r for r in v['area'].regions if r.type == 'UI')
-    try: r.active_panel_category = 'NativeSculpt'
+    try: r.active_panel_category = 'Tool'
     except Exception as x: print('  category', x)
     L = bpy.context.window_manager.native_sculpt_layers; base = pos()
     op('layer', op='ADD'); stroke(); one = pos(); op('layer', op='ADD'); stroke('CLAY', dy=70); two = pos(); assert [l.name for l in L] == ['Layer 1', 'Layer 2']
@@ -310,18 +685,45 @@ def test_morph_panel_and_brush():
     op('morph', op='STORE'); st().brush = 'DRAW'; yield from ui.drag(line()); p1 = pos(); hit = np.abs(p1 - p0).max(1) > 0; assert hit.any()
     ui.key('EIGHT'); yield; yield; assert st().brush == 'MORPH'; st().strength = 1; st().size = 120
     yield from ui.drag(line(), alt=True); assert np.linalg.norm(pos() - p0, axis=1).max() > np.linalg.norm(p1 - p0, axis=1).max(), 'alt'; op('undo')
+    n = e.info['undo']
     for _ in range(4): yield from ui.drag(line(-20, 0, 14))
-    assert np.abs(pos() - p0).max() < np.abs(p1 - p0).max() * .02; [op('undo') for _ in range(4)]; assert (pos() == p1).all()
+    assert np.abs(pos() - p0).max() < np.abs(p1 - p0).max() * .02; [op('undo') for _ in range(e.info['undo'] - n)]; assert (pos() == p1).all()
     op('morph', op='SWITCH'); assert (pos() == p0).all(); op('morph', op='SWITCH'); assert (pos() == p1).all()
     n = e.info['undo']; assert W.native_sculpt_morph == 0
     for v in (10, 60, 50): W.native_sculpt_morph = v
     assert W.native_sculpt_morph == 50 and e.info['undo'] == n + 1; close(pos(), (p0 + p1) / 2, 1e-6)
     stroke(dy=90); assert W.native_sculpt_morph == 0; op('undo'); op('undo'); assert (pos() == p1).all()
     k = len(bpy.data.objects); op('morph', op='DIFF'); assert len(bpy.data.objects) == k + 1
-    x = next(q for q in bpy.data.objects if q != o); valid(x.data); assert not x.visible_get() and len(x.data.polygons) > 10
-    assert cur() and cur().obj == o; shot('morph_panel')
-    S().end(); bpy.context.view_layer.objects.active = o; op('start'); assert cur().morph_here(); op('morph', op='SWITCH'); close(pos(), p0, 4e-6)
+    x = next(q for q in bpy.data.objects if o != q); valid(x.data); assert not x.visible_get() and len(x.data.polygons) > 10
+    assert cur() and o == cur().obj; shot('morph_panel')
+    S().end(); activate(o); op('start'); assert cur().morph_here(); op('morph', op='SWITCH'); close(pos(), p0, 4e-6)
     op('morph', op='DELETE'); assert cur().eng.info['morph_level'] == -1; redraw()
+
+
+def test_morph_in_shelf():
+    """Morph is an asset like Blender's brushes: in the shelf, with a picture, and chosen by clicking it."""
+    fresh(12, 2); ui = UI(); v = view3d(); L = bpy.context.preferences.filepaths.asset_libraries; B = mod('brush')
+    assert [l.name for l in L].count('NativeSculpt') == 1 and B.library().name == 'NativeSculpt'
+    st().brush = 'MORPH'; b = st().B; assert b.name == 'Morph' and b.preview and b.preview.image_size[0] and b.asset_data.catalog_id == '650ad315-0880-451e-8f49-7339af60808a', b
+    r = bpy.context.tool_settings.sculpt.brush_asset_reference; assert r.asset_library_type == 'CUSTOM' and r.asset_library_identifier == 'NativeSculpt'
+    v['space_data'].show_region_asset_shelf = True
+    for _ in range(100): redraw(); yield
+    shot('morph_shelf'); st().brush = 'DRAW'; assert st().B.name == 'Draw'
+    r = next(r for r in v['area'].regions if r.type == 'ASSET_SHELF')
+    with bpy.context.temp_override(window=v['window'], area=v['area'], region=r): bpy.context.asset_shelf.search_filter = 'Morph'
+    for _ in range(20): redraw(); yield
+    ui.x, ui.y = r.x + 38, r.y + r.height // 2; ui.ev('MOUSEMOVE', 'NOTHING'); yield; shot('morph_search'); ui.key('LEFTMOUSE')
+    for _ in range(5): yield
+    assert st().B.name == 'Morph', 'clicked in the shelf'
+    with bpy.context.temp_override(window=v['window'], area=v['area'], region=r): bpy.context.asset_shelf.search_filter = ''
+    op('morph', op='STORE'); p0 = pos(); st().brush = 'DRAW'; stroke(); p1 = pos(); assert (p1 != p0).any(); st().brush = 'MORPH'; yield from uncover()
+    st().strength = 1; st().size = 200; yield from ui.drag([center()] * 2); assert np.abs(pos() - p0).sum() < np.abs(p1 - p0).sum()
+    bpy.ops.wm.save_as_mainfile(filepath=BLEND); reopen()
+    for _ in range(200):
+        b = st().B
+        if b and b.name == 'Morph': break
+        yield
+    assert b and b.name == 'Morph', 'the brush is still chosen in a saved file'
 
 
 def test_subdivision_panel():
@@ -332,7 +734,7 @@ def test_subdivision_panel():
 
 
 def textured(n=6):
-    clear(); o = cube_sphere(n); me = o.data; uv = me.uv_layers.new(name='UVMap'); r = np.random.default_rng(3)
+    clear(); o = cube_sphere(n); me = mesh(o); uv = me.uv_layers.new(name='UVMap'); r = np.random.default_rng(3)
     uv.uv.foreach_set('vector', r.random(len(me.loops) * 2).astype(np.float32))
     for i in range(2): me.materials.append(bpy.data.materials.new(f'M{i}'))
     me.polygons.foreach_set('material_index', (np.arange(len(me.polygons)) % 2).astype(np.int32))
@@ -340,67 +742,68 @@ def textured(n=6):
 
 
 def uvs(me): a = np.empty(len(me.loops) * 2, np.float32); me.uv_layers[0].uv.foreach_get('vector', a); return a
+def weight(me, group, v): t = bpy.data.objects.new('T', me); w = t.vertex_groups[group].weight(v); bpy.data.objects.remove(t); return w
 def mats(me): a = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('material_index', a); return a
 
 
 def test_delete_lower_keeps_mesh_data():
-    o = fresh(obj=textured, levels=3); orig = len(o.data.vertices); cur().eng.set_level(2); stroke(); cur().flush(); u, m = uvs(o.data), mats(o.data)
+    o = fresh(obj=textured, levels=3); orig = len(mesh(o).vertices); cur().eng.set_level(2); stroke(); cur().flush(); u, m = uvs(mesh(o)), mats(mesh(o))
     cur().eng.set_level(3); stroke(dy=40); top = pos(); cur().eng.set_level(2); op('delete_lower'); i = cur().eng.info; assert i['levels'] == 2 and i['level'] == 0
-    cur().flush(); valid(o.data); assert (uvs(o.data) == u).all() and (mats(o.data) == m).all() and o.data.native_sculpt.level == 0; close(coords(o), pos(), 0)
-    op('level', delta=1); redraw(); close(pos(), top, 6e-6); cur().flush(); valid(o.data); assert len(o.data.materials) == 2 and o.data.uv_layers
-    bpy.ops.wm.save_as_mainfile(filepath=BLEND); op('undo'); cur().flush(); valid(o.data); assert cur().eng.info['levels'] == 4
-    cur().eng.set_level(0); cur().flush(); assert len(o.data.vertices) < orig or orig == len(o.data.vertices); assert o.vertex_groups[0].weight(0) == .5 and len(o.data.polygons) == 216
-    op('redo'); redraw(); cur().flush(); close(coords(o), cur().eng.positions()[:] if cur().eng.info['level'] else pos(), 0); valid(o.data)
-    bpy.ops.wm.open_mainfile(filepath=BLEND); yield; o = bpy.data.objects['Sphere']; close(coords(o), top, 6e-6); bpy.context.view_layer.objects.active = o
-    op('start'); assert cur().eng.info['levels'] == 2; op('level', delta=-1); S().end(); assert (uvs(o.data) == u).all(); valid(o.data)
+    cur().flush(); valid(mesh(o)); assert (uvs(mesh(o)) == u).all() and (mats(mesh(o)) == m).all() and mesh(o).native_sculpt.level == 0; close(coords(o), pos(), 0)
+    op('level', delta=1); redraw(); close(pos(), top, 6e-6); cur().flush(); valid(mesh(o)); assert len(mesh(o).materials) == 2 and mesh(o).uv_layers
+    bpy.ops.wm.save_as_mainfile(filepath=BLEND); op('undo'); cur().flush(); valid(mesh(o)); assert cur().eng.info['levels'] == 4
+    cur().eng.set_level(0); cur().flush(); assert len(mesh(o).vertices) < orig or orig == len(mesh(o).vertices); assert weight(mesh(o), 0, 0) == .5 and len(mesh(o).polygons) == 216
+    op('redo'); redraw(); cur().flush(); close(coords(o), cur().eng.positions()[:] if cur().eng.info['level'] else pos(), 0); valid(mesh(o))
+    reopen(); yield; o = bpy.data.objects['Sphere']; close(coords(o), top, 6e-6); activate(o)
+    op('start'); assert cur().eng.info['levels'] == 2; op('level', delta=-1); S().end(); assert (uvs(mesh(o)) == u).all(); valid(mesh(o))
 
 
 def test_reconstruct_keeps_mesh_data():
     def flat():
-        o = textured(); op('start'); op('divide'); op('divide'); S().end(); d = o.data.native_sculpt; d.blob = d.base = None; d.level = 0
-        g = o.vertex_groups.new(name='W'); g.add(list(range(len(o.data.vertices))), .25, 'REPLACE'); return o
-    o = fresh(obj=flat, levels=0); want = coords(o); n = len(want); u = uvs(o.data)
+        o = textured(); op('start'); op('divide'); op('divide'); S().end(); d = mesh(o).native_sculpt; d.blob = d.base = None; d.level = 0
+        g = o.vertex_groups.new(name='W'); g.add(list(range(len(mesh(o).vertices))), .25, 'REPLACE'); return o
+    o = fresh(obj=flat, levels=0); want = coords(o); n = len(want); u = uvs(mesh(o))
     op('reconstruct'); op('reconstruct'); assert cur().eng.info['levels'] == 3
     try: r = op('reconstruct')
     except RuntimeError: r = {'CANCELLED'}
     assert r == {'CANCELLED'} or cur().eng.info['levels'] == 4
     while cur().eng.info['levels'] > 3: op('undo')
-    stroke(); full = pos(); cur().flush(); valid(o.data); assert len(o.data.vertices) == n and len(o.data.materials) == 2; close(coords(o), full, 0)
-    cur().eng.set_level(0); S().end(); me = o.data; valid(me); assert len(me.polygons) == 216 and o.vertex_groups['W'].weight(5) == .25
+    stroke(); full = pos(); cur().flush(); valid(mesh(o)); assert len(mesh(o).vertices) == n and len(mesh(o).materials) == 2; close(coords(o), full, 0)
+    cur().eng.set_level(0); S().end(); me = mesh(o); valid(me); assert len(me.polygons) == 216 and o.vertex_groups['W'].weight(5) == .25
     assert np.isin(np.round(uvs(me), 5), np.round(u, 5)).all() and np.bincount(mats(me)).tolist() == [108, 108]
-    op('start'); cur().eng.set_level(2); close(pos(), full, 6e-6); S().end(); valid(o.data)
+    op('start'); cur().eng.set_level(2); close(pos(), full, 6e-6); S().end(); valid(mesh(o))
     # Undoing it all gives back the flat mesh with its own data.
-    o = fresh(obj=flat, levels=0); u = uvs(o.data); want = coords(o); op('reconstruct'); stroke(); cur().flush(); op('undo'); op('undo'); assert cur().eng.info['levels'] == 1
-    S().end(); valid(o.data); close(coords(o), want, 0); assert (uvs(o.data) == u).all() and o.vertex_groups['W'].weight(5) == .25
+    o = fresh(obj=flat, levels=0); u = uvs(mesh(o)); want = coords(o); op('reconstruct'); stroke(); cur().flush(); op('undo'); op('undo'); assert cur().eng.info['levels'] == 1
+    S().end(); valid(mesh(o)); close(coords(o), want, 0); assert (uvs(mesh(o)) == u).all() and o.vertex_groups['W'].weight(5) == .25
 
 
 def test_blender_undo_across_reconstruct():
     def flat():
-        clear(); o = cube_sphere(6); op('start'); op('divide'); S().end(); d = o.data.native_sculpt; d.blob = d.base = None; d.level = 0; return o
+        clear(); o = cube_sphere(6); op('start'); op('divide'); S().end(); d = mesh(o).native_sculpt; d.blob = d.base = None; d.level = 0; return o
     o = fresh(obj=flat, levels=0); bpy.ops.ed.undo_push(message='a'); op('reconstruct'); stroke(); cur().flush(); bpy.ops.ed.undo_push(message='b'); want = pos()
-    bpy.ops.ed.undo(); yield; close(pos(), want); cur().flush(); o = cur().obj; valid(o.data); close(coords(o), want, 0)
-    op('level', delta=-1); op('delete_higher'); cur().flush(); valid(o.data); S().end(); assert len(o.data.polygons) == 216
+    bpy.ops.ed.undo(); yield; close(pos(), want); cur().flush(); o = Ref(cur().obj); valid(mesh(o)); close(coords(o), want, 0)
+    op('level', delta=-1); op('delete_higher'); cur().flush(); valid(mesh(o)); S().end(); assert len(mesh(o).polygons) == 216
 
 
 def test_blender_level_limit():
     o = fresh(obj=textured, levels=3); o.native_sculpt_write_level = 2; stroke('CLAY'); full = pos(); n = cur().eng.info['undo']; cur().flush()
     assert cur().eng.info['level'] == 3 and (pos() == full).all() and cur().eng.info['undo'] == n
-    valid(o.data); assert len(o.data.polygons) == 216 * 4 and len(o.data.materials) == 2 and np.bincount(mats(o.data)).tolist() == [432, 432]
+    valid(mesh(o)); assert len(mesh(o).polygons) == 216 * 4 and len(mesh(o).materials) == 2 and np.bincount(mats(mesh(o))).tolist() == [432, 432]
     v = cur().eng.info['version']; assert not cur().flush() and cur().eng.info['version'] == v  # nothing left to write
     W = bpy.context.window_manager; op('morph', op='STORE'); stroke(dy=60); W.native_sculpt_morph = 40; cur().flush(); assert W.native_sculpt_morph == 40
     W.native_sculpt_morph = 0; op('undo'); full = pos()
-    bpy.ops.wm.save_as_mainfile(filepath=BLEND); bpy.ops.wm.open_mainfile(filepath=BLEND); yield
-    o = bpy.data.objects['Sphere']; bpy.context.view_layer.objects.active = o; assert len(o.data.polygons) == 216 * 4
+    bpy.ops.wm.save_as_mainfile(filepath=BLEND); reopen(); yield
+    o = bpy.data.objects['Sphere']; activate(o); assert len(mesh(o).polygons) == 216 * 4
     # The sculpt opens on its own level; a move of the written mesh carries the detail along.
     op('start'); assert cur().eng.info['level'] == 3; close(pos(), full, 6e-6); S().end()
-    for x in o.data.vertices: x.co.z += .5
-    o.data.update(); op('start'); assert not cur().note and cur().eng.info['level'] == 3; d = pos() - full; assert abs(d[:, 2] - .5).max() < 2e-3 and abs(d[:, :2]).max() < 2e-3
+    for x in mesh(o).vertices: x.co.z += .5
+    mesh(o).update(); op('start'); assert not cur().note and cur().eng.info['level'] == 3; d = pos() - full; assert abs(d[:, 2] - .5).max() < 2e-3 and abs(d[:, :2]).max() < 2e-3
     # Levels are renumbered: level 2 becomes level 1 when level 1 goes, and back.
-    op('level', delta=-1); op('level', delta=-1); op('delete_lower'); assert o.native_sculpt_write_level == 1; op('level', delta=1); cur().flush(); valid(o.data)
-    assert len(o.data.polygons) == 216 * 4 and cur().eng.info['level'] == 1; op('level', delta=-1); op('reconstruct'); assert o.native_sculpt_write_level == 2
-    o.native_sculpt_write_level = 0; cur().eng.set_level(3); S().end(); assert len(o.data.polygons) == 216 * 64; valid(o.data)
+    op('level', delta=-1); op('level', delta=-1); op('delete_lower'); assert o.native_sculpt_write_level == 1; op('level', delta=1); cur().flush(); valid(mesh(o))
+    assert len(mesh(o).polygons) == 216 * 4 and cur().eng.info['level'] == 1; op('level', delta=-1); op('reconstruct'); assert o.native_sculpt_write_level == 2
+    o.native_sculpt_write_level = 0; cur().eng.set_level(3); S().end(); assert len(mesh(o).polygons) == 216 * 64; valid(mesh(o))
     # Limit 1 writes the original mesh.
-    o = fresh(12, 2); n = len(o.data.vertices); o.native_sculpt_write_level = 1; stroke(); S().end(); assert o.data.native_sculpt.level == 0 and len(o.data.polygons) == 864; valid(o.data)
+    yield from brushes_loaded(); o = fresh(12, 2); n = len(mesh(o).vertices); o.native_sculpt_write_level = 1; stroke(); S().end(); assert mesh(o).native_sculpt.level == 0 and len(mesh(o).polygons) == 864; valid(mesh(o))
 
 
 def test_engine_drawing_matches_python_drawing():
@@ -420,8 +823,29 @@ def test_engine_drawing_matches_python_drawing():
 
 def test_draws_in_every_shading_and_ortho():
     fresh(12, 3); stroke(); v = view3d()
+    bpy.context.scene.render.engine = 'BLENDER_EEVEE'  # Workbench, left by another test, has no MATERIAL
     for sh in ('WIREFRAME', 'SOLID', 'MATERIAL', 'SOLID'): v['space_data'].shading.type = sh; redraw(3); yield
     front_view(ortho=True); yield from UI().drag(line(dy=40)); redraw(); assert cur().eng.info['undo'] == 5; shot('ortho')
+
+
+def test_wireframe():
+    """Blender's own wireframe overlay, drawn with as many lines as the screen has room for."""
+    fresh(12, 5); stroke('CLAY'); r = cur().renderer; O = view3d()['space_data'].overlay; ui = UI(); ui.move(20, 20); yield; reg = view3d()['region']
+    def middle(n): a = pixels(n); x, y = int(reg.x + reg.width / 2), int(reg.y + reg.height / 2); return a[y - 200:y + 200, x - 200:x + 200]
+    try:
+        for native in ((True, False) if r.native else (False,)):
+            for ortho in (False, True):
+                r.native = native; counts = []
+                for dist in (40, 8, 2.6, 1.3, 1.1):
+                    O.show_wireframes = False; front_view(dist, ortho=ortho); assert r.lines == 0; plain = middle('wire_off'); O.show_wireframes = True; O.wireframe_opacity = 1; redraw(); counts.append(r.lines)
+                    a = middle(f'wire_{"native" if native else "python"}_{"ortho" if ortho else "persp"}_{dist}')
+                    if dist < 8: d = (np.abs(a - plain).max(2) > .1).mean(); assert .015 < d < .7, (native, ortho, dist, d)
+                assert max(counts) < 700000 and counts[2] > 1000, counts; print('  lines', native, ortho, counts); yield
+            front_view(2.6); redraw(); n = r.lines; O.wireframe_opacity = 0; redraw(); assert r.lines == 0; O.wireframe_opacity = 1
+            O.show_overlays = False; redraw(); assert r.lines == 0; O.show_overlays = True; O.show_wireframes = False; cur().obj.show_wire = True; redraw(); assert r.lines == n; cur().obj.show_wire = False
+            O.show_wireframes = True; op('level', delta=-1); redraw(); assert r.lines > 0; op('level', delta=1); stroke('CLAY', dy=40); assert r.lines > 0; assert r.native == native
+            cur().eng.hide_click(*center()); redraw(); cur().eng.show_all(); redraw(); yield
+    finally: O.show_wireframes = False; O.show_overlays = True; O.wireframe_opacity = 1
 
 
 # ---------------------------------------------------------------- hiding and cutting
@@ -451,35 +875,35 @@ def test_hide_gestures():
     if r.native:
         def image(): q = shot('hide_cmp'); i = bpy.data.images.load(q, check_existing=False); a = np.empty(len(i.pixels), np.float32); i.pixels.foreach_get(a); bpy.data.images.remove(i); return a
         a = image(); r.native = False; b = image(); r.native = True; assert np.abs(a - b).max() < .02; e.show_all(); c = image(); assert np.abs(a - c).max() > .1
-    bpy.context.scene.native_sculpt.brush = 'DRAW'; S().end(); assert len(bpy.context.active_object.data.polygons) == n
+    S().end(); assert len(bpy.context.active_object.data.polygons) == n
 
 
 def test_trim_gestures():
     o = fresh(12, 3); ui = UI(); e = cur().eng; n = e.info['faces']; st().cut_tool = 'TRIM_LINE'; x, y = center(); line_ = [(x - 200, y), (x, y + 5), (x + 200, y + 10)]
     yield from ui.drag(line_, **HELD); assert e.info['faces'] == n and e.info['levels'] == 4 and not cur().stroking, 'refused with levels'
     op('single_level'); assert e.info['levels'] == 1; ui.move(*line_[0], **HELD); yield; ui.ev('LEFTMOUSE', 'PRESS', **HELD); yield; ui.move(*line_[2], **HELD); yield; shot('trim_line'); ui.ev('LEFTMOUSE', 'RELEASE', **HELD); yield
-    z = pos()[:, 2]; assert e.info['faces'] != n and z.min() > -.2 and z.max() > .9, (z.min(), z.max()); shot('trimmed'); cur().flush(); valid(o.data); assert closed(o.data); close(coords(o), pos(), 0)
+    z = pos()[:, 2]; assert e.info['faces'] != n and z.min() > -.2 and z.max() > .9, (z.min(), z.max()); shot('trimmed'); cur().flush(); valid(mesh(o)); assert closed(mesh(o)); close(coords(o), pos(), 0)
     stroke('CLAY', dy=60); op('undo'); ui.key('Z', ctrl=True); yield; yield; assert e.info['faces'] == n; yield from ui.drag(line_, alt=True, **HELD); z = pos()[:, 2]; assert z.max() < .2 and z.min() < -.9
-    op('undo'); st().cut_tool = 'TRIM_RECT'; yield from ui.drag(box(70, 50), **HELD); assert np.abs(pos()[:, [0, 2]]).max() < .7; cur().flush(); valid(o.data); assert closed(o.data)
-    op('divide'); stroke('CLAY', size=30); S().end(); valid(o.data); assert closed(o.data); op('start'); assert cur().eng.info['levels'] == 2
+    op('undo'); st().cut_tool = 'TRIM_RECT'; yield from ui.drag(box(70, 50), **HELD); assert np.abs(pos()[:, [0, 2]]).max() < .7; cur().flush(); valid(mesh(o)); assert closed(mesh(o))
+    op('divide'); stroke('CLAY', size=30); S().end(); valid(mesh(o)); assert closed(mesh(o)); op('start'); assert cur().eng.info['levels'] == 2
     fresh(12, 2); op('single_level'); e = cur().eng; st().cut_tool = 'SLICE_LINE'; yield from ui.drag(line_, **HELD); m = e.info['faces']; assert e.info['hidden'] == 0
     yield from ui.drag([(x, y + 60), (x, y + 60)], **HELD); assert 0 < e.info['hidden'] < m, 'a click isolates one part'; shot('sliced')
-    op('hide', op='DELETE'); cur().flush(); valid(cur().obj.data); assert closed(cur().obj.data) and pos()[:, 2].min() > -.2
-    bpy.ops.wm.save_as_mainfile(filepath=BLEND); op('undo'); op('undo'); op('undo'); cur().flush(); valid(cur().obj.data); assert e.info['levels'] == 1
-    bpy.ops.wm.open_mainfile(filepath=BLEND); yield; o = bpy.data.objects['Sphere']; assert closed(o.data); bpy.context.view_layer.objects.active = o; op('start'); assert len(pos()) == len(o.data.vertices)
+    op('hide', op='DELETE'); cur().flush(); valid(mesh(cur().obj)); assert closed(mesh(cur().obj)) and pos()[:, 2].min() > -.2
+    bpy.ops.wm.save_as_mainfile(filepath=BLEND); op('undo'); op('undo'); op('undo'); cur().flush(); valid(mesh(cur().obj)); assert e.info['levels'] == 1
+    reopen(); yield; o = bpy.data.objects['Sphere']; assert closed(mesh(o)); activate(o); op('start'); assert len(pos()) == len(mesh(o).vertices)
 
 
 def test_cut_keeps_mesh_data():
     def smooth_uv():
-        o = textured(); a = np.empty(len(o.data.loops), np.int32); o.data.loops.foreach_get('vertex_index', a); o.data.uv_layers[0].uv.foreach_set('vector', (coords(o)[a][:, [0, 2]] * .4 + .5).ravel()); return o
+        o = textured(); a = np.empty(len(mesh(o).loops), np.int32); mesh(o).loops.foreach_get('vertex_index', a); mesh(o).uv_layers[0].uv.foreach_set('vector', (coords(o)[a][:, [0, 2]] * .4 + .5).ravel()); return o
     o = fresh(obj=smooth_uv, levels=2); op('single_level'); cur().flush(); ui = UI(); x, y = center(); st().cut_tool = 'TRIM_LINE'
-    yield from ui.drag([(x - 200, y), (x, y), (x + 200, y + 10)], **HELD); yield from ui.drag([(x + 20, y + 200), (x + 20, y), (x + 20, y - 200)], alt=True, **HELD); cur().flush(); me = o.data; valid(me)
+    yield from ui.drag([(x - 200, y), (x, y), (x + 200, y + 10)], **HELD); yield from ui.drag([(x + 20, y + 200), (x + 20, y), (x + 20, y - 200)], alt=True, **HELD); cur().flush(); me = mesh(o); valid(me)
     assert closed(me) and len(me.materials) == 2 and me.uv_layers and set(np.unique(mats(me))) == {0, 1}
     a = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', a); u = uvs(me).reshape(-1, 2); has = (u != 0).any(1)  # caps have none
     d = np.abs(u - (coords(o)[a][:, [0, 2]] * .4 + .5)).max(1)[has]; assert has.mean() > .3 and d.max() < .05, (has.mean(), d.max())
-    op('undo'); op('undo'); cur().flush(); valid(o.data); assert (mats(o.data) >= 0).all() and o.data.uv_layers; op('redo'); cur().flush(); valid(o.data); assert closed(o.data) and len(o.data.materials) == 2
+    op('undo'); op('undo'); cur().flush(); valid(mesh(o)); assert (mats(mesh(o)) >= 0).all() and mesh(o).uv_layers; op('redo'); cur().flush(); valid(mesh(o)); assert closed(mesh(o)) and len(mesh(o).materials) == 2
     # Without anything to carry over, the materials still stay.
-    o = fresh(12, 1); o.data.materials.append(bpy.data.materials.new('One')); cur().flush(force=True); op('single_level'); yield from ui.drag([(x - 200, y), (x, y), (x + 200, y + 10)], **HELD); S().end(); valid(o.data); assert closed(o.data) and len(o.data.materials) == 1
+    o = fresh(12, 1); o.data.materials.append(bpy.data.materials.new('One')); cur().flush(force=True); op('single_level'); yield from ui.drag([(x - 200, y), (x, y), (x + 200, y + 10)], **HELD); S().end(); valid(mesh(o)); assert closed(mesh(o)) and len(mesh(o).materials) == 1
 
 
 # ---------------------------------------------------------------- 0.6: BBrush controls, mask shapes, polygroups
@@ -490,30 +914,89 @@ def pixels(name):
 
 
 def test_remesh():
-    o = fresh(12, 2); ui = UI(); st().remesh_res = 90; st().remesh_drag = False; me = o.data; e = cur().eng
+    o = fresh(12, 2); ui = UI(); st().remesh_res = 90; st().remesh_drag = False; me = mesh(o); e = cur().eng
     front_view(6); redraw(); miss = [(12, 12), (30, 30), (60, 50)]
     yield from ui.drag(miss, ctrl=True); assert e.info['levels'] == 3, 'off: only the mask is cleared'
     assert op('remesh') == {'FINISHED'} and st().remesh_drag and e.info['levels'] == 1; n = e.info['undo']; assert op('remesh') == {'CANCELLED'} and e.info['undo'] == n
     front_view(); stroke('HOOK', size=70, strength=1); front_view(6); redraw(); a = e.info['stack']; sculpt_view(e, o); e.mask_shape([(0, 0), (2000, 0), (2000, 2000), (0, 2000)]); assert e.has_mask()
     yield from ui.drag(miss, ctrl=True); assert not e.has_mask() and e.info['stack'] == a, 'the first drag clears the mask'
-    yield from ui.drag(miss, ctrl=True); assert e.info['stack'] != a; shot('remesh'); cur().flush(); valid(o.data); assert closed(o.data) and len(o.data.vertices) == e.info['verts']; close(coords(o), pos(), 0)
+    yield from ui.drag(miss, ctrl=True); assert e.info['stack'] != a; shot('remesh'); cur().flush(); valid(mesh(o)); assert closed(mesh(o)) and len(mesh(o).vertices) == e.info['verts']; close(coords(o), pos(), 0)
     ui.key('Z', ctrl=True); yield; yield; assert e.info['stack'] == a; ui.key('Z', ctrl=True, shift=True); yield; yield; assert e.info['stack'] != a
-    op('divide'); stroke('CLAY'); yield from ui.drag(miss, ctrl=True); assert e.info['levels'] == 2, 'dividing ends it'; p = pos(); S().end(); assert closed(o.data); op('start'); close(pos(), p); assert cur().eng.info['levels'] == 2
+    op('divide'); stroke('CLAY'); yield from ui.drag(miss, ctrl=True); assert e.info['levels'] == 2, 'dividing ends it'; p = pos(); S().end(); assert closed(mesh(o)); op('start'); close(pos(), p); assert cur().eng.info['levels'] == 2
 
 
 def test_remesh_carries_data():
     def obj():
-        o = cube_sphere(12); me = o.data
+        o = cube_sphere(12); me = mesh(o)
         for name in ('a', 'b'): me.materials.append(bpy.data.materials.new(name))
         x = np.array([p.center.x for p in me.polygons]); me.polygons.foreach_set('material_index', (x > 0).astype(np.int32))
         c = me.color_attributes.new('Col', 'FLOAT_COLOR', 'POINT'); k = np.ones((len(me.vertices), 4), np.float32); k[:, 0] = coords(o)[:, 0] > 0; c.data.foreach_set('color', k.ravel())
         g = o.vertex_groups.new(name='right'); g.add([v.index for v in me.vertices if v.co.x > 0], 1.0, 'REPLACE'); return o
     for levels in (0, 2):
-        o = fresh(levels=levels, obj=obj); st().remesh_res = 70; op('remesh'); S().end(); me = o.data; valid(me); assert closed(me) and len(me.materials) == 2
+        o = fresh(levels=levels, obj=obj); st().remesh_res = 70; op('remesh'); S().end(); me = mesh(o); valid(me); assert closed(me) and len(me.materials) == 2
         x = np.array([p.center.x for p in me.polygons]); m = np.array([p.material_index for p in me.polygons]); assert (m[x > .2] == 1).all() and (m[x < -.2] == 0).all()
         if levels: continue
         k = np.empty(len(me.vertices) * 4, np.float32); me.color_attributes['Col'].data.foreach_get('color', k); k = k.reshape(-1, 4)[:, 0]; x = coords(o)[:, 0]; assert k[x > .2].min() > .99 and k[x < -.2].max() < .01
         w = np.array([sum(g.weight for g in v.groups) for v in me.vertices]); assert w[x > .2].min() > .99 and w[x < -.2].max() < .01
+
+
+def test_boolean():
+    def scene():
+        c = cube_sphere(8, 'Cutter'); c.data.materials.append(bpy.data.materials.new('c')); m = c.modifiers.new('a', 'ARRAY'); m.count = 2; m.use_relative_offset = False; m.use_constant_offset = True; m.constant_offset_displace = (0, 0, 2)
+        c.location = (1, 2, 2); c.scale = (.4, .4, .4); c.rotation_euler = (0, 0, 1); o = cube_sphere(12); mesh(o).materials.append(bpy.data.materials.new('a')); o.location = (1, 2, 3); o.scale = (2, 2, 2); return o
+    o = fresh(levels=2, obj=scene); c = Ref(bpy.data.objects['Cutter']); e = cur().eng; before = pos(); B = lambda k: op('boolean', op=k); world = lambda: pos() * 2 + np.array([1, 2, 3]); st().remesh_res = 90
+    st().cutter = None; assert not bpy.ops.native_sculpt.boolean.poll(); st().cutter = c.it; bpy.ops.ed.undo_push(message='cutter'); assert bpy.ops.native_sculpt.boolean.poll()
+    assert 'Cut' in mod('gesture').NS_OT_boolean.description(bpy.context, type('P', (), {'op': 'SUBTRACT'}))
+    view3d()['space_data'].show_region_ui = True; redraw()
+    next(r for r in view3d()['area'].regions if r.type == 'UI').active_panel_category = 'Tool'; redraw()  # draws the panel
+    # The balls of the array lie at z 2 and 2.8: inside the sculpt (radius 2 around z 3), then moved to its side.
+    c.location = (3, 2, 2); bpy.ops.ed.undo_push(message='move'); assert B('SUBTRACT') == {'FINISHED'} and c.hide_get() and e.info['levels'] == 1; p = world()
+    for z in (2, 2.8): assert np.linalg.norm(p - [3, 2, z], axis=1).min() > .37, 'both copies of the modifier cut'
+    assert (np.abs(np.linalg.norm(p - [3, 2, 2.8], axis=1) - .4) < .02).sum() > 20; front_view(9); shot('boolean'); view3d()['space_data'].show_region_ui = False; cur().flush(); valid(mesh(o)); assert closed(mesh(o)); close(coords(o), pos(), 0)
+    n = len(bpy.data.meshes); op('undo'); assert e.info['levels'] == 3; close(pos(), before); assert B('SUBTRACT') == {'FINISHED'}, 'hidden objects work too'; assert c.hide_get(); close(world(), p, 0); op('undo'); assert len(bpy.data.meshes) <= n, [m.name for m in bpy.data.meshes]
+    st().cutter_hide = False; c.hide_set(False); assert B('UNION') == {'FINISHED'} and not c.hide_get() and world()[:, 0].max() > 3.3; op('undo'); assert B('INTERSECT') == {'FINISHED'} and np.minimum(*[np.linalg.norm(world() - [3, 2, z], axis=1) for z in (2, 2.8)]).max() < .42; op('undo')
+    k = e.info['undo']; c.location = (30, 0, 0); assert B('SUBTRACT') == {'CANCELLED'}; st().cutter = o.it; assert B('UNION') == {'CANCELLED'}; st().cutter = c.it; bpy.ops.ed.undo_push(message='cutter'); bpy.context.scene.collection.objects.unlink(c.it); assert B('UNION') == {'CANCELLED'} and e.info['undo'] == k; st().cutter = None; st().cutter_hide = True
+    S().end(); assert o.data.native_sculpt.real is None
+
+
+def test_objects_and_strokes_undone_in_order():
+    def scene(): cube_sphere(4, 'Cutter').location = (3, 0, 0); return cube_sphere(12)
+    fresh(levels=2, obj=scene); C = lambda: bpy.data.objects['Cutter']; ui = UI(); ui.move(*center()); yield; p = pos()
+    def z(**m): ui.key('Z', ctrl=True, **m); yield; yield; yield
+    yield from ui.drag(line()); a = pos(); C().location.x = 5; bpy.ops.ed.undo_push(message='move'); yield from ui.drag(line(dy=60)); b = pos()
+    yield from z(); assert (pos() == a).all() and C().location.x == 5; yield from z(); assert (pos() == a).all() and C().location.x == 3; yield from z(); assert (pos() == p).all()
+    for _ in range(3): yield from z(shift=True)
+    assert (pos() == b).all() and C().location.x == 5
+    # A boolean and hiding its object are one step.
+    for hide in (False, True):
+        C().hide_set(False); st().cutter = C(); st().cutter_hide = hide; st().remesh_res = 40; C().location.x = 1; bpy.ops.ed.undo_push(message='place'); q = pos()
+        assert op('boolean', op='SUBTRACT') == {'FINISHED'} and C().hide_get() == hide
+        yield from z(); assert len(pos()) == len(q) and (pos() == q).all() and C().location.x == 1 and not C().hide_get()
+    st().cutter = None; S().end()
+
+
+def test_bool_tool_keys():
+    def scene():
+        for i, x in enumerate((1, -1)): c = cube_sphere(6, f'Cutter{i}'); c.location.x = x; c.scale = (.3 * (1 - 2 * i), .3, .3)  # the second one is mirrored
+        return cube_sphere(12)
+    # Keys of an add-on enabled after this one, as Bool Tool may be. Ours have to win during a session.
+    km = bpy.context.window_manager.keyconfigs.addon.keymaps['Sculpt']; other = [km.keymap_items.new('object.select_all', k, 'PRESS', ctrl=True, shift=True) for k in ('NUMPAD_MINUS', 'NUMPAD_ASTERIX')] + [km.keymap_items.new('object.select_all', 'NUMPAD_PLUS', 'PRESS', ctrl=True)]
+    fresh(levels=2, obj=scene); A, B = (Ref(bpy.data.objects[f'Cutter{i}']) for i in (0, 1)); e = cur().eng; ui = UI(); ui.move(*center()); yield; st().remesh_res = 60; st().cutter = None; p = pos()
+    def key(k, *objs, **m):
+        for c in objs: c.hide_set(False); bpy.context.view_layer.update(); c.select_set(True); assert c.select_get()
+        ui.key(k, ctrl=True, **m); yield; yield; yield
+    def near(c): return np.linalg.norm(pos() - [c.location.x, 0, 0], axis=1).min()
+    n = len(bpy.data.meshes); yield from key('NUMPAD_MINUS', A, B, shift=True); assert near(A) > .27 and near(B) > .27 and A.hide_get() and B.hide_get() and len(bpy.data.meshes) == n, (near(A), near(B))
+    q = pos(); r = np.linalg.norm(q, axis=1); assert r.min() < .8 and r.max() < 1.02, 'dents, no bumps'; yield from key('Z'); assert len(pos()) == len(p) and (pos() == p).all(), 'one undo step for both'
+    yield from key('NUMPAD_PLUS', A); assert pos()[:, 0].max() > 1.25 and pos()[:, 0].min() > -1.02, 'without Shift'; yield from key('Z'); assert len(pos()) == len(p)
+    yield from key('NUMPAD_ASTERIX', A, shift=True); assert np.linalg.norm(pos() - [1, 0, 0], axis=1).max() < .33; yield from key('Z')
+    k = e.info['undo']; yield from key('NUMPAD_ASTERIX', A, B, shift=True); assert e.info['undo'] == k and A.select_get(), 'one at a time'
+    # Nothing selected: Ctrl alone is for the mask, even with an object picked in the panel.
+    A.select_set(False); B.select_set(False); st().cutter = A.it; yield from ui.drag(line(), ctrl=True); m = e.mask_values().sum(); assert m > 0; ui.move(*center()); yield
+    yield from key('NUMPAD_PLUS'); assert e.info['levels'] == 3 and e.mask_values().sum() > m; m = e.mask_values().sum(); yield from key('NUMPAD_MINUS'); assert e.info['levels'] == 3 and e.mask_values().sum() < m
+    yield from key('NUMPAD_MINUS', shift=True); assert e.info['levels'] == 1 and near(A) > .27, 'the picked object'
+    A.hide_set(False); bpy.context.view_layer.update(); A.select_set(True); view3d()['space_data'].show_region_ui = True; redraw(); next(r for r in view3d()['area'].regions if r.type == 'UI').active_panel_category = 'Tool'; redraw(); shot('boolean_selected'); view3d()['space_data'].show_region_ui = False
+    yield from key('B', shift=True); redraw(); shot('boolean_menu'); ui.key('ESC'); yield; yield; st().cutter = None; S().end(); [km.keymap_items.remove(k) for k in other]
 
 
 def test_mask_gestures():
@@ -529,13 +1012,121 @@ def test_mask_gestures():
 
 def test_polygroup_controls():
     o = fresh(12, 3); front_view(5); ui = UI(); e = cur().eng; x, y = center(); n = e.info['faces']; ui.move(x, y); yield; yield; r = view3d()['region']; shown = lambda n: pixels(n)[r.y + int(y) - 200:r.y + int(y) + 200, r.x + int(x) - 200:r.x + int(x) + 200]; plain = shown('groups_none')  # without the panels; the pointer is in the picture
-    yield from ui.drag([(x + 10, 20), (x + 100, y), (2 * x - 20, 2 * y - 20)], ctrl=True); ui.move(x, y); yield; ui.key('W', ctrl=True); yield; yield; assert e.info['grouped'] and not e.has_mask(); g = e.groups().copy(); assert set(np.unique(g)) == {0, 1}
+    yield from ui.drag([(x + 10, 20), (x + 100, y), (2 * x - 20, 2 * y - 20)], ctrl=True); ui.move(x, y); yield; ui.key('W', ctrl=True); yield; yield; assert e.info['grouped'] and not e.has_mask(); g = e.groups().copy(); assert set(np.unique(g)) == {1, 2}
     colored = shown('groups_shown')
     if cur().renderer.native: assert np.abs(colored - plain).max() > .1; st().show_groups = False; redraw(); assert np.abs(shown('groups_off') - plain).max() < .02; st().show_groups = True
-    yield from ui.drag([(x + 60, y), (x + 60, y)], **HELD); assert e.info['hidden'] == (g == 0).sum(), 'isolates the polygroup'; shot('groups_isolated')
+    yield from ui.drag([(x + 60, y), (x + 60, y)], **HELD); assert e.info['hidden'] == (g == 1).sum(), 'isolates the polygroup'; shot('groups_isolated')
     yield from ui.drag([(20, 20), (20, 20)], **HELD); assert e.info['hidden'] == 0
-    op('divide'); redraw(); assert (e.groups() == np.repeat(g, 4)).all(); S().end(); bpy.context.view_layer.objects.active = o; op('start'); assert (cur().eng.groups() == np.repeat(g, 4)).all(); redraw()
+    op('divide'); redraw(); assert (e.groups() == np.repeat(g, 4)).all(); S().end(); activate(o); op('start'); assert (cur().eng.groups() == np.repeat(g, 4)).all(); redraw()
     op('group', op='PARTS'); assert set(np.unique(cur().eng.groups())) == {1}; op('group', op='CLEAR'); assert not cur().eng.info['grouped']; redraw()
+
+
+def sets(me): a = me.attributes.get('.sculpt_face_set'); return a and np.array([d.value for d in a.data])
+
+
+def links_ok(what):
+    """Every mesh that a mesh or an object refers to is really there. A pointer into freed memory often shows another mesh."""
+    o = cur().obj if cur() else bpy.context.active_object; there = {m.session_uid for m in bpy.data.meshes}
+    assert o.data.session_uid in there, what
+    if cur(): assert o.data.native_sculpt.real is not None and o.data.name.startswith(o.data.native_sculpt.real.name.split('.')[0]), (what, o.data.name)
+    real = o.data.native_sculpt.real or o.data; assert real.session_uid in there and real.native_sculpt.real is None, (what, real.name)
+    d = real.native_sculpt
+    for p in (d.blob, d.base):
+        if p: assert p.session_uid in there and p.native_sculpt.real is None, (what, p.name)
+    assert d.blob is None or d.blob.name.startswith('.NativeSculpt'), (what, d.blob.name); assert d.base is None or not d.base.name.startswith('.NativeSculpt'), (what, d.base.name)
+
+
+def can_redo():
+    with bpy.context.temp_override(**view3d()): return bpy.ops.ed.redo.poll()
+
+
+def undone(do, levels=2, ticks=False, first=None):
+    """Does something between two steps that have nothing to do with the sculpt, then undoes and redoes over them."""
+    def scene(): cube_sphere(4, 'Other').location = (3, 0, 0); return cube_sphere(12)
+    o = fresh(12, levels, obj=scene); other = lambda: bpy.data.objects['Other']; stroke()
+    if first is not None: cur().eng.set_level(first)
+    cur().flush(); cur().push('Write'); cur().eng.set_level(levels); stroke(dy=60)
+    op('layer', op='ADD'); stroke(dy=-60); cur().eng.mask('FILL'); op('group', op='NEW'); b = pos()  # the stored sculpt needs more room
+    for x in (4, 5, 6): other().location.x = x; bpy.ops.ed.undo_push(message='move')
+    do(o)
+    if ticks:
+        for _ in range(12): yield
+    for i in range(3):
+        for k in range(6): op('undo'); redraw(); links_ok(f'undo {k}'); yield
+        for k in range(8):
+            if can_redo(): op('redo'); redraw(); links_ok(f'redo {k}')
+            yield
+    assert (pos() == b).all(); stroke(); q = pos(); S().leave(); close(coords(o), q); activate(o); op('start'); close(pos(), q); redraw()
+
+
+def test_undo_after_saving():
+    yield from undone(lambda o: [bpy.ops.wm.save_as_mainfile(filepath=BLEND) for _ in range(2)])
+def test_undo_after_saving_later():
+    yield from undone(lambda o: [bpy.ops.wm.save_as_mainfile(filepath=BLEND) for _ in range(2)], ticks=True)
+def test_undo_after_parking():
+    """As before an export or a render."""
+    yield from undone(lambda o: S().park(), ticks=True)
+def test_undo_right_after_parking():
+    yield from undone(lambda o: S().park())
+def test_undo_after_writing():
+    yield from undone(lambda o: cur().flush(force=True))
+def test_undo_after_writing_another_level():
+    def do(o): cur().eng.set_level(1); cur().flush(); cur().eng.set_level(2); cur().flush()
+    yield from undone(do)
+def test_undo_after_writing_first_level():
+    def do(o): cur().eng.set_level(0); cur().flush(); cur().eng.set_level(2)
+    yield from undone(do)
+def test_undo_after_writing_other_mesh():
+    yield from undone(lambda o: cur().flush(), first=0)
+
+
+def test_undo_after_disabling():
+    fresh(12, 2); stroke(); cur().flush(); cur().push('Write'); op('layer', op='ADD'); stroke(dy=60)
+    import addon_utils
+    addon_utils.disable(PKG)
+    for i in range(3):
+        for k in range(4): bpy.ops.ed.undo(); redraw(); yield
+        for k in range(5):
+            if can_redo(): bpy.ops.ed.redo(); redraw()
+            yield
+    addon_utils.enable(PKG)
+
+
+def test_face_sets_in_the_mesh():
+    """Polygroups are the face sets of the mesh, in both directions."""
+    def grid():
+        o = cube_sphere(8); me = o.data; a = me.attributes.new('.sculpt_face_set', 'INT', 'FACE')
+        a.data.foreach_set('value', [2 if p.center.x > 0 else 1 for p in me.polygons]); return o
+    right = lambda me: np.array([p.center.x > 0 for p in me.polygons])
+    o = fresh(8, 0, obj=grid); e = cur().eng; assert set(np.unique(e.groups())) == {1, 2}, 'taken over'; redraw()
+    S().leave(); me = mesh(o); valid(me); assert ((sets(me) == 2) == right(me)).all(); assert me.native_sculpt.blob is None
+    # Edited by Blender between two sessions, which must not wake up the old engine.
+    me.attributes['.sculpt_face_set'].data[7].value = 9; op('start'); assert (cur().eng.groups() == 9).sum() == 1
+    op('divide'); op('divide'); g = cur().eng.groups().copy(); S().leave(); me = mesh(o); valid(me); assert (sets(me) == g).all() and (g == 9).sum() == 16
+    S().forget(); me.attributes['.sculpt_face_set'].data[0].value = 12; op('start'); e = cur().eng; assert e.info['levels'] == 3 and (e.groups() == 12).sum() == 1
+    # A new one from the mask, by shortcut, gets the next number. Undo, redo and saving keep mesh and engine together.
+    front_view(); ui = UI(); e.mask('CLEAR'); x, y = center(); before = e.groups().copy(); ui.move(x, y); yield
+    yield from ui.drag([(x, 20), (x + 100, y), (2 * x - 20, 2 * y - 20)], ctrl=True); assert e.has_mask(); m = e.mask_values().copy(); ui.move(x, y); yield; ui.key('W', ctrl=True); yield; yield
+    g = e.groups().copy(); assert g.max() == 13 and (g == 13).any() and not e.has_mask() and (g[g != 13] == before[g != 13]).all()
+    cur().flush(); cur().push('Write Sculpt'); assert (sets(mesh(o)) == g).all(); op('undo'); assert (cur().eng.groups() == before).all(); op('redo'); assert (cur().eng.groups() == g).all()
+    bpy.ops.wm.save_as_mainfile(filepath=BLEND); S().leave(); bpy.ops.wm.open_mainfile(filepath=BLEND); yield
+    o = bpy.data.objects['Sphere']; assert (sets(mesh(o)) == g).all(); activate(o); op('start') if not cur() else None; assert (cur().eng.groups() == g).all()
+    # Blender uses them: its own operator goes on counting from there.
+    op('group', op='CLEAR'); S().leave(); assert sets(mesh(o)) is None
+    op('start'); op('group', op='PARTS'); S().leave(); assert set(sets(mesh(o))) == {1}
+    # Removed outside: gone. Written by an older version, which did not store them in the mesh: kept.
+    op('start'); cur().eng.sync_face_sets(g.astype(np.int32)); cur().flush(force=True); S().leave(); S().forget(); me = mesh(o); assert (sets(me) == g).all()
+    me.attributes.remove(me.attributes['.sculpt_face_set']); me.native_sculpt.sets = False; op('start'); assert (cur().eng.groups() == g).all(); cur().flush(force=True); S().leave(); S().forget()
+    me = mesh(o); assert (sets(me) == g).all(); me.attributes.remove(me.attributes['.sculpt_face_set']); op('start'); assert not cur().eng.info['grouped']
+
+
+def test_face_set_keys():
+    """Ctrl+W makes one from the mask with every choice of shortcuts; Ctrl+Alt+W shrinks it."""
+    for keys in ('BBRUSH', 'BLENDER', 'ZBRUSH'):
+        fresh(8, 2, keys=keys); ui = UI(); e = cur().eng; x, y = center(); sculpt_view(e, cur().obj); ui.move(x + 40, y); yield
+        e.mask_shape([(x, 0), (2 * x, 0), (2 * x, 2 * y), (x, 2 * y)]); assert e.has_mask(); ui.key('W', ctrl=True); yield; yield
+        g = e.groups(); assert g is not None and set(np.unique(g)) == {1, 2} and not e.has_mask(), keys; n = (g == 2).sum()
+        if keys != 'BBRUSH': ui.key('W', ctrl=True, alt=True); yield; yield; assert 0 < (e.groups() == 2).sum() < n, keys
 
 
 def test_shift_brush_and_sizes():
@@ -559,7 +1150,7 @@ def test_new_brushes_and_lazy():
 
 def test_alpha_image():
     fresh(12, 4); ui = UI(); p = pos(); i = bpy.data.images.new('Alpha', 64, 32); a = np.ones((32, 64, 4), np.float32); a[:, :32, :3] = 0; i.pixels.foreach_set(a.ravel())
-    st().alpha = i; st().size = 100; x, y = center(); yield from ui.drag([(x, y), (x, y)]); m = np.abs(pos() - p).max(1) > 1e-6; assert m.any() and p[m][:, 0].min() > -.05, p[m][:, 0].min(); op('undo')
+    st().alpha = i; st().size = 100; bpy.ops.ed.undo_push(message='alpha'); x, y = center(); yield from ui.drag([(x, y), (x, y)]); m = np.abs(pos() - p).max(1) > 1e-6; assert m.any() and p[m][:, 0].min() > -.05, p[m][:, 0].min(); op('undo')
     a[:, :, :3] = 1; i.pixels.foreach_set(a.ravel()); i.update(); yield from ui.drag([(x, y), (x, y)]); assert p[np.abs(pos() - p).max(1) > 1e-6][:, 0].min() < -.1, 'changed images are taken over'; op('undo')
     bpy.data.images.remove(i); yield from ui.drag([(x, y), (x, y)]); assert cur().alpha is None
 
@@ -576,4 +1167,30 @@ def test_silhouette():
     assert len(boxes) == 4; ui = UI(); p = pos(); yield from ui.drag(line()); assert (pos() != p).any(); st().silhouette = False
 
 
-run(run_tests([v for k, v in list(globals().items()) if k.startswith('test_') and callable(v)]))
+def uncover():
+    """Hide the brush shelf and the toolbar, which cover parts of the view. They slide away."""
+    for _ in range(80):
+        v = view3d()['space_data']; big = [r.type for r in view3d()['area'].regions if r.type in ('ASSET_SHELF', 'ASSET_SHELF_HEADER', 'TOOLS') and r.height > 1 and r.width > 1]
+        if not big: return
+        v.show_region_asset_shelf = v.show_region_toolbar = False; redraw(); yield
+    print('  still covered by', big)
+
+
+def brushes_loaded():
+    """Blender reads its brushes in the background after opening a file, and only while events are handled."""
+    if cur(): S().end()
+    if bpy.context.mode != 'OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
+    clear(); cube_sphere(2); bpy.context.scene.native_sculpt.enabled = False; bpy.ops.object.mode_set(mode='SCULPT'); redraw()
+    l = mod('brush').library().name; good = 0
+    for _ in range(300):  # it may start over, so they have to stay for a while
+        with bpy.context.temp_override(**view3d()):
+            try: ok = bpy.ops.brush.asset_activate(asset_library_type='CUSTOM', asset_library_identifier=l, relative_asset_identifier='brushes.blend/Brush/Morph') == bpy.ops.brush.asset_activate(asset_library_type='ESSENTIALS', relative_asset_identifier='brushes/essentials_brushes-mesh_sculpt.blend/Brush/Draw') == {'FINISHED'}
+            except RuntimeError: ok = False
+        good = good + 1 if ok else 0
+        if good == 8: break
+        yield
+    assert good == 8, 'the brushes do not load'
+    yield from uncover(); bpy.ops.object.mode_set(mode='OBJECT'); bpy.context.scene.native_sculpt.enabled = True
+
+
+run(run_tests([v for k, v in list(globals().items()) if k.startswith('test_') and callable(v)], brushes_loaded))

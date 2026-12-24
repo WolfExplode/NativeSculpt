@@ -8,6 +8,9 @@
 //
 // The lattice is remembered. When the sculpt is remeshed again at the same resolution, the lattice only
 // changes near the points that were sculpted, and all other points and faces stay exactly as they are.
+//
+// A second mesh, the tool, can be added, subtracted or intersected on the way: each lattice point is
+// tested against both, and the new surface is laid onto whichever of the two is there.
 #pragma once
 #include <array>
 
@@ -97,6 +100,12 @@ struct Remesher {
   Buf<int> tface, tfirst;    // only when !B.quads: triangle -> face, and its number within that
   int nt = 0;                // triangles without caps
   bool flip = false;
+  // The tool, in the space of the sculpt. Its triangles come after the caps, its vertices after theirs.
+  enum Op { NONE = -1, UNION, SUBTRACT, INTERSECT };
+  Op op = NONE;
+  std::vector<V3> toolP;
+  std::vector<int> toolT;    // three per triangle, facing the way the new surface does there
+  Buf<uint64_t> inTool;      // like S, for the tool
 
   Remesher(Session &s, const CellTable &t) : s(s), B(s.L()), T(t) {}
 
@@ -111,10 +120,12 @@ struct Remesher {
     tfirst.alloc(nt);
     pblocks(B.nf, 16384, [&](int64_t a, int64_t b) { for (int64_t f = a; f < b; f++) for (int t = k[f]; t < k[f + 1]; t++) { tface[t] = (int)f; tfirst[t] = t - k[f]; } });
   }
-  int tris() const { return nt + (int)cap.size(); }
-  int faceOf(int t) const { return t >= nt ? cap[t - nt].face : B.quads ? t >> 1 : tface[t]; }
+  int own() const { return nt + (int)cap.size(); }
+  int tris() const { return own() + (int)(toolT.size() / 3); }
+  int faceOf(int t) const { return t >= own() ? -1 : t >= nt ? cap[t - nt].face : B.quads ? t >> 1 : tface[t]; }
   void corners(int t, int v[3]) const { corners(B.P.p, t, v); }
-  void corners(const V3 *P, int t, int v[3]) const {  // from nv on: middle of a cap
+  void corners(const V3 *P, int t, int v[3]) const {  // from nv on: middle of a cap, then the tool
+    if (t >= own()) { for (int i = 0; i < 3; i++) v[i] = B.nv + (int)capP.size() + toolT[(size_t)(t - own()) * 3 + i]; return; }
     if (t >= nt) { auto &c = cap[t - nt]; v[0] = c.v[0]; v[1] = c.v[1]; v[2] = B.nv + c.mid; return; }
     if (B.quads) {
       const int *q = B.fv.p + (size_t)(t >> 1) * 4;
@@ -127,7 +138,10 @@ struct Remesher {
     const int *q = B.fv.p + B.fbeg(f);
     v[0] = q[0]; v[1] = q[1 + k]; v[2] = q[2 + k];
   }
-  V3 at3(const V3 *P, int v) const { return v < B.nv ? P[v] : capP[v - B.nv]; }
+  V3 at3(const V3 *P, int v) const { if (v < B.nv) return P[v];
+    size_t i = (size_t)(v - B.nv);
+    return i < capP.size() ? capP[i] : toolP[i - capP.size()];
+  }
   // Close holes. All open edges of one hole, or of a tangle of them, get a triangle to their middle.
   void closeHoles() {
     B.buildEdges();
@@ -169,6 +183,41 @@ struct Remesher {
     for (size_t i = 0; i < capP.size(); i++) capP[i] = capP[i] * (1.0f / cnt[i]);
   }
 
+  // m: from the space of the tool to that of the sculpt, three rows of four. After flip and h are known.
+  void loadTool(Session &from, const float *m, Op o) {
+    Remesher c(from, T);
+    c.listTris();
+    c.closeHoles();
+    size_t n = (size_t)c.tris();
+    if (n + own() > INT32_MAX / 4) throw std::runtime_error("the other object is too dense");
+    op = o;
+    toolP.resize((size_t)c.B.nv + c.capP.size());
+    V3 lo{1e30f, 1e30f, 1e30f}, hi = lo * -1.0f;
+    for (size_t i = 0; i < toolP.size(); i++) {
+      V3 p = c.at3(c.B.P.p, (int)i);
+      p = {m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3], m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7], m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]};
+      if (!(std::fabs(p.x * inv) < 2e5f && std::fabs(p.y * inv) < 2e5f && std::fabs(p.z * inv) < 2e5f))  // keeps winding() within 64 bits
+        throw std::runtime_error("the other object is too large or too far away for this resolution");
+      toolP[i] = p;
+      lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+      hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+    }
+    toolT.resize(n * 3);
+    double vol = 0, sum = 0;
+    for (size_t t = 0; t < n; t++) {
+      int *v = &toolT[t * 3];
+      c.corners((int)t, v);
+      V3 x = (toolP[v[0]] - toolP[0]) * inv, y = (toolP[v[1]] - toolP[0]) * inv, z = (toolP[v[2]] - toolP[0]) * inv, k = cross(y - x, z - x);
+      vol += (double)dot(x, k) / 6;
+      sum += ((double)std::fabs(k.x) + std::fabs(k.y) + std::fabs(k.z)) * 0.5;
+    }
+    double size = (double)std::max(hi.x - lo.x, std::max(hi.y - lo.y, hi.z - lo.z)) * inv;
+    if (!(std::fabs(vol) > size * size * size * 1e-9)) throw std::runtime_error("the other object has no volume");
+    if (op == UNION && sum > 60000000) throw std::runtime_error("this would make too many faces: choose a lower resolution");
+    if ((vol < 0) != toolTurned()) for (size_t t = 0; t < n; t++) std::swap(toolT[t * 3 + 1], toolT[t * 3 + 2]);
+  }
+  bool toolTurned() const { return flip != (op == SUBTRACT); }
+
   // ---------------------------------------------------------------- the lattice
   // In lattice steps from the first point of the grid.
   V3 grid(V3 p) const { return {p.x * inv - 0.5f - d->o[0] * 8, p.y * inv - 0.5f - d->o[1] * 8, p.z * inv - 0.5f - d->o[2] * 8}; }
@@ -199,11 +248,12 @@ struct Remesher {
   }
   template <class F> void eachTri(const V3 *P, F &&f) const { eachTri(P, nullptr, f); }
   // mv: only triangles with a vertex marked there.
-  template <class F> void eachTri(const V3 *P, const uint8_t *mv, F &&f) const {
-    pblocks(tris(), 8192, [&](int64_t a, int64_t b) {
-      for (int64_t t = a; t < b; t++) {
+  template <class F> void eachTri(const V3 *P, const uint8_t *mv, F &&f) const { eachTri(P, mv, 0, tris(), f); }
+  template <class F> void eachTri(const V3 *P, const uint8_t *mv, int first, int end, F &&f) const {
+    pblocks(end - first, 8192, [&](int64_t a, int64_t b) {
+      for (int64_t t = a + first; t < b + first; t++) {
         int v[3];
-        if (mv && !cap.empty()) { corners(P, (int)t, v); if (v[2] < B.nv && !mv[v[0]] && !mv[v[1]] && !mv[v[2]]) continue; }
+        if (mv && tris() > nt) { corners(P, (int)t, v); if (v[2] < B.nv && !mv[v[0]] && !mv[v[1]] && !mv[v[2]]) continue; }
         else if (mv) {
           const int *q = B.fv.p + (size_t)(t >> 1) * 4;  // a remeshed level has only quads
           if (!mv[q[0]] && !mv[q[1]] && !mv[q[2]] && !mv[q[3]]) continue;
@@ -233,6 +283,7 @@ struct Remesher {
     };
     ext(B.P.p, B.nv);
     if (old) ext(old->P.p, B.nv);
+    if (op == UNION) ext(toolP.data(), (int)toolP.size());  // otherwise nothing is made outside the sculpt
     double all = 1;
     for (int k = 0; k < 3; k++) {
       double a = std::floor(((double)(&lo.x)[k] * inv - 5) / 8), b = std::floor(((double)(&hi.x)[k] * inv + 5) / 8);
@@ -287,23 +338,35 @@ struct Remesher {
   // Which points the surface P winds around: rays along z count how often they pass in and out. The
   // points are put between those of a finer lattice first, so that no ray hits a corner, and a ray
   // through an edge belongs to exactly one of its triangles. False when some ray does not come out.
-  bool winding(const V3 *P, Buf<uint64_t> &F, Buf<uint8_t> &in) {
+  // tool: that of the tool instead, which may reach out of the grid.
+  bool winding(const V3 *P, Buf<uint64_t> &F, Buf<uint8_t> &in, bool tool = false) {
     const Dyna &D = *d;
+    const bool turn = tool ? toolTurned() : flip;
+    const int nx = D.n[0] * 8, ny = D.n[1] * 8, nz = D.n[2] * 8;
+    Buf<int8_t> under;  // passes below the grid: 64 per column of blocks
+    if (tool) under.zalloc((size_t)nx * ny);
     Buf<int8_t> step;
     step.alloc((size_t)nb * 512);
     pfor(nb, 64, [&](int b) { std::memset(step.p + (size_t)b * 512, 0, 512); });
-    eachTri(P, [&](int, V3 a, V3 b, V3 c) {
+    eachTri(P, nullptr, tool ? own() : 0, tool ? tris() : own(), [&](int, V3 a, V3 b, V3 c) {
       constexpr int64_t ONE = (int64_t)FINE * 2;
       auto fix = [](float x) { return (int64_t)std::floor((double)x * FINE) * 2 + 1; };
       int64_t ax = fix(a.x), ay = fix(a.y), bx = fix(b.x), by = fix(b.y), cx = fix(c.x), cy = fix(c.y);
       int x0 = (int)(std::min(ax, std::min(bx, cx)) / ONE) + 1, x1 = (int)(std::max(ax, std::max(bx, cx)) / ONE);
       int y0 = (int)(std::min(ay, std::min(by, cy)) / ONE) + 1, y1 = (int)(std::max(ay, std::max(by, cy)) / ONE);
+      if (tool) {
+        if (std::max(ax, std::max(bx, cx)) < 0 || std::max(ay, std::max(by, cy)) < 0) return;
+        if (std::min(ax, std::min(bx, cx)) < 0) x0 = 0;
+        if (std::min(ay, std::min(by, cy)) < 0) y0 = 0;
+        x1 = std::min(x1, nx - 1);
+        y1 = std::min(y1, ny - 1);
+      }
       if (x0 > x1 || y0 > y1) return;
       int64_t A = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
       if (!A) return;
       int8_t w = A > 0 ? -1 : 1;
       if (A < 0) { std::swap(bx, cx); std::swap(by, cy); std::swap(b.z, c.z); A = -A; }
-      if (flip) w = -w;
+      if (turn) w = -w;
       auto side = [](int64_t px, int64_t py, int64_t qx, int64_t qy, int64_t x, int64_t y, int64_t &e) {
         int64_t dx = qx - px, dy = qy - py;
         e = dx * (y - py) - dy * (x - px);
@@ -315,6 +378,8 @@ struct Remesher {
           if (!side(bx, by, cx, cy, x * ONE, y * ONE, u) || !side(cx, cy, ax, ay, x * ONE, y * ONE, v) || !side(ax, ay, bx, by, x * ONE, y * ONE, t)) continue;
           double z = ((double)u * a.z + (double)v * b.z + (double)t * c.z) / (double)A;
           int k = std::max(0, (int)std::ceil(z));
+          if (tool && k >= nz) continue;
+          if (tool && !k) { _InterlockedExchangeAdd8((char *)&under[(size_t)((y >> 3) * D.n[0] + (x >> 3)) * 64 + (y & 7) * 8 + (x & 7)], w); continue; }
           int i = D.top[place(x >> 3, y >> 3, k >> 3)];
           if (i >= 0) _InterlockedExchangeAdd8((char *)&step[(size_t)i * 512 + (k & 7) * 64 + (y & 7) * 8 + (x & 7)], w);
         }
@@ -324,6 +389,7 @@ struct Remesher {
     std::atomic<bool> whole{true};
     pfor(D.n[0] * D.n[1], 8, [&](int c) {
       __m256i lo = _mm256_setzero_si256(), hi = lo, zero = lo;
+      if (tool) { lo = _mm256_loadu_si256((const __m256i *)&under[(size_t)c * 64]); hi = _mm256_loadu_si256((const __m256i *)&under[(size_t)c * 64 + 32]); }
       auto bits = [&] { return (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(lo, zero)) | (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(hi, zero)) << 32; };
       for (int z = 0; z < D.n[2]; z++) {
         size_t p = (size_t)z * D.n[1] * D.n[0] + c;
@@ -340,6 +406,29 @@ struct Remesher {
       if (!_mm256_testz_si256(lo, lo) || !_mm256_testz_si256(hi, hi)) whole = false;
     });
     return whole;
+  }
+
+  // F, uni: inside the sculpt before, inside the result after.
+  void combine(const V3 *P, Buf<uint64_t> &F) {
+    Buf<uint8_t> in;
+    winding(P, inTool, in, true);
+    std::atomic<bool> both{false};
+    pblocks((int64_t)F.n, 1 << 14, [&](int64_t a, int64_t b) {
+      uint64_t any = 0;
+      for (int64_t i = a; i < b; i++) {
+        uint64_t t = inTool[i];
+        any |= F[i] & t;
+        F[i] = op == UNION ? F[i] | t : op == SUBTRACT ? F[i] & ~t : F[i] & t;
+      }
+      if (any) both = true;
+    });
+    for (size_t i = 0; i < uni.n; i++) {
+      if (d->top[i] >= 0) continue;
+      bool a = uni[i] != 0, t = in[i] != 0;
+      if (a && t) both = true;
+      uni[i] = op == UNION ? a || t : op == SUBTRACT ? a && !t : a && t;
+    }
+    if (!both && op != UNION) throw std::runtime_error("the two objects do not overlap");
   }
 
   Buf<uint64_t> Q;  // points of the lattice whose surroundings are made anew
@@ -388,7 +477,9 @@ struct Remesher {
     });
     pfor(nb, 64, [&](int b) {
       for (size_t k = (size_t)b * 8; k < (size_t)b * 8 + 8; k++) {
-        uint64_t use = Q[k] | (F[k] ^ F0[k]), to = (S[k] & ~use) | (F[k] & use);
+        uint64_t use = Q[k] | (F[k] ^ F0[k]);
+        if (op != NONE) use |= op == INTERSECT ? ~inTool[k] : inTool[k];  // the tool decides there
+        uint64_t to = (S[k] & ~use) | (F[k] & use);
         Q[k] |= to ^ S[k];
         S[k] = to;
       }
@@ -647,7 +738,8 @@ struct Remesher {
 
   // ---------------------------------------------------------------- the new mesh
   // 0: nothing changed since the last time, 1: all of it is new, 2: only a part.
-  int make(int res, bool maps, int home) {
+  // tool: see loadTool().
+  int make(int res, bool maps, int home, Session *tool = nullptr, const float *m44 = nullptr, Op with = NONE) {
     std::vector<int> stale;
     for (int c = 0; c < (int)B.ch.size(); c++) if (B.draw[c] == 1) stale.push_back(c);
     pfor((int)stale.size(), 1, [&](int i) { B.chunkNormals(stale[i]); });
@@ -666,7 +758,7 @@ struct Remesher {
         for (int64_t v = a; v < b; v++) { V3 q = P[v] - old->P[v]; mv[v] = !(std::fabs(q.x) <= e && std::fabs(q.y) <= e && std::fabs(q.z) <= e); x |= mv[v] != 0; }
         if (x) any = true;
       });
-      if (!any) return 0;
+      if (!any && !tool) return 0;
     } else {
       V3 lo = B.ch[0].lo, hi = B.ch[0].hi;
       for (auto &k : B.ch) {
@@ -703,6 +795,7 @@ struct Remesher {
     measure();
     if (sum > 60000000) throw std::runtime_error("this would make about " + std::to_string(sum / 1000000) + " million faces: choose a lower resolution");
     flip = vol < 0;
+    if (tool) loadTool(*tool, m44, with);
 
     makeBlocks(old ? mv.p : nullptr);
     Buf<uint64_t> F;
@@ -711,6 +804,7 @@ struct Remesher {
       makeCapBlocks();
       winding(P, F, uni);
     }
+    if (tool) combine(P, F);
     if (old) changedPart(F, mv); else d->S = std::move(F);
     F.clear();
     dropSpecks();
@@ -745,6 +839,7 @@ struct Remesher {
     pfor(nb, 16, [&](int b) { int n = 0; quads(b, [&](int, int, int) { n++; }); nq[b] = n; });
     int64_t nf = 0;
     for (int b = 0; b < nb; b++) { int k = nq[b]; nq[b] = (int)nf; nf += k; }
+    if (!nf && tool) throw std::runtime_error("nothing would be left of the sculpt");
     if (!nf) throw std::runtime_error("nothing is left at this resolution: the sculpt is too thin, choose a higher one");
     if (nf > 200000000) throw std::runtime_error("the mesh would get too large");
     nq[nb] = (int)nf;
@@ -848,7 +943,7 @@ struct Remesher {
         for (int64_t v = a; v < b; v++) {
           const Src &q = src[v];
           if (q.tri < -1) { X.M[v] = B.M[-2 - q.tri]; continue; }
-          if (q.tri < 0) continue;
+          if (q.tri < 0 || q.tri >= own()) continue;
           int c[3];
           corners(q.tri, c);
           float x = B.M[c[0]];  // exactly the old value where all corners have the same
@@ -864,6 +959,9 @@ struct Remesher {
     if (s.grp || maps) {
       Buf<uint16_t> g;
       if (s.grp) { g = s.groupsAt(s.cur); t->grp = std::make_shared<Groups>(); t->grp->F.alloc(nf); }
+      // Faces that lie on the tool get a polygroup of their own, and no material.
+      int fresh = 0;
+      if (s.grp && tool) { for (size_t i = 0; i < g.n; i++) fresh = std::max(fresh, (int)g[i]); fresh = std::min(fresh + 1, 65535); }
       if (maps) s.recF.resize(nf);
       // Material of a face: that of the base face it came from.
       int up = s.cur ? 2 * (s.cur - 1) : 0;
@@ -887,11 +985,11 @@ struct Remesher {
             if (y >= 0) from[n++] = faceOf(y);
             else if (y < -1 && B.vfo[-2 - y] < B.vfo[-1 - y]) from[n++] = B.vf[B.vfo[-2 - y]];
           }
-          auto key = [&](int k) { return s.grp ? (int)g[from[k]] : of[from[k] >> up]; };
+          auto key = [&](int k) { return from[k] < 0 ? (s.grp ? fresh : -1) : s.grp ? (int)g[from[k]] : of[from[k] >> up]; };
           int best = 0, votes = 0;
           for (int i = 0; i < n; i++) { int c = 0; for (int j = 0; j < n; j++) c += key(i) == key(j); if (c > votes) { votes = c; best = i; } }
-          if (s.grp) t->grp->F[f] = n ? g[from[best]] : 0;
-          if (maps) s.recF[f] = of[(n ? from[best] : 0) >> up];
+          if (s.grp) t->grp->F[f] = n ? (uint16_t)key(best) : 1;
+          if (maps) s.recF[f] = n && from[best] < 0 ? -1 : of[(n ? from[best] : 0) >> up];
         }
       });
     }
@@ -902,7 +1000,7 @@ struct Remesher {
         for (int v = 0; v < nv; v++) {
           const Src &q = src[v];
           if (q.tri < -1) { s.recV[v] = B.origV[-2 - q.tri]; continue; }
-          if (q.tri < 0) continue;
+          if (q.tri < 0 || q.tri >= own()) continue;
           int c[3];
           corners(q.tri, c);
           Session::Mix k{v, {-1, -1, -1}, {q.w[0], q.w[1], q.w[2]}};
@@ -936,7 +1034,7 @@ struct Remesher {
   void makeCapBlocks() { d->top.clear(); at.clear(); makeBlocks(nullptr); }
 };
 
-static int remesh(Session &s, int res, bool maps) {
+static int remesh(Session &s, int res, bool maps, Session *tool = nullptr, const float *m = nullptr, int op = -1) {
   static const CellTable T;
   if (s.active) throw std::runtime_error("finish the stroke first");
   if (s.hide) throw std::runtime_error("show everything before remeshing");
@@ -944,6 +1042,6 @@ static int remesh(Session &s, int res, bool maps) {
   s.setLevel(s.nl() - 1);  // all detail
   s.freshen();
   Remesher r(s, T);
-  try { return r.make(std::clamp(res, 8, 4096), maps, home); }
+  try { return r.make(std::clamp(res, 8, 4096), maps, home, tool, m, (Remesher::Op)op); }
   catch (...) { if (s.cur != home) s.setLevel(home); throw; }
 }

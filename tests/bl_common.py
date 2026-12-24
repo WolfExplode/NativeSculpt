@@ -42,8 +42,23 @@ def link(me, name):
 
 
 def coords(o):
-    a = np.empty(len(o.data.vertices) * 3, np.float32); o.data.vertices.foreach_get('co', a)
+    me = mesh(o); a = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', a)
     return a.reshape(-1, 3)
+
+
+class Ref:
+    """An object by its name: an undo step may replace the object itself."""
+    def __init__(self, o): object.__setattr__(self, 'key', o.name)
+    def __getattr__(self, k): return getattr(bpy.data.objects[self.key], k)
+    def __setattr__(self, k, v): setattr(bpy.data.objects[self.key], k, v)
+    def __eq__(self, o): return bpy.data.objects.get(self.key) == (o.it if isinstance(o, Ref) else o)
+    __hash__ = None
+    it = property(lambda self: bpy.data.objects[self.key])
+
+
+def mesh(o):
+    """The object's own mesh, also while a session has put a stand-in there."""
+    return getattr(o.data, 'native_sculpt', None) and o.data.native_sculpt.real or o.data
 
 
 def clear():
@@ -120,13 +135,14 @@ def run(gen, delay=1.0):
     bpy.app.timers.register(step, first_interval=delay, persistent=True)
 
 
-def run_tests(tests):
+def run_tests(tests, before=None):
     def g():
         bad = 0; pick = [a for a in ARGS if a.startswith('test_')]
         part = next((a[5:].split('/') for a in ARGS if a.startswith('part=')), None)  # part=1/3: every third test
         mine = tests[int(part[0]) - 1::int(part[1])] if part else tests
         for t in mine:
             if pick and t.__name__ not in pick: continue
+            if before: yield from before()
             a = time.perf_counter()
             try:
                 r = t()
