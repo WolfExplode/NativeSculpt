@@ -191,9 +191,11 @@ Blender's Multires modifier is not used.
   drag clears the mask. With subdivision levels, Ctrl+drag only clears the mask.
 - Parts that overlap become one, and what ends up inside is gone: push parts into each other, remesh, and they are welded.
 - **Blur** (0 to 100) smooths the surface on the way: low values only take off roughness, high ones melt details away and round
-  edges. **Polish** smooths and flattens too, but keeps edges. Both smooth only what is rebuilt, so sculpted detail elsewhere does not
-  fade with every remesh. After raising Blur or turning on Polish, the next remesh smooths everything once. Masked parts are left
-  alone. They also apply to booleans, where Blur rounds the cut.
+  edges. **Polish** smooths and flattens too, but keeps edges. Masked parts are left alone.
+- **History** (10) is how many strokes back Blur and Polish reach. The newest stroke is smoothed fully, older ones less and less,
+  and everything else keeps its hard edges and detail. A boolean or cut counts as one stroke, and only along the cut. Nothing is
+  smoothed twice by remeshing again. 0 smooths the whole sculpt, once for each time Blur is raised. A stroke over a hard edge still
+  rounds it there. The history is not saved in the file, and with subdivision levels everything is smoothed.
 - **Weld Nearby Parts** also joins parts that do not touch, up to the **Merge Distance** (in % of the longest side, exact to about one
   face). It works for the Remesh button, Ctrl+drag and Union. Only separate parts are joined: creases, lips or fingers of one
   part stay open. At high resolutions the distance is limited to 48 faces.
@@ -202,9 +204,9 @@ Blender's Multires modifier is not used.
 - At the same resolution only the places sculpted since the last remesh are rebuilt. All other points stay exactly
   where they are. After changing the resolution, or opening the file again, the whole sculpt is rebuilt once.
 - After a stroke the new faces are put into the mesh where the old ones were, so the time follows from the size of the stroke: at
-  18.8M faces 8 to 70 ms, against 1.6 s for the whole sculpt. The mesh is still made anew (about 0.5 s at 11M) with Blur, Polish,
-  Weld Nearby Parts or booleans, with levels, layers, a morph target or hidden parts, when the mesh has UVs, colors or
-  vertex groups, and when more than half of it changed.
+  18.8M faces 8 to 70 ms, against 1.6 s for the whole sculpt. Blur and Polish add 40 to 130 ms at 8M.
+  The mesh is still made anew (about 0.5 s at 11M) with Weld Nearby Parts or booleans, with levels, layers, a morph
+  target or hidden parts, when the mesh has UVs, colors or vertex groups, and when much of it changed or is to be smoothed.
 - Subdivision levels, layers and the morph target become part of the new mesh; undo brings them back. Mask, polygroups,
   materials, vertex groups and point colors are carried over, UVs are not. Sculpts with subdivision levels keep only
   mask, polygroups and materials.

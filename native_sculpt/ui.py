@@ -325,6 +325,9 @@ def draw_remesh(self, context):
     l.prop(st, 'remesh_res')
     l.prop(st, 'remesh_blur', slider=True)
     l.prop(st, 'remesh_polish')
+    a = l.column()
+    a.active = (st.remesh_blur > 0 or st.remesh_polish) and i['levels'] == 1
+    a.prop(st, 'remesh_history')
     l.prop(st, 'remesh_weld')
     a = l.column()
     a.active = st.remesh_weld

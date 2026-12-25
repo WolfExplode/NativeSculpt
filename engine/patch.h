@@ -86,6 +86,7 @@ static void savePatch(Session &s, Patch::Ch &k, bool mask) {
   take(k.P, B.P.p + c.v0, nv); take(k.was, B.dyn->P.p + c.v0, nv); take(k.cell, B.dyn->cell.p + c.v0, nv);
   if (mask) take(k.M, B.M.p + c.v0, nv);
   if (s.grp) take(k.G, s.grp->F.p + c.f0, nf);
+  if (!B.hist.empty() && !B.hist[k.c].empty()) take(k.H, B.hist[k.c].p, nv);
   k.foreign = c.foreign; k.owners = c.owners; k.outer = c.outer;
 }
 static void swapPatch(Session &s, Patch &p) {
@@ -94,6 +95,7 @@ static void swapPatch(Session &s, Patch &p) {
   Dyna &D = *B.dyn;
   fitPlaces(s);
   std::vector<uint8_t> hit(B.ch.size(), 0);
+  B.hist.resize(B.ch.size());
   pfor((int)p.ch.size(), 1, [&](int i) {
     Patch::Ch &k = p.ch[i], now;
     Chunk &c = B.ch[k.c];
@@ -106,6 +108,7 @@ static void swapPatch(Session &s, Patch &p) {
     put(k.P, B.P.p + c.v0); put(k.was, D.P.p + c.v0); put(k.cell, D.cell.p + c.v0);
     if (k.M.empty()) std::memset(B.M.p + c.v0, 0, sizeof(float) * (c.v1 - c.v0)); else put(k.M, B.M.p + c.v0);
     if (s.grp && !k.G.empty()) put(k.G, s.grp->F.p + c.f0);
+    B.hist[k.c] = std::move(k.H);
     c.foreign = std::move(k.foreign); c.owners = std::move(k.owners); c.outer = std::move(k.outer);
     k = std::move(now);
     hit[k.c] = 1;
@@ -152,6 +155,12 @@ static std::unique_ptr<Session> packed(Session &s, bool lattice) {
     for (int64_t v = a; v < b; v++) if (int o = B.origV[v]; o >= 0) { int w = m[o]; X.P[w] = B.P[v]; X.M[w] = B.M[v]; X.origV[w] = o; }
   });
   X.allNormals();
+  if (!B.hist.empty()) {
+    Buf<uint32_t> h;
+    h.zalloc(nv);
+    pfor((int)B.ch.size(), 1, [&](int c) { if (!B.hist[c].empty()) for (int v = B.ch[c].v0; v < B.ch[c].v1; v++) if (int o = B.origV[v]; o >= 0) h[m[o]] = B.hist[c][v - B.ch[c].v0]; });
+    X.setHist(h);
+  }
   X.edgeLen = B.edgeLen;
   std::fill(X.dirtyD.begin(), X.dirtyD.end(), 1);
   if (s.grp) {
@@ -163,7 +172,7 @@ static std::unique_ptr<Session> packed(Session &s, bool lattice) {
     const Dyna &O = *B.dyn;
     auto d = std::make_shared<Dyna>();
     Dyna &D = *d;
-    D.res = O.res; D.gap = O.gap; D.blur = O.blur; D.polish = O.polish; D.h = O.h;
+    D.res = O.res; D.gap = O.gap; D.h = O.h;
     std::copy(O.o, O.o + 3, D.o); std::copy(O.n, O.n + 3, D.n);
     std::vector<std::pair<uint64_t, int>> l;
     for (int b = 0; b < O.nb; b++) {
@@ -1125,6 +1134,7 @@ struct Patcher : Remesher {
       for (auto *x : {&B.moved, &B.draw, &B.up, &B.dirtyD, &B.topo}) x->push_back(1);
       B.since.push_back(0);
     }
+    if (!B.hist.empty()) B.hist.resize(B.ch.size());
     pfor(n, 1, [&](int i) {
       const Chunk &k = B.ch[c0 + i];
       std::fill(B.fv.p + (size_t)k.f0 * 4, B.fv.p + (size_t)k.f1 * 4, k.v0);
@@ -1242,6 +1252,10 @@ struct Patcher : Remesher {
     });
     base = B.P.p;  // new chunks may have moved it
     std::vector<float> nm(nw.size(), 0.0f);
+    std::vector<uint32_t> nh(nw.size(), 0);  // new points take it from the nearest old one. The walls of a cut, and what is around them, are new
+    const uint32_t now = (uint32_t)s.clock << 8;
+    pblocks((int64_t)nw.size(), 4096, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) nh[i] = ns[i].tri < 0 ? now : histOf(ns[i]); });
+    if (cut) for (auto &f : nf) { bool wall = false; for (int v : f) wall = wall || (v < 0 && ns[-1 - v].tri < 0); if (wall) for (int v : f) if (v < 0) nh[-1 - v] = now; }
     std::vector<uint16_t> ng(s.grp ? nf.size() : 0, 1);
     pblocks((int64_t)nw.size(), 4096, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) nm[i] = maskOf(ns[i]); });
     if (s.grp) pblocks((int64_t)nf.size(), 4096, [&](int64_t a, int64_t b) {
@@ -1285,6 +1299,13 @@ struct Patcher : Remesher {
     pblocks((int64_t)nw.size(), 8192, [&](int64_t a, int64_t b) {
       for (int64_t i = a; i < b; i++) { int v = vertAt[i]; B.P[v] = D.P[v] = np[i]; B.M[v] = nm[i]; D.cell[v] = (uint32_t)cb[nw[i].b] * 512 + nw[i].cell; }
     });
+    if (!B.hist.empty() || std::any_of(nh.begin(), nh.end(), [](uint32_t x) { return x != 0; })) {
+      B.hist.resize(B.ch.size());
+      int c = 0;
+      auto put = [&](int v, uint32_t x) { if (!B.ch[c].owns(v)) c = B.chunkOf(v); if (x || !B.hist[c].empty()) B.histOf(c)[v - B.ch[c].v0] = x; };
+      for (int v : removed) put(v, 0);
+      for (size_t i = 0; i < nw.size(); i++) put(vertAt[i], nh[i]);
+    }
     std::vector<Buf<int>> vf(tc.size());
     std::vector<int> need(tc.size(), 0);
     pfor((int)tc.size(), 1, [&](int i) {  // new rows, one after the other, from the start of those of the chunk
@@ -1397,7 +1418,7 @@ static int patch(Session &s, int res, const CellTable &T, const std::vector<V3> 
   p.findPlaces();
   auto rec = p.commit();
   std::fill(B.since.begin(), B.since.end(), 0);
-  B.dyn->gap = 0; B.dyn->blur = 0; B.dyn->polish = false;
+  B.dyn->gap = 0;
   countLive(s);
   if (s.grp) {
     if (s.gv.src == s.grp && s.gv.lv == s.lv[0]) { s.gv.F = s.grp->F.p; for (auto &k : rec->ch) s.gv.repaint(k.c); }
@@ -1417,6 +1438,12 @@ static void checkLoose(Session &s) {
   auto fail = [](const char *what, int64_t at) { throw std::runtime_error(std::string("check: ") + what + " " + std::to_string(at)); };
   if (s.nl() != 1 || s.lv[0]->vn.empty()) return;
   Level &B = *s.lv[0];
+  if (!B.hist.empty() && B.hist.size() != B.ch.size()) fail("history", -1);
+  for (size_t c = 0; c < B.hist.size(); c++) {
+    if (B.hist[c].empty()) continue;
+    if ((int)B.hist[c].n != B.ch[c].v1 - B.ch[c].v0) fail("history size", c);
+    for (int v = B.ch[c].v0; v < B.ch[c].v1; v++) { uint32_t h = B.hist[c][v - B.ch[c].v0]; if ((int)(h >> 8) > s.clock || (h && B.gone(v))) fail("history of vertex", v); }
+  }
   std::vector<int> deg(B.nv, 0);
   int f0 = 0, v0 = 0, lf = 0, lv = 0;
   for (size_t c = 0; c < B.ch.size(); c++) {

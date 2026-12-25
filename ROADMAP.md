@@ -24,7 +24,7 @@ is not slower than before.
 - Remesh with even quads, only where the sculpt changed; Ctrl+drag; overlapping parts become one
 - Union, Subtract and Intersect with another object
 - Repairs broken meshes, and welds parts that are close to each other
-- Blur and Polish
+- Blur and Polish, only for the last strokes
 - Carve: brushes that dig in open holes instead of pushing the far side out, or cut straight through
 - Next: keep polygroups apart, live preview of booleans
 

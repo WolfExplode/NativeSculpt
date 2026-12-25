@@ -417,6 +417,18 @@ faces     slab                 ball
 27M                           2700 - 3800 ms
 ```
 
+## Blur and Polish by history (2026-12-25)
+
+Engine only, 8M faces, one stroke, then DynaMesh, ms. In place, when at most a quarter of the points are to be smoothed.
+
+```
+no smoothing                              31-35
+Blur 20, History 10                       69-79 (first 106)
+Polish, History 10                      113-123 (first 218)
+both                                    145-162 (first 175)
+Blur 20, History 0, the first time         2675 (smooths everything)
+```
+
 ## Stutters (2026-12-24)
 
 OpenGL, vsync off. The worst one was the regular write into the real mesh, which now goes straight to Blender's memory and waits

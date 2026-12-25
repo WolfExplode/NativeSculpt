@@ -66,6 +66,8 @@ struct UChunk {
   bool hasL = false;
   Buf<uint16_t> G;  // PAINT: polygroups, from g0 on in Groups::F
   size_t g0 = 0;
+  Buf<uint32_t> H;  // see Level::hist
+  bool hasH = false;
 };
 // Faces the user has hidden, per face of the level they were hidden on. Never changed once made.
 struct Hide {
@@ -109,6 +111,7 @@ struct Patch {
     Buf<uint32_t> cell;
     Buf<float> M;     // empty: no mask
     Buf<uint16_t> G;  // empty: no polygroups
+    Buf<uint32_t> H;  // empty: nothing was sculpted here
     std::vector<int> foreign, owners;
     std::vector<std::pair<int, int>> outer;
   };
@@ -126,7 +129,7 @@ struct Patch {
   int id = 0;  // of the stack
   size_t bytes() const {
     size_t s = bl.size() * sizeof(Bl) + top.size() * sizeof(Top);
-    for (auto &k : ch) s += k.fv.bytes() + k.vfo.bytes() + k.vf.bytes() + k.vn.bytes() + k.vk.bytes() + k.P.bytes() + k.was.bytes() + k.cell.bytes() + k.M.bytes() + k.G.bytes();
+    for (auto &k : ch) s += k.fv.bytes() + k.vfo.bytes() + k.vf.bytes() + k.vn.bytes() + k.vk.bytes() + k.P.bytes() + k.was.bytes() + k.cell.bytes() + k.M.bytes() + k.G.bytes() + k.H.bytes();
     for (auto &k : bl) s += k.first.bytes() + k.id.size() * 4;
     return s;
   }
@@ -145,6 +148,7 @@ struct Undo {
   std::shared_ptr<LayerData> ld;
   LayerState ls;
   int tag = 0;
+  int clock = 0;   // Session::clock before this step, and after it once undone
   int64_t id = 0;  // names the state after this step, for Blender's undo history
   // LAYERS records that leave the surface unchanged (merges). `ld` is data moved into the base
   // detail; `baked` tells whether it currently is.
@@ -163,7 +167,7 @@ struct Undo {
   std::unique_ptr<Patch> patch;
   size_t bytes() const {
     size_t s = 0;
-    for (auto &u : uc) s += u.P.bytes() + u.M.bytes() + u.L.bytes() + u.G.bytes();
+    for (auto &u : uc) s += u.P.bytes() + u.M.bytes() + u.L.bytes() + u.G.bytes() + u.H.bytes();
     if (lvl) s += lvl->bytes();
     if (stack) for (auto &l : stack->lv) s += l->bytes();
     if (mt) s += mt->P.bytes();
@@ -226,6 +230,9 @@ struct Session : Stack {
   int64_t serial = 0, floor = 0;  // last id given out; state before the oldest step still known
   int64_t state() const { return undo.empty() ? floor : undo.back().id; }
   uint64_t version = 1;  // bumped on each change
+  int clock = 0, clockWas = 0;  // number of the last step that sculpted, for Level::hist. And after the last record
+  bool ticked = false;          // this stroke has its number
+  bool rigid = false;           // it moves whole parts
   std::unique_ptr<Session> shadow;  // a packed copy, only while it is stored
   uint64_t shadowOf = 0;
 
@@ -828,6 +835,8 @@ struct Session : Stack {
   void push(Undo &&u) {
     redo.clear();
     u.id = ++serial;
+    u.clock = clockWas;
+    clockWas = clock;
     undo.push_back(std::move(u));
     // Whole meshes have a limit of their own: on a dense one a single stroke would push out a trim.
     size_t s = 0, big = 0;
@@ -843,6 +852,8 @@ struct Session : Stack {
   }
   void swapUndo(Undo &u) {
     version++;
+    std::swap(u.clock, clock);
+    clockWas = clock;
     if (u.kind == Undo::STROKE) {
       setLevel(u.level);
       Level &B = L();
@@ -854,6 +865,7 @@ struct Session : Stack {
         Chunk &c = B.ch[k.c];
         if (!k.P.empty()) std::swap_ranges(k.P.p, k.P.p + k.P.n, B.P.p + c.v0);
         if (!k.M.empty()) std::swap_ranges(k.M.p, k.M.p + k.M.n, B.M.p + c.v0);
+        if (k.hasH) std::swap(k.H, B.hist[k.c]);
         if (k.hasL) std::swap(k.L, u.ld->lv[cur][k.c]);
         else if (!k.P.empty()) B.dirtyD[k.c] = 1;
         if (!k.P.empty()) B.moved[k.c] = B.since[k.c] = 1;
@@ -1629,11 +1641,14 @@ struct Session : Stack {
   // Takes away what is under the path. The mesh changes in place.
   void cutPath() {
     active = false;
+    const int was = clock;
+    ticked = false;
+    tick();
     int r = -1;
     path.simplify();
-    try { r = carvePatch(*this, &path); } catch (...) { active = true; throw; }
+    try { r = carvePatch(*this, &path); } catch (...) { active = true; clock = was; throw; }
     active = true;
-    if (r == 2) undo.back().chain = pieces++ > 0;
+    if (r == 2) undo.back().chain = pieces++ > 0; else clock = was;
     if (r >= 0) path.segs.clear();
   }
   int cutSample(float x, float y, float pr) {
@@ -1796,6 +1811,7 @@ struct Session : Stack {
   bool strokeBegin(const BrushParams &b) {
     if (active) strokeEnd(false);
     pieces = 0;
+    ticked = rigid = false;
     crossed = stuck = false;
     cutCost = cutAt = 0;
     if (b.carve) freshen();  // it goes by the normals from the first dab on
@@ -1952,12 +1968,14 @@ struct Session : Stack {
     grabW.clear();
     if (rec.uc.empty()) { rec = Undo(); return 0; }
     if (cancel) {
+      rec.clock = clock;
       swapUndo(rec);
       rec = Undo();
       return 0;
     }
     if (bp.type == B_MASK) maskChanged();
     else {
+      stamp();
       commit(y);
       // On stretched faces the stroke can turn normals further out than the brush margin.
       std::vector<uint8_t> hit(B.ch.size(), 0);
@@ -1969,6 +1987,32 @@ struct Session : Stack {
     push(std::move(rec));
     rec = Undo();
     return n;
+  }
+  void tick() { if (!ticked) { clock++; ticked = true; } }
+  // The points this stroke moved were sculpted last now. Of whole parts that the gizmo moves, only where they are pulled
+  // away from the rest: the others look the same. With levels there is no such history.
+  void stamp() {
+    if (nl() != 1) return;
+    Level &B = L();
+    tick();
+    B.hist.resize(B.ch.size());
+    pfor((int)rec.uc.size(), 1, [&](int i) {
+      UChunk &u = rec.uc[i];
+      if (u.P.empty()) return;
+      const Chunk &k = B.ch[u.c];
+      for (int v = k.v0; v < k.v1; v++) {
+        V3 a = u.P[v - k.v0], b = B.P[v];
+        if (a.x == b.x && a.y == b.y && a.z == b.z) continue;
+        if (rigid) { bool pulled = false; B.eachNb(v, [&](int n) { pulled = pulled || B.M[n] != B.M[v]; }); if (!pulled) continue; }
+        if (!u.hasH) keepH(u);
+        B.histOf(u.c)[v - k.v0] = (uint32_t)clock << 8;
+      }
+    });
+  }
+  void keepH(UChunk &u) {
+    const Buf<uint32_t> &h = L().hist[u.c];
+    u.hasH = true;
+    if (!h.empty()) { u.H.alloc(h.n); std::memcpy(u.H.p, h.p, h.bytes()); }
   }
   // Book the changes in rec: into the recorded layer y, or into the detail of the level.
   void commit(Layer *y) {
@@ -2010,6 +2054,7 @@ struct Session : Stack {
     b.type = B_MOVE;
     b.sym = sym;
     strokeBegin(b);
+    rigid = true;
     pivot = at;
     Level &B = L();
     const HideView *H = hidden();
@@ -3715,7 +3760,7 @@ template <class F> static auto guard(F &&f, decltype(f()) bad) -> decltype(f()) 
 }
 #define S(x) (*(Session *)(x))
 
-API int ns_abi() { return 22; }
+API int ns_abi() { return 23; }
 API const char *ns_error() { return g_err.c_str(); }
 API void ns_init() { if (!g_pool) g_pool = new Pool(); }
 API void ns_shutdown() { delete g_pool; g_pool = nullptr; }
@@ -4597,14 +4642,14 @@ API int ns_cut(void *h, const float *pts, int n, int mode, int sym, int maps) {
 }
 // DynaMesh. res: lattice steps along the longest side. gap: weld separate parts up to so many steps apart.
 // blur: smoothing, 0 to 100. polish: smoothing that keeps edges. Returns 0: nothing to do, 1: all new, 2: only where it changed.
-API int ns_remesh(void *h, int res, float gap, float blur, int polish, int maps) { return guard([&] { return remesh(S(h), res, gap, blur, polish != 0, maps != 0); }, -1); }
+API int ns_remesh(void *h, int res, float gap, float blur, int polish, int history, int maps) { return guard([&] { return remesh(S(h), res, gap, blur, polish != 0, maps != 0, nullptr, nullptr, -1, history); }, -1); }
 // The same with another sculpt added (op 0), subtracted (1) or intersected (2).
 // m: from its space to that of h, three rows of four. gap: only used when adding.
-API int ns_boolean(void *h, void *tool, const float *m, int op, int res, float gap, float blur, int polish, int maps) {
+API int ns_boolean(void *h, void *tool, const float *m, int op, int res, float gap, float blur, int polish, int history, int maps) {
   return guard([&] {
     if (op < 0 || op > 2 || !tool || tool == h) throw std::runtime_error("bad argument");
     pack(S(tool));
-    return remesh(S(h), res, gap, blur, polish != 0, maps != 0, &S(tool), m, op);
+    return remesh(S(h), res, gap, blur, polish != 0, maps != 0, &S(tool), m, op, history);
   }, -1);
 }
 API int ns_delete_hidden(void *h, int maps) { return guard([&] { pack(S(h)); return (int)deleteHidden(S(h), maps != 0); }, -1); }

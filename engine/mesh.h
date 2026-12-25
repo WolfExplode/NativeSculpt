@@ -115,6 +115,24 @@ struct Level {
   bool touched = false;    // P changed since it was last in sync with the level below
   bool maskStale = false, maskTouched = false;
   std::shared_ptr<Dyna> dyn;  // made by a remesh: what the next one needs
+  // Per chunk, empty where it is all 0: for each vertex the number of the step that sculpted it last * 256, + 128 when it
+  // was polished since then, + how much it was blurred since then. A remesh smooths by it.
+  std::vector<Buf<uint32_t>> hist;
+  uint32_t histAt(int v) const {
+    if (hist.empty()) return 0;
+    thread_local int last = 0;
+    if (last >= (int)ch.size() || v < ch[last].v0 || v >= ch[last].v1) last = chunkOf(v);
+    return hist[last].empty() ? 0 : hist[last][v - ch[last].v0];
+  }
+  Buf<uint32_t> &histOf(int c) {  // hist has a place for each chunk already
+    if (hist[c].empty()) hist[c].zalloc(ch[c].v1 - ch[c].v0);
+    return hist[c];
+  }
+  void setHist(const Buf<uint32_t> &h) {
+    hist.clear();
+    hist.resize(ch.size());
+    pfor((int)ch.size(), 1, [&](int c) { for (int v = ch[c].v0; v < ch[c].v1; v++) if (h[v]) histOf(c)[v - ch[c].v0] = h[v]; });
+  }
 
   int fbeg(int f) const { return quads ? f * 4 : foff[f]; }
   int fend(int f) const { return quads ? f * 4 + 4 : foff[f + 1]; }
@@ -127,7 +145,9 @@ struct Level {
     return a;
   }
   size_t bytes() const {
-    return fv.bytes() + foff.bytes() + vfo.bytes() + vf.bytes() + vk.bytes() + vn.bytes() + origF.bytes() + eo.bytes() + e.bytes() +
+    size_t s = 0;
+    for (auto &h : hist) s += h.bytes();
+    return s + fv.bytes() + foff.bytes() + vfo.bytes() + vf.bytes() + vk.bytes() + vn.bytes() + origF.bytes() + eo.bytes() + e.bytes() +
            bn.bytes() + src.bytes() + cV.bytes() + P.bytes() + N.bytes() + D.bytes() + inj.bytes() + M.bytes();
   }
 

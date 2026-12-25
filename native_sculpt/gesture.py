@@ -29,7 +29,8 @@ def why_not_cut(s):
 
 def how(st):
     """The options of the Remesh panel, as the engine takes them."""
-    return {'merge': st.remesh_gap / 100 if st.remesh_weld else 0.0, 'blur': st.remesh_blur, 'polish': st.remesh_polish}
+    return {'merge': st.remesh_gap / 100 if st.remesh_weld else 0.0, 'blur': st.remesh_blur, 'polish': st.remesh_polish,
+            'history': st.remesh_history}
 
 
 def remesh(op, context, run=None, after=None):
@@ -44,7 +45,10 @@ def remesh(op, context, run=None, after=None):
     finally:
         context.window.cursor_set('DEFAULT')
     if not r:
-        op.report({'INFO'}, 'Nothing changed since the last remesh at this resolution')
+        if (st.remesh_blur or st.remesh_polish) and st.remesh_history and before['levels'] == 1:
+            op.report({'INFO'}, 'Nothing new to remesh or smooth. Set History to 0 to smooth the whole sculpt')
+        else:
+            op.report({'INFO'}, 'Nothing changed since the last remesh at this resolution')
         return {'CANCELLED'}
     lost = [n for n, x in (('Levels', before['levels'] > 1), ('layers', before['layers'] > 0),
                            ('the morph target', before['morph_level'] >= 0)) if x]

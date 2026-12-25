@@ -1225,6 +1225,35 @@ def test_remesh_blur_and_polish():
     m = np.diag([.5, .5, .5, 1.]); m[0, 3] = 1; e = make(S, Q); e.boolean(make(S, Q), 'SUBTRACT', 80, m, blur=20, polish=True); q, p, v = solid(e); assert parts(q, len(p)) == 1 and 3.6 < v < 4.1; assert e.remesh(80, blur=20, polish=True) == 0
 
 
+def test_remesh_history():
+    """Blur and Polish fade with the age of what was sculpted, and leave all else exactly as it is."""
+    S, Q = cube_sphere(16); big = dict(blur=100, polish=True); moved = lambda e, b: len({tuple(x) for x in snap(e).tolist()} - b)
+    # Five strokes, then one remesh: the newer, the lower.
+    def tops(**k):
+        e = fresh(5); e.remesh(300); view(e); at = []
+        for x in range(220, 381, 40): a = snap(e); stroke(e, 'DRAW', ((x, 300), (x + 1, 300)), size=9, strength=1); b = snap(e); at.append(b[np.linalg.norm(b - a, axis=1).argmax()])
+        assert e.remesh(300, **k) == 2; e.check(); solid(e); q = snap(e); return np.array([np.linalg.norm(q[np.linalg.norm(q - x, axis=1) < .03], axis=1).max() for x in at])
+    d = tops() - tops(blur=60, history=5); assert (np.diff(d) > 0).all() and d[0] > 1e-4, d; d = tops() - tops(blur=60, history=2); assert (d[:3] == 0).all() and 0 < d[3] < d[4], d
+    # Hard edges: far from the strokes nothing moves, not even with a plain remesh in between, and no step works twice.
+    e = make(*boxy(40)); e.remesh(150); view(e); states = [snap(e)]; far = states[0][states[0][:, 0] < -.5]
+    for how in (big, {}, big, big): stroke(e, 'DRAW', ((360, 300), (400, 320)), size=30, strength=1); states.append(snap(e)); assert e.remesh(150, history=10, **how) == 2 and e.remesh(150, history=10, **how) == 0; e.check(); solid(e); states.append(snap(e))
+    p = snap(e); assert {tuple(x) for x in far.tolist()} <= {tuple(x) for x in p.tolist()}
+    for s in states[-2::-1]: e.undo(); e.check(); assert (snap(e) == s).all()
+    for s in states[1:]: e.redo(); e.check(); assert (snap(e) == s).all()
+    assert not e.remesh(150, history=10, **big); e.mask('FILL'); e.mask('CLEAR'); assert not e.remesh(150, history=10, **big), 'the mask is not sculpting'
+    # Undo takes the history back too: the same again gives the same.
+    e.undo(); e.undo(); e.undo(); a = [e.remesh(150, history=3, **big), snap(e)]; e.undo(); assert e.remesh(150, history=3, **big) == a[0] and (snap(e) == a[1]).all()
+    # A boolean is one step: its seam is smoothed, now or by a later remesh, until it is too old.
+    m = np.diag([.5, .5, .5, 1.]); m[0, 3] = 1
+    def cut(**k): e = make(*boxy(40)); e.remesh(150); view(e); e.boolean(make(S, Q), 'SUBTRACT', 150, m, **k); return e
+    e = cut(); b = {tuple(x) for x in snap(e).tolist()}; e = cut(blur=30, history=10); assert 1000 < moved(e, b) < .2 * len(b) and e.remesh(150, blur=30, history=10) == 0; e.check()
+    e = cut(); assert e.remesh(150, blur=30, history=10) == 2 and 1000 < moved(e, b) < .2 * len(b); e = cut()
+    for x in (150, 170): stroke(e, 'DRAW', ((x, 300), (x + 5, 300)), size=8, strength=1)
+    b = {tuple(x) for x in snap(e).tolist()}; e.remesh(150, blur=30, history=2); assert 0 < moved(e, b) < 1000
+    # Moving all of it with the gizmo is not sculpting.
+    e = make(*boxy(40)); e.remesh(150); k = np.eye(4); k[0, 3] = 2 / 150 * 10; e.transform_begin((0, 0, 0)); e.transform_to(k); assert e.stroke_end() > 0; a = snap(e); e.remesh(150, history=10, blur=100); assert np.abs(np.abs(snap(e) - k[:3, 3]).max(1) - 1).max() < .02
+
+
 def test_remesh_noise_is_manifold():
     S, Q = cube_sphere(16); r = np.random.default_rng(3)
     for res in (8, 21, 64, 200):

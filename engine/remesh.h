@@ -24,8 +24,6 @@ static void enliven(Level &X);
 struct Dyna {
   int res = 0;
   float gap = 0;           // how far apart parts were welded, in lattice steps
-  float blur = 0;          // and how it was smoothed
-  bool polish = false;
   float h = 0;             // distance between lattice points, which lie at (i + 0.5) * h
   int o[3]{}, n[3]{};      // the grid of blocks: first block, and number of blocks
   Buf<int> top;            // block -> its number, or -1 when all outside, -2 when all inside
@@ -100,6 +98,37 @@ struct CellTable {
       for (int k = 0; k < n[c]; k++) mid[c][k] = mid[c][k] * (1.0f / cnt[k]);
       for (int s = 0; s < 6; s++) if (np[s] == 2 && root(pair[s][0][0]) == root(pair[s][1][0])) twice[c] |= 1 << s;
     }
+  }
+};
+
+// How much to smooth a point, by its Level::hist: steps ago it is less, and from history steps on nothing. 0: all points the same.
+// What was smoothed before is not smoothed again, unless there is more to do now.
+struct Fade {
+  int clock = 0, history = 0;
+  float blur = 0;
+  bool polish = false;
+  float weight(uint32_t h) const {
+    if (history <= 0) return 1;
+    const int when = (int)(h >> 8);
+    return when ? std::clamp(1 - (float)(clock - when) / history, 0.0f, 1.0f) : 0.0f;
+  }
+  float blurs(uint32_t h) const { float b = blur * weight(h) - (float)(h & 127); return b < 0.5f ? 0 : b; }
+  float polishes(uint32_t h) const { return polish && !(h & 128) ? weight(h) : 0; }
+  bool any(uint32_t h) const { return blurs(h) > 0 || polishes(h) > 0; }
+  uint32_t after(uint32_t h) const { return (h & ~127u) | std::max(h & 127u, (uint32_t)std::lround(blur * weight(h))) | (polishes(h) > 0 ? 128u : 0u); }
+  // How many points of a level there is something to do for.
+  int64_t count(const Level &B) const {
+    if (!(blur > 0) && !polish) return 0;
+    std::atomic<int64_t> n{0};
+    pfor((int)B.ch.size(), 4, [&](int c) {
+      const Chunk &k = B.ch[c];
+      const bool none = B.hist.empty() || B.hist[c].empty();
+      if (none && !any(0)) return;
+      int m = 0;
+      for (int v = k.v0; v < k.v1; v++) m += !B.gone(v) && any(none ? 0 : B.hist[c][v - k.v0]);
+      n += m;
+    });
+    return n;
   }
 };
 
@@ -1654,71 +1683,102 @@ struct Remesher {
     for (int k = 1; k < 3; k++) if (c[k] < B.nv) x += q.w[k] * (B.M[c[k]] - B.M[c[0]]);
     return std::clamp(x, 0.0f, 1.0f);
   }
-  // Smooth the new vertices, or all of them, except where the mask is. The lattice has to fit the surface when the next
-  // remesh changes only a part of it, so what moved is remeshed again, like something that was sculpted.
-  void soften(Shape &q, float blur, bool polish, bool all) {
-    Level &X = *q.t->lv[0];
-    Buf<float> w(X.nv);
-    bool masked = B.hasMask();
-    pblocks(X.nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) w[v] = !all && q.src[v].tri < -1 ? 0.0f : masked ? 1 - maskOf(q.src[v]) : 1.0f; });
-    std::vector<int> l;
-    for (int v = 0; v < X.nv; v++) if (w[v] > 0) l.push_back(v);
-    if (l.empty()) return;
-    Buf<V3> before(X.nv);
-    pcopy(before.p, X.P.p, X.P.bytes());
+  uint32_t histOf(const Src &q) const {
+    if (q.tri < -1) return B.histAt(-2 - q.tri);
+    int c[3];
+    corners(q.tri, c);
+    const int k = q.w[0] >= q.w[1] && q.w[0] >= q.w[2] ? 0 : q.w[1] >= q.w[2] ? 1 : 2;
+    return c[k] < B.nv ? B.histAt(c[k]) : (uint32_t)s.clock << 8;
+  }
+  // Smooth the vertices of l. wb, wp: how much of blur and of the polishing each gets.
+  static void smooth(Level &X, const std::vector<int> &l, const std::vector<float> &wb, const std::vector<float> &wp, float blur, bool polish) {
     std::vector<V3> to(l.size());
-    auto step = [&](auto &&move) {
-      pblocks((int64_t)l.size(), 4096, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) to[i] = X.P[l[i]] + move(l[i]) * w[l[i]]; });
+    auto step = [&](const std::vector<float> &w, auto &&move) {
+      pblocks((int64_t)l.size(), 4096, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) to[i] = w[i] > 0 ? X.P[l[i]] + move(l[i]) * w[i] : X.P[l[i]]; });
       pblocks((int64_t)l.size(), 16384, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) X.P[l[i]] = to[i]; });
     };
     for (float left = blur * 0.6f; left > 0; left -= 1) {
       float f = 0.5f * std::min(left, 1.0f);
-      step([&](int v) { V3 g{0, 0, 0}; int n = 0; X.eachNb(v, [&](int k) { g += X.P[k]; n++; }); return (g * (1.0f / n) - X.P[v]) * f; });
+      step(wb, [&](int v) { V3 g{0, 0, 0}; int n = 0; X.eachNb(v, [&](int k) { g += X.P[k]; n++; }); return (g * (1.0f / n) - X.P[v]) * f; });
     }
-    if (polish) {
-      // Even out the directions of faces, each mostly with those that already look about the same way, so that edges
-      // stay. Then move the vertices to where the faces have these directions.
-      Buf<V3> N(X.nf), M(X.nf);
-      Buf<uint8_t> use(X.nf);
-      pblocks(X.nf, 16384, [&](int64_t a, int64_t b) {
-        for (int64_t f = a; f < b; f++) {
-          N[f] = M[f] = norm(X.faceNormal((int)f));
-          const int *k = X.fv.p + f * 4;
-          use[f] = w[k[0]] > 0 || w[k[1]] > 0 || w[k[2]] > 0 || w[k[3]] > 0;
+    if (!polish) return;
+    // Even out the directions of faces, each mostly with those that already look about the same way, so that edges
+    // stay. Then move the vertices to where the faces have these directions.
+    std::vector<int> use, rim;  // the faces of these vertices, and those around them
+    auto unique = [](std::vector<int> &a) { std::sort(a.begin(), a.end()); a.erase(std::unique(a.begin(), a.end()), a.end()); };
+    for (size_t i = 0; i < l.size(); i++) if (wp[i] > 0) for (int k = X.vfo[l[i]]; k < X.ve(l[i]); k++) use.push_back(X.vf[k]);
+    unique(use);
+    for (int f : use) for (int c = 0; c < 4; c++) { int v = X.fv[(size_t)f * 4 + c]; for (int k = X.vfo[v]; k < X.ve(v); k++) rim.push_back(X.vf[k]); }
+    unique(rim);
+    Buf<V3> N(X.nf), M(X.nf);  // only used at these faces
+    pblocks((int64_t)rim.size(), 16384, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) N[rim[i]] = M[rim[i]] = norm(X.faceNormal(rim[i])); });
+    for (int i = 0; i < 8; i++) {
+      pblocks((int64_t)use.size(), 4096, [&](int64_t a, int64_t b) {
+        for (int64_t j = a; j < b; j++) {
+          const int f = use[j];
+          V3 sum{0, 0, 0};
+          for (int c = 0; c < 4; c++) {
+            int v = X.fv[(size_t)f * 4 + c];
+            for (int k = X.vfo[v]; k < X.ve(v); k++) { V3 n = N[X.vf[k]]; sum += n * std::exp(len2(n - N[f]) * -4.0f); }
+          }
+          M[f] = norm(sum);
         }
       });
-      for (int i = 0; i < 8; i++) {
-        pblocks(X.nf, 4096, [&](int64_t a, int64_t b) {
-          for (int64_t f = a; f < b; f++) {
-            if (!use[f]) continue;
-            V3 sum{0, 0, 0};
-            for (int c = 0; c < 4; c++) {
-              int v = X.fv[f * 4 + c];
-              for (int k = X.vfo[v]; k < X.ve(v); k++) { V3 n = N[X.vf[k]]; sum += n * std::exp(len2(n - N[f]) * -4.0f); }
-            }
-            M[f] = norm(sum);
-          }
-        });
-        std::swap(N, M);
-      }
-      for (int i = 0; i < 15; i++)
-        step([&](int v) {
-          V3 g{0, 0, 0};
-          int n = 0;
-          for (int k = X.vfo[v]; k < X.ve(v); k++, n++) {
-            const int *y = X.fv.p + (size_t)X.vf[k] * 4;
-            V3 u = N[X.vf[k]];
-            g += u * dot(u, (X.P[y[0]] + X.P[y[1]] + X.P[y[2]] + X.P[y[3]]) * 0.25f - X.P[v]);
-          }
-          return g * (1.0f / n);
-        });
+      std::swap(N, M);
     }
+    for (int i = 0; i < 15; i++)
+      step(wp, [&](int v) {
+        V3 g{0, 0, 0};
+        int n = 0;
+        for (int k = X.vfo[v]; k < X.ve(v); k++, n++) {
+          const int *y = X.fv.p + (size_t)X.vf[k] * 4;
+          V3 u = N[X.vf[k]];
+          g += u * dot(u, (X.P[y[0]] + X.P[y[1]] + X.P[y[2]] + X.P[y[3]]) * 0.25f - X.P[v]);
+        }
+        return g * (1.0f / n);
+      });
+  }
+  // Smooth by their history the vertices for which there is something to do, except where the mask is. The lattice has to fit
+  // the surface when the next remesh changes only a part of it, so what moved is remeshed again, like something that was sculpted.
+  void soften(Shape &q, const Fade &fade, Buf<uint32_t> &hist) {
+    Level &X = *q.t->lv[0];
+    std::vector<int> l;
+    std::vector<float> wb, wp;
+    float most = 0;
+    bool any = false;
+    for (int v = 0; v < X.nv; v++) if (fade.any(hist[v])) l.push_back(v);
+    if (l.empty()) return;
+    wb.resize(l.size()); wp.resize(l.size());
+    const bool masked = B.hasMask();
+    for (size_t i = 0; i < l.size(); i++) {
+      float w = masked ? 1 - maskOf(q.src[l[i]]) : 1.0f;
+      uint32_t &x = hist[l[i]];
+      wb[i] = fade.blurs(x) * w; wp[i] = fade.polishes(x) * w;
+      most = std::max(most, wb[i]);
+      any = any || wp[i] > 0;
+      x = fade.after(x);
+    }
+    if (!(most > 0) && !any) return;
+    if (most > 0) for (float &w : wb) w /= most;
+    Buf<V3> before(X.nv);
+    pcopy(before.p, X.P.p, X.P.bytes());
+    smooth(X, l, wb, wp, most, any);
     X.allNormals();
     keep(before);
     X.dyn = d;
     Remesher again(*q.t, T);
     Shape r;
     if (!again.shape(d->res, 0, nullptr, nullptr, NONE, false, r)) return;
+    Buf<uint32_t> h(r.src.n);
+    pblocks((int64_t)r.src.n, 16384, [&](int64_t a, int64_t b) {
+      for (int64_t v = a; v < b; v++) {
+        const Src &k = r.src[v];
+        int c[3], e = k.w[0] >= k.w[1] && k.w[0] >= k.w[2] ? 0 : k.w[1] >= k.w[2] ? 1 : 2;
+        if (k.tri >= 0) again.corners(k.tri, c);
+        h[v] = k.tri < -1 ? hist[-2 - k.tri] : k.tri >= 0 && c[e] < X.nv ? hist[c[e]] : fade.after((uint32_t)fade.clock << 8);
+      }
+    });
+    hist = std::move(h);
     pblocks((int64_t)r.src.n, 16384, [&](int64_t a, int64_t b) {
       for (int64_t v = a; v < b; v++) {
         Src &k = r.src[v];
@@ -1735,15 +1795,37 @@ struct Remesher {
     q.src = std::move(r.src);
   }
   // 0: nothing changed since the last time, 1: all of it is new, 2: only a part.
-  // blur: 0 to 100. polish: smooth, but keep edges. With more of these than the last time, everything is smoothed.
-  int make(int res, float gap, float blur, bool polish, bool maps, int home, Session *tool = nullptr, const float *m44 = nullptr, Op with = NONE) {
-    bool all = s.nl() == 1 && B.dyn && B.dyn->res == res && (blur > B.dyn->blur || (polish && !B.dyn->polish));
+  // fade: how to smooth. Where there is more to do than the last time, that is done too.
+  int make(int res, float gap, const Fade &fade, bool maps, int home, Session *tool = nullptr, const float *m44 = nullptr, Op with = NONE) {
+    const int64_t todo = s.nl() == 1 && B.dyn && B.dyn->res == res ? fade.count(B) : 0;
+    const bool all = todo > 0;
     Shape made;
     if (!shape(res, gap, tool, m44, with, all, made)) return 0;
-    if (blur > 0 || polish) soften(made, blur, polish, all);
+    Buf<uint32_t> hist;
+    hist.zalloc(made.src.n);
+    if (!B.hist.empty() || tool) {
+      const uint32_t now = (uint32_t)s.clock << 8;
+      const bool one = s.nl() == 1;
+      std::vector<int> l;
+      std::mutex lm;
+      pblocks((int64_t)hist.n, 16384, [&](int64_t a, int64_t b) {
+        std::vector<int> mine;
+        for (int64_t v = a; v < b; v++) {
+          const Src &k = made.src[v];
+          if (tool && k.tri >= own()) { hist[v] = now; mine.push_back((int)v); }
+          else if (one && k.tri != -1) hist[v] = histOf(k);
+        }
+        if (!mine.empty()) { std::lock_guard<std::mutex> g(lm); l.insert(l.end(), mine.begin(), mine.end()); }
+      });
+      // The seam has two sides: some of what is around the tool belongs to it.
+      for (int i = 0; i < 4 && !l.empty(); i++) {
+        std::vector<int> next;
+        for (int v : l) made.t->lv[0]->eachNb(v, [&](int k) { if (hist[k] != now) { hist[k] = now; next.push_back(k); } });
+        l = std::move(next);
+      }
+    }
+    if (fade.blur > 0 || fade.polish) soften(made, fade, hist);
     d->gap = gap;
-    d->blur = blur;
-    d->polish = polish;
     auto &t = made.t;
     auto &src = made.src;
     Level &X = *t->lv[0];
@@ -1752,6 +1834,7 @@ struct Remesher {
     X.M.zalloc(nv, X.more(nv));
     if (B.hasMask()) pblocks(nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) X.M[v] = maskOf(src[v]); });
     X.allNormals();
+    X.setHist(hist);
     X.measureEdge();
     std::fill(X.dirtyD.begin(), X.dirtyD.end(), 1);
 
@@ -1818,7 +1901,7 @@ struct Remesher {
     X.dyn = d;
     enliven(X);
     t->encodeDirty(0);
-    int r = old && !all ? 2 : 1;
+    int r = old && todo * 2 < B.verts() ? 2 : 1;
     if (home != s.cur) s.setLevel(home);  // where undo returns to
     t->id = s.nextStack++;
     Undo u;
@@ -1866,9 +1949,59 @@ struct Remesher {
 
 #include "patch.h"
 
+// Smooths in place what there is to smooth, and fits the lattice to it. more: as one step with the record before. Returns
+// whether it did something.
+static bool smoothHere(Session &s, const Fade &fade, const CellTable &T, bool more) {
+  Level &B = s.L();
+  if (!fade.count(B)) return false;
+  std::vector<int> l, cs;
+  std::vector<float> wb, wp;
+  float most = 0;
+  bool any = false;
+  B.hist.resize(B.ch.size());
+  for (int c = 0; c < (int)B.ch.size(); c++) {
+    const Chunk &k = B.ch[c];
+    const bool none = B.hist[c].empty();
+    if (none && !fade.any(0)) continue;
+    const size_t n = l.size();
+    for (int v = k.v0; v < k.v1; v++) {
+      const uint32_t h = none ? 0 : B.hist[c][v - k.v0];
+      if (B.gone(v) || !fade.any(h)) continue;
+      const float w = 1 - B.M[v];
+      l.push_back(v);
+      wb.push_back(fade.blurs(h) * w); wp.push_back(fade.polishes(h) * w);
+      most = std::max(most, wb.back());
+      any = any || wp.back() > 0;
+    }
+    if (l.size() > n) cs.push_back(c);
+  }
+  if (most > 0) for (float &w : wb) w /= most;
+  s.rec = Undo();
+  s.rec.level = s.cur;
+  s.rec.chain = more;
+  s.slot.assign(B.ch.size(), -1);
+  s.prepareTouch(cs);
+  pfor((int)cs.size(), 1, [&](int i) { s.saveP(cs[i]); s.keepH(s.rec.uc[s.slot[cs[i]]]); });
+  { int c = 0; for (int v : l) { if (!B.ch[c].owns(v)) c = B.chunkOf(v); uint32_t &h = B.histOf(c)[v - B.ch[c].v0]; h = fade.after(h); } }
+  const bool moves = most > 0 || any;
+  if (moves) Remesher::smooth(B, l, wb, wp, most, any);
+  s.rec.redraw = cs;
+  s.commit(nullptr);
+  std::vector<uint8_t> hit(B.ch.size(), 0);
+  for (int c : cs) hit[c] = B.draw[c] = 1;
+  B.surfaceChanged(hit, false);
+  s.push(std::move(s.rec));
+  s.rec = Undo();
+  s.version++;
+  s.freshen();
+  static const std::vector<V3> none;
+  if (moves && patch(s, B.dyn->res, T, &none) == 2) s.undo.back().chain = true;
+  return moves;
+}
+
 // gap: how far apart parts may be to be welded, in lattice steps.
-// blur, polish: see Remesher::make().
-static int remesh(Session &s, int res, float gap, float blur, bool polish, bool maps, Session *tool = nullptr, const float *m = nullptr, int op = -1) {
+// blur: smoothing, 0 to 100. polish: smooths too, but keeps edges. history: see Fade. With levels there is none.
+static int remesh(Session &s, int res, float gap, float blur, bool polish, bool maps, Session *tool = nullptr, const float *m = nullptr, int op = -1, int history = 0) {
   static const CellTable T;
   if (s.active) throw std::runtime_error("finish the stroke first");
   if (s.hide) throw std::runtime_error("show everything before remeshing");
@@ -1877,14 +2010,16 @@ static int remesh(Session &s, int res, float gap, float blur, bool polish, bool 
   int home = s.cur;
   s.setLevel(s.nl() - 1);  // all detail
   s.freshen();
-  if (!tool && !(gap > 0) && !(blur > 0) && !polish && !maps) {
+  Fade fade{s.clock, s.nl() == 1 ? history : 0, blur > 0 ? std::min(blur, 100.0f) : 0.0f, polish};
+  if (!tool && !(gap > 0) && !maps && (s.nl() > 1 || fade.count(s.L()) * 4 < s.L().verts())) {
     int r = patch(s, std::clamp(res, 8, 4096), T);
-    if (r >= 0) return r;
+    if (r >= 0) return smoothHere(s, fade, T, r == 2) ? 2 : r;
   }
   pack(s);
+  if (tool) fade.clock = ++s.clock;  // a step like a stroke
   Remesher r(s, T);
-  try { return r.make(std::clamp(res, 8, 4096), gap, blur > 0 ? std::min(blur, 100.0f) : 0.0f, polish, maps, home, tool, m, (Remesher::Op)op); }
-  catch (...) { if (s.cur != home) s.setLevel(home); throw; }
+  try { return r.make(std::clamp(res, 8, 4096), gap, fade, maps, home, tool, m, (Remesher::Op)op); }
+  catch (...) { if (tool) s.clock--; if (s.cur != home) s.setLevel(home); throw; }
 }
 
 bool Session::canCarve() const { return nl() == 1 && lv[0]->dyn && lv[0]->dyn->res > 0 && !mt && !hide && ls.layers.empty(); }
@@ -1892,16 +2027,11 @@ bool Session::canCarve() const { return nl() == 1 && lv[0]->dyn && lv[0]->dyn->r
 static int carvePatch(Session &s, const Swath *cut) {
   static const CellTable T;
   if (!s.canCarve() || s.active) return -1;
-  const float blur = s.lv[0]->dyn->blur;
-  const bool polish = s.lv[0]->dyn->polish;
   s.freshen();
   int r = patch(s, s.lv[0]->dyn->res, T, &s.came, cut);
   if (r < 0 && s.lv[0]->loose) {  // mostly empty places by now: tidy up, and once more
     pack(s);
     if (s.canCarve()) r = patch(s, s.lv[0]->dyn->res, T, &s.came, cut);
   }
-  if (r != 2) return r;
-  s.lv[0]->dyn->blur = blur;  // or the next remesh would smooth all of the sculpt
-  s.lv[0]->dyn->polish = polish;
   return r;
 }

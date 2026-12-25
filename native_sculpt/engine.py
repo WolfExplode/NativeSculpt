@@ -58,8 +58,8 @@ def lib():
             'ns_set_level': (i, vp, i),
             'ns_delete_higher': (i, vp), 'ns_mask_op': (i, vp, i),
             'ns_hide': (i, vp, i, vp, i, i), 'ns_hide_state': (i, vp, vp), 'ns_hide_tris': (i, vp, i, vp),
-            'ns_cut': (i, vp, vp, i, i, i, i), 'ns_delete_hidden': (i, vp, i), 'ns_remesh': (i, vp, i, f, f, i, i),
-            'ns_boolean': (i, vp, vp, vp, i, i, f, f, i, i), 'ns_dense': (i, vp, i, vp), 'ns_check': (i, vp), 'ns_cut_mix': (i, vp, i, vp),
+            'ns_cut': (i, vp, vp, i, i, i, i), 'ns_delete_hidden': (i, vp, i), 'ns_remesh': (i, vp, i, f, f, i, i, i),
+            'ns_boolean': (i, vp, vp, vp, i, i, f, f, i, i, i), 'ns_dense': (i, vp, i, vp), 'ns_check': (i, vp), 'ns_cut_mix': (i, vp, i, vp),
             'ns_layer_add': (i, vp, C.c_char_p), 'ns_layer_op': (i, vp, i, i, f),
             'ns_layer_rename': (i, vp, i, C.c_char_p), 'ns_layer_get': (i, vp, i, vp, vp, vp, i),
             'ns_get_positions': (None, vp, vp), 'ns_sync_positions': (i64, vp, vp, f),
@@ -74,7 +74,7 @@ def lib():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 22:
+        if d.ns_abi() != 23:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d
@@ -445,26 +445,27 @@ class Engine:
     def delete_hidden(self, maps=False):
         return bool(self._check(lib().ns_delete_hidden(self.h, maps)))
 
-    def remesh(self, res, maps=False, merge=0.0, blur=0.0, polish=False):
+    def remesh(self, res, maps=False, merge=0.0, blur=0.0, polish=False, history=0):
         """DynaMesh: even quads around the whole volume, res of them along its longest side. All levels are
         replaced by one. Returns 0 when nothing changed since the last remesh at this resolution, 1 when
         all is new, 2 when only the sculpted places are. Repairs open, unjoined and inside out meshes.
         merge: separate parts up to this far apart are welded, as a fraction of the longest side.
         blur: smoothing of the new places, 0 to 100. polish: smoothing that keeps edges. Masked places are not
-        smoothed. With more of these than the last time, everything is smoothed and the result is 1."""
-        return self._check(lib().ns_remesh(self.h, res, merge * res, blur, polish, maps))
+        smoothed. With more of these than the last time, everything is smoothed and the result is 1.
+        history: only smooth what was sculpted in this many last steps, the newer the more. 0: everything the same."""
+        return self._check(lib().ns_remesh(self.h, res, merge * res, blur, polish, history, maps))
 
     def check(self):
         """For tests: raises when something the engine keeps after a partial remesh does not fit together."""
         self._check(lib().ns_check(self.h))
 
-    def boolean(self, tool, op, res, matrix=None, maps=False, merge=0.0, blur=0.0, polish=False):
+    def boolean(self, tool, op, res, matrix=None, maps=False, merge=0.0, blur=0.0, polish=False, history=0):
         """DynaMesh together with another engine's sculpt: UNION, SUBTRACT or INTERSECT. matrix leads from its
         space to this one. res counts along the longest side of this sculpt. Returns 1 or 2 like remesh.
         The rest is as there; merge is only used by UNION."""
         m = np.array(np.eye(4) if matrix is None else matrix, np.float32)[:3].ravel()
         return self._check(lib().ns_boolean(self.h, tool.h, m.ctypes.data, ('UNION', 'SUBTRACT', 'INTERSECT').index(op),
-                                            res, merge * res, blur, polish, maps))
+                                            res, merge * res, blur, polish, history, maps))
 
     def cut_mix(self, kind):
         """For vertices (0) or corners (1) between old ones: new index, three old indices or -1, weights."""

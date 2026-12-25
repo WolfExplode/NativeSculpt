@@ -1048,6 +1048,16 @@ def test_remesh():
     op('divide'); stroke('CLAY'); yield from ui.drag(miss, ctrl=True); assert e.info['levels'] == 2, 'dividing ends it'; p = pos(); S().end(); assert closed(mesh(o)); op('start'); close(pos(), p); assert cur().eng.info['levels'] == 2
 
 
+def test_remesh_history():
+    """Blur only smooths what was sculpted last, unless History is 0."""
+    fresh(12, 0); st().remesh_res = 90; st().remesh_history = 10; st().remesh_blur = 0; e = cur().eng; op('remesh'); st().remesh_blur = 50
+    try:
+        old = {tuple(x) for x in pos().tolist()}; assert op('remesh') == {'CANCELLED'}, 'nothing is recent'
+        front_view(); stroke('DRAW', size=30, strength=1); n = e.info['undo']; assert op('remesh') == {'FINISHED'}; valid(mesh(bpy.context.object)); assert len(old & {tuple(x) for x in pos().tolist()}) > .7 * len(old)
+        st().remesh_history = 0; assert op('remesh') == {'FINISHED'} and len(old & {tuple(x) for x in pos().tolist()}) < .1 * len(old)
+    finally: st().remesh_blur = 0; st().remesh_history = 10
+
+
 def coords_of(me): a = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', a); return a.reshape(-1, 3)
 
 

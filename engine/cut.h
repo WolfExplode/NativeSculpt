@@ -807,6 +807,7 @@ struct Cutter {
     X.P.alloc(X.nv);
     X.D.alloc(X.nv);
     X.M.alloc(X.nv);
+    s.clock++;  // what the cut adds is what was sculpted last
     auto mix = [&](int o, auto &&old, auto zero) {  // value at source vertex o
       if (o < nv) return old(o);
       const New &n = nw[o - nv];
@@ -821,6 +822,11 @@ struct Cutter {
       }
     });
     finishBase(*t);
+    {
+      Buf<uint32_t> h(X.nv);
+      pblocks(X.nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) h[v] = src[v] < nv ? s.nl() == 1 ? B.histAt(src[v]) : 0u : (uint32_t)s.clock << 8; });
+      X.setHist(h);
+    }
     X.measureEdge();
     X.allNormals();
     std::fill(X.dirtyD.begin(), X.dirtyD.end(), 1);
