@@ -20,7 +20,7 @@ class BrushParams(C.Structure):
     _fields_ = [
         ('type', C.c_int), ('falloff', C.c_int), ('invert', C.c_int), ('sym', C.c_int),
         ('size', C.c_float), ('strength', C.c_float), ('spacing', C.c_float),
-        ('pressure_size', C.c_float), ('pressure_strength', C.c_float),
+        ('pressure_size', C.c_float), ('pressure_strength', C.c_float), ('carve', C.c_int),
     ]
 
 
@@ -48,7 +48,7 @@ def lib():
             'ns_view': (None, vp, vp, vp, f, f), 'ns_raycast': (i, vp, f, f, vp),
             'ns_falloff': (None, vp),
             'ns_radius_at': (f, vp, f, f, f, f),
-            'ns_stroke_begin': (i, vp, vp), 'ns_stroke_sample': (i, vp, f, f, f), 'ns_stroke_end': (i, vp, i),
+            'ns_stroke_begin': (i, vp, vp), 'ns_stroke_sample': (i, vp, f, f, f), 'ns_stroke_end': (i, vp, i), 'ns_carved': (i, vp), 'ns_carve': (i, vp, i),
             'ns_transform_begin': (i, vp, i, vp), 'ns_transform_to': (i, vp, vp), 'ns_free_center': (i, vp, vp),
             'ns_edge_at': (i, vp, f, f, f, f, vp),
             'ns_undo': (i, vp), 'ns_redo': (i, vp), 'ns_divide': (i, vp, i), 'ns_cage': (i, vp), 'ns_delete_lower': (i, vp),
@@ -59,7 +59,7 @@ def lib():
             'ns_delete_higher': (i, vp), 'ns_mask_op': (i, vp, i),
             'ns_hide': (i, vp, i, vp, i, i), 'ns_hide_state': (i, vp, vp), 'ns_hide_tris': (i, vp, i, vp),
             'ns_cut': (i, vp, vp, i, i, i, i), 'ns_delete_hidden': (i, vp, i), 'ns_remesh': (i, vp, i, f, f, i, i),
-            'ns_boolean': (i, vp, vp, vp, i, i, f, f, i, i), 'ns_cut_mix': (i, vp, i, vp),
+            'ns_boolean': (i, vp, vp, vp, i, i, f, f, i, i), 'ns_dense': (i, vp, i, vp), 'ns_check': (i, vp), 'ns_cut_mix': (i, vp, i, vp),
             'ns_layer_add': (i, vp, C.c_char_p), 'ns_layer_op': (i, vp, i, i, f),
             'ns_layer_rename': (i, vp, i, C.c_char_p), 'ns_layer_get': (i, vp, i, vp, vp, vp, i),
             'ns_get_positions': (None, vp, vp), 'ns_sync_positions': (i64, vp, vp, f),
@@ -74,7 +74,7 @@ def lib():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 19:
+        if d.ns_abi() != 21:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d
@@ -238,15 +238,17 @@ class Engine:
         return a if lib().ns_raycast(self.h, x, y, a.ctypes.data) else None
 
     def stroke_begin(self, brush, size=50.0, strength=0.5, invert=False, sym_x=False, falloff='SMOOTH',
-                     spacing=0.1, pressure_size=0.0, pressure_strength=0.0):
-        """sym_x: X symmetry, or the sum of 1 for X, 2 for Y and 4 for Z. falloff: a name or an array of TABLE values."""
+                     spacing=0.1, pressure_size=0.0, pressure_strength=0.0, carve=0):
+        """sym_x: X symmetry, or the sum of 1 for X, 2 for Y and 4 for Z. falloff: a name or an array of TABLE values.
+        carve: a brush that digs leaves the far side alone, and makes a hole where it gets there. 1: during the stroke,
+        2: carved() tells at the end that carve() is needed, for a mesh with data to carry over."""
         if not isinstance(falloff, str):
             t = np.ascontiguousarray(falloff, np.float32)
             assert t.shape == (TABLE,)
             lib().ns_falloff(t.ctypes.data)
             falloff = 'TABLE'
         p = BrushParams(BRUSHES.index(brush), FALLOFFS.index(falloff), invert, sym_x, size, strength,
-                        spacing, pressure_size, pressure_strength)
+                        spacing, pressure_size, pressure_strength, carve)
         self._check(lib().ns_stroke_begin(self.h, C.addressof(p)))
 
     def stroke_sample(self, x, y, pressure=1.0):
@@ -254,6 +256,14 @@ class Engine:
 
     def stroke_end(self, cancel=False):
         return self._check(lib().ns_stroke_end(self.h, cancel))
+
+    def carved(self):
+        """After a stroke with carve. '': all is done, 'HOLE': carve() has to open one, 'HELD': the surface stopped at
+        the far side, because holes need a sculpt made by remesh(), without levels, layers, morph target and hidden parts."""
+        return ('', 'HOLE', 'HELD')[self._check(lib().ns_carved(self.h))]
+
+    def carve(self, maps=False):
+        return self._check(lib().ns_carve(self.h, maps))
 
     # ---- the gizmo. A transform is a stroke: stroke_end finishes or cancels it.
     def transform_begin(self, pivot, sym=0):
@@ -438,6 +448,10 @@ class Engine:
         smoothed. With more of these than the last time, everything is smoothed and the result is 1."""
         return self._check(lib().ns_remesh(self.h, res, merge * res, blur, polish, maps))
 
+    def check(self):
+        """For tests: raises when something the engine keeps after a partial remesh does not fit together."""
+        self._check(lib().ns_check(self.h))
+
     def boolean(self, tool, op, res, matrix=None, maps=False, merge=0.0, blur=0.0, polish=False):
         """DynaMesh together with another engine's sculpt: UNION, SUBTRACT or INTERSECT. matrix leads from its
         space to this one. res counts along the longest side of this sculpt. Returns 1 or 2 like remesh.
@@ -516,9 +530,14 @@ class Engine:
     def corner_attr(self, src, dim, out):
         self._check(lib().ns_corner_attr(self.h, _p(src), dim, _p(out)))
 
-    # Zero-copy views in engine order, valid until the next level or topology change.
+    # Zero-copy views in engine order, valid until the next level or topology change. After a remesh of only a part, a copy.
     def _view(self, fn, dim, ctype=C.c_float):
         n = self.info['verts']
+        what = {3: int(fn is lib().ns_ptr_normals), 1: 2}[dim]
+        if lib().ns_dense(self.h, what, None):
+            a = np.empty((n, dim) if dim > 1 else n, np.float32)
+            lib().ns_dense(self.h, what, a.ctypes.data)
+            return a
         a = np.ctypeslib.as_array((ctype * (n * dim)).from_address(fn(self.h)))
         return a.reshape(n, dim) if dim > 1 else a
 

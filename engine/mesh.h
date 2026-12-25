@@ -17,9 +17,12 @@ struct Edge {
 struct Chunk {
   int f0 = 0, f1 = 0, v0 = 0, v1 = 0;
   int ntri = 0;
-  std::vector<int> foreign;  // drawn vertices owned by earlier chunks
+  std::vector<int> foreign;  // drawn vertices owned by other chunks, earlier ones unless the level is loose
   std::vector<int> owners;   // the chunks those belong to
-  std::vector<std::pair<int, int>> outer;  // own vertex, face of a later chunk that uses it
+  std::vector<std::pair<int, int>> outer;  // own vertex, face of another chunk that uses it
+  int r0 = 0, room = 0;      // where the rows of its vertices are in vf. Only once Level::vn is there
+  int deadF = 0, deadV = 0;  // places without a face or vertex, see Level::loose
+  bool owns(int v) const { return v >= v0 && v < v1; }
   V3 lo{}, hi{};             // bounds of all drawn vertices
   V3 axis{0, 0, 1};          // cone containing all face normals
   float cutoff = 1;          // sine of its half angle, 1 when wider than a hemisphere
@@ -42,6 +45,42 @@ struct Level {
   Buf<int> fv;    // corner -> vertex
   Buf<int> foff;  // only when !quads
   Buf<int> vfo, vf;
+  // Once a part of the level was replaced (see patch.h) it is loose: chunks keep their place, and have places without
+  // a face or vertex in them. Such a face has four times the same corner, such a vertex no faces and vn 0. The rows in
+  // vf then no longer follow each other, so vn has their lengths. nv and nf count all places. Most operations need a
+  // packed level: see pack().
+  bool loose = false, roomy = false;  // roomy: arrays get room to grow
+  Buf<uint8_t> vn;
+  int liveV = 0, liveF = 0;       // only when loose
+  int vfEnd = 0;                  // end of the rows in vf
+  bool numbered = true;           // orig* are up to date. Of a loose level: the number without the empty places, or -1
+  std::vector<uint8_t> since;     // per chunk: something may have moved since the last remesh
+  std::vector<uint8_t> topo;      // per chunk: other faces than when it was last drawn with OpenGL
+  int ve(int v) const { return vn.empty() ? vfo[v + 1] : vfo[v] + vn[v]; }
+  bool dead(int f) const { return loose && fv[(size_t)f * 4] == fv[(size_t)f * 4 + 1]; }
+  bool gone(int64_t v) const { return loose && !vn[v]; }
+  int verts() const { return loose ? liveV : nv; }
+  int faces() const { return loose ? liveF : nf; }
+  size_t more(size_t n) const { return roomy ? n / 8 + 65536 : 0; }
+  // Numbers for Blender, which knows no empty places.
+  void number() {
+    if (numbered) return;
+    numbered = true;
+    origV.grow(nv); origF.grow(nf); origC.grow((size_t)nf * 4);
+    size_t k = ch.size();
+    std::vector<int> v(k + 1, 0), f(k + 1, 0);
+    for (size_t c = 0; c < k; c++) { v[c + 1] = v[c] + ch[c].v1 - ch[c].v0 - ch[c].deadV; f[c + 1] = f[c] + ch[c].f1 - ch[c].f0 - ch[c].deadF; }
+    pfor((int)k, 1, [&](int c) {
+      int a = v[c], b = f[c];
+      for (int i = ch[c].v0; i < ch[c].v1; i++) origV[i] = gone(i) ? -1 : a++;
+      for (int i = ch[c].f0; i < ch[c].f1; i++) {
+        bool no = dead(i);
+        origF[i] = no ? -1 : b;
+        for (int j = 0; j < 4; j++) origC[(size_t)i * 4 + j] = no ? -1 : b * 4 + j;
+        b += !no;
+      }
+    });
+  }
   // How the neighbours of a vertex are found. 0: they are the next corner in each of its faces.
   // 1: they need the full search in ring(). 2: same, on an open rim (more neighbours than faces).
   Buf<uint8_t> vk;
@@ -88,16 +127,17 @@ struct Level {
     return a;
   }
   size_t bytes() const {
-    return fv.bytes() + foff.bytes() + vfo.bytes() + vf.bytes() + vk.bytes() + origF.bytes() + eo.bytes() + e.bytes() +
+    return fv.bytes() + foff.bytes() + vfo.bytes() + vf.bytes() + vk.bytes() + vn.bytes() + origF.bytes() + eo.bytes() + e.bytes() +
            bn.bytes() + src.bytes() + cV.bytes() + P.bytes() + N.bytes() + D.bytes() + inj.bytes() + M.bytes();
   }
 
   void buildVertexFaces() {
-    vfo.zalloc(nv + 1);
+    vn.clear();
+    vfo.zalloc(nv + 1, more(nv));
     if (nc > 1 << 18) {  // the same on several threads
       pblocks(nf, 65536, [&](int64_t a, int64_t b) { for (int c = fbeg((int)a), e = fend((int)b - 1); c < e; c++) _InterlockedIncrement((long *)&vfo[fv[c] + 1]); });
       for (int v = 0; v < nv; v++) vfo[v + 1] += vfo[v];
-      vf.alloc(nc);
+      vf.alloc(nc, more(nc));
       Buf<int> pos(nv);
       pcopy(pos.p, vfo.p, nv * sizeof(int));
       pblocks(nf, 65536, [&](int64_t a, int64_t b) { for (int f = (int)a; f < b; f++) for (int c = fbeg(f), e = fend(f); c < e; c++) vf[_InterlockedExchangeAdd((long *)&pos[fv[c]], 1)] = f; });
@@ -108,7 +148,7 @@ struct Level {
     }
     for (int c = 0; c < nc; c++) vfo[fv[c] + 1]++;
     for (int v = 0; v < nv; v++) vfo[v + 1] += vfo[v];
-    vf.alloc(nc);
+    vf.alloc(nc, more(nc));
     Buf<int> pos(nv);
     std::memcpy(pos.p, vfo.p, nv * sizeof(int));
     for (int f = 0; f < nf; f++)
@@ -118,7 +158,7 @@ struct Level {
   // Unique neighbours of v, in face order. Returns count.
   template <class Vec> void ring(int v, Vec &out) const {
     out.clear();
-    for (int k = vfo[v]; k < vfo[v + 1]; k++) {
+    for (int k = vfo[v]; k < ve(v); k++) {
       int f = vf[k], b = fbeg(f), n = fend(f) - b;
       for (int i = 0; i < n; i++)
         if (fv[b + i] == v) {
@@ -142,7 +182,7 @@ struct Level {
   // Calls f(w) once for every vertex that shares an edge with v.
   template <class F> void eachNb(int v, F &&f) const {
     if (!vk[v]) {
-      for (int k = vfo[v]; k < vfo[v + 1]; k++) f(nextCorner(vf[k], v));
+      for (int k = vfo[v]; k < ve(v); k++) f(nextCorner(vf[k], v));
       return;
     }
     std::vector<int> r;
@@ -150,12 +190,16 @@ struct Level {
     for (int w : r) f(w);
   }
   void buildVertexKinds() {
-    vk.alloc(nv);
+    vk.alloc(nv, more(nv));
     pblocks(nv, 65536, [&](int64_t a, int64_t b) {
       std::vector<int> r;
+      for (int v = (int)a; v < b; v++) vertexKind(v, r);
+    });
+  }
+  void vertexKind(int v, std::vector<int> &r) {
       int nx[8], pv[8];
-      for (int v = (int)a; v < b; v++) {
-        int n = vfo[v + 1] - vfo[v];
+      {
+        int n = ve(v) - vfo[v];
         bool plain = n <= 8;
         for (int k = 0; k < n && plain; k++) {
           int f = vf[vfo[v] + k], s = fbeg(f), m = fend(f) - s, i = 0;
@@ -165,11 +209,10 @@ struct Level {
           for (int j = 0; j < k; j++) plain &= nx[j] != nx[k] && pv[j] != pv[k];
         }
         for (int k = 0; k < n && plain; k++) plain = std::find(pv, pv + n, nx[k]) != pv + n;
-        if (plain) { vk[v] = 0; continue; }
+        if (plain) { vk[v] = 0; return; }
         ring(v, r);
         vk[v] = (int)r.size() == n ? 1 : 2;
       }
-    });
   }
 
   // eo: first edge owned by each vertex. The edges of v go to its higher neighbours, in eachNb order.
@@ -196,7 +239,7 @@ struct Level {
           if (w <= v) return;
           Edge ed{v, w, -1, -1};
           int cnt = 0;
-          for (int q = vfo[v]; q < vfo[v + 1]; q++) {
+          for (int q = vfo[v]; q < ve(v); q++) {
             int f = vf[q], fb = fbeg(f), n = fend(f) - fb;
             for (int i = 0; i < n; i++) {
               int x = fv[fb + i], y = fv[fb + (i + 1) % n];
@@ -239,7 +282,8 @@ struct Level {
 
   // Renumber vertices by first use over the face order. Returns newIndex[old]; unused go last.
   Buf<int> renumber(int total) {
-    Buf<int> m(total);
+    Buf<int> m;
+    m.alloc(total, more(total));
     if (nc > 1 << 18) {  // the same on several threads: a vertex gets its number at the first corner that uses it
       constexpr int BLOCK = 1 << 17;
       Buf<int> first(total);
@@ -310,9 +354,11 @@ struct Level {
     pfor(n, 1, [&](int i) {
       Chunk &c = ch[i];
       for (int v = c.v0; v < c.v1; v++)
-        for (int k = vfo[v]; k < vfo[v + 1]; k++) if (vf[k] < c.f0 || vf[k] >= c.f1) c.outer.push_back({v, vf[k]});
+        for (int k = vfo[v]; k < ve(v); k++) if (vf[k] < c.f0 || vf[k] >= c.f1) c.outer.push_back({v, vf[k]});
     });
     moved.assign(n, 0);
+    since.assign(n, 1);
+    topo.assign(n, 0);
     draw.assign(n, 1);
     up.assign(n, 1);
     std::atomic<bool> open{false};
@@ -348,7 +394,8 @@ struct Level {
     Chunk &c = ch[i];
     __m128 lo = _mm_set1_ps(1e30f), hi = _mm_set1_ps(-1e30f);
     auto ext = [&](const V3 &q) { __m128 p = load3(q); lo = _mm_min_ps(p, lo); hi = _mm_max_ps(p, hi); };
-    for (int v = c.v0; v < c.v1; v++) ext(P[v]);
+    if (c.deadV) { for (int v = c.v0; v < c.v1; v++) if (vn[v]) ext(P[v]); }
+    else for (int v = c.v0; v < c.v1; v++) ext(P[v]);
     for (int v : c.foreign) ext(P[v]);
     c.lo = get3(lo);
     c.hi = get3(hi);
@@ -373,10 +420,10 @@ struct Level {
         constexpr int YZX = _MM_SHUFFLE(3, 0, 2, 1);
         q = _mm_sub_ps(_mm_mul_ps(a, _mm_shuffle_ps(b, b, YZX)), _mm_mul_ps(_mm_shuffle_ps(a, a, YZX), b));
         q = _mm_shuffle_ps(q, q, YZX);
-        for (int k = 0; k < 4; k++) if (i4[k] >= c.v0) sum[i4[k] - c.v0] = _mm_add_ps(sum[i4[k] - c.v0], q);
+        for (int k = 0; k < 4; k++) if (c.owns(i4[k])) sum[i4[k] - c.v0] = _mm_add_ps(sum[i4[k] - c.v0], q);
       } else {
         q = set3(faceNormal(f0 + f));
-        for (int k = fbeg(f0 + f), e2 = fend(f0 + f); k < e2; k++) if (fv[k] >= c.v0) sum[fv[k] - c.v0] = _mm_add_ps(sum[fv[k] - c.v0], q);
+        for (int k = fbeg(f0 + f), e2 = fend(f0 + f); k < e2; k++) if (c.owns(fv[k])) sum[fv[k] - c.v0] = _mm_add_ps(sum[fv[k] - c.v0], q);
       }
       FN[f] = q;
       s = _mm_add_ps(s, q);
@@ -399,7 +446,7 @@ struct Level {
     _mm_store_ps(m4, least);
     float area = a4[0] + a4[1] + a4[2] + a4[3], mn = std::min(std::min(m4[0], m4[1]), std::min(m4[2], m4[3]));
     c.cutoff = mn <= 0.05f ? 1.0f : std::sqrt(1 - mn * mn);
-    c.edge = std::sqrt(0.5f * area / std::max(1, n));
+    c.edge = std::sqrt(0.5f * area / std::max(1, n - c.deadF));
     for (auto &o : c.outer) sum[o.first - c.v0] = _mm_add_ps(sum[o.first - c.v0], set3(faceNormal(o.second)));
     __m128 tiny = _mm_set1_ps(1e-37f);
     int v = 0;
@@ -420,7 +467,7 @@ struct Level {
     chunkBounds(i);
   }
   void allNormals() {
-    if (N.empty()) N.alloc(nv);
+    if (N.empty()) N.alloc(nv, more(nv));
     pfor((int)ch.size(), 1, [&](int i) { chunkNormals(i); });
   }
   // Adds the chunks that use vertices of the marked ones.
@@ -455,6 +502,7 @@ struct Level {
     double s = 0;
     int64_t k = 0, step = std::max(1, nf / 20000);
     for (int64_t f = 0; f < nf; f += step) {
+      if (dead((int)f)) continue;
       int b = fbeg((int)f);
       s += len(P[fv[b + 1]] - P[fv[b]]);
       k++;
@@ -491,10 +539,10 @@ inline V3 evalS(const Level &A, const V3 *P, const V3 *FC, uint32_t src) {
   const int *q = A.bn.p + 2 * (size_t)i;
   if (q[0] == -2) return P[i];
   if (q[0] >= 0) return P[i] * 0.75f + (P[q[0]] + P[q[1]]) * 0.125f;
-  int nf = A.vfo[i + 1] - A.vfo[i];
+  int nf = A.ve(i) - A.vfo[i];
   if (nf < 3 || A.rim(i)) return P[i];
   V3 F{0, 0, 0}, R{0, 0, 0};
-  for (int k = A.vfo[i]; k < A.vfo[i + 1]; k++) F += fc(A.vf[k]);
+  for (int k = A.vfo[i]; k < A.ve(i); k++) F += fc(A.vf[k]);
   A.eachNb(i, [&](int w) { R += P[w]; });
   float n = (float)nf, inv = 1.0f / n;
   // (F + 2E + (n-3)v)/n with E the mean edge midpoint = (v + R/n)/2
@@ -516,7 +564,7 @@ inline Frame evalFrame(const Level &A, const V3 *P, const V3 *N, uint32_t src) {
     t = P[e.v1] - P[e.v0];
   } else {
     n = N[i];
-    t = A.vfo[i + 1] > A.vfo[i] ? P[A.nextCorner(A.vf[A.vfo[i]], i)] - P[i] : V3{1, 0, 0};
+    t = A.ve(i) > A.vfo[i] ? P[A.nextCorner(A.vf[A.vfo[i]], i)] - P[i] : V3{1, 0, 0};
   }
   Frame f;
   f.n = norm(n);

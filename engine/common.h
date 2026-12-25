@@ -193,40 +193,37 @@ inline Blocks &blocks() {
 
 template <class T> struct Buf {
   T *p = nullptr;
-  size_t n = 0;
+  size_t n = 0, cap = 0;  // cap: how many there is room for
   Buf() = default;
   explicit Buf(size_t c) { alloc(c); }
   Buf(const Buf &) = delete;
   Buf &operator=(const Buf &) = delete;
-  Buf(Buf &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+  Buf(Buf &&o) noexcept : p(o.p), n(o.n), cap(o.cap) { o.p = nullptr; o.n = o.cap = 0; }
   Buf &operator=(Buf &&o) noexcept {
     std::swap(p, o.p);
     std::swap(n, o.n);
+    std::swap(cap, o.cap);
     return *this;
   }
   ~Buf() { blocks().put(p); }
   static constexpr size_t PAD = 16;  // so the last element can be read as a whole SIMD register
-  void alloc(size_t c) {
+  // spare: room to grow into. It takes no memory until it is used.
+  void alloc(size_t c, size_t spare = 0) { get(c, spare, false); }
+  void zalloc(size_t c, size_t spare = 0) { get(c, spare, true); }
+  void get(size_t c, size_t spare, bool zero) {
     blocks().put(p);
     p = nullptr;
-    n = 0;
+    n = cap = 0;
     if (c) {
-      p = (T *)blocks().get(c * sizeof(T) + PAD, false);
+      p = (T *)blocks().get((c + spare) * sizeof(T) + PAD, zero);
       if (!p) throw std::bad_alloc();
+      cap = c + spare;
     }
     n = c;
   }
-  void zalloc(size_t c) {
-    blocks().put(p);
-    p = nullptr;
-    n = 0;
-    if (c) {
-      p = (T *)blocks().get(c * sizeof(T) + PAD, true);
-      if (!p) throw std::bad_alloc();
-    }
-    n = c;
-  }
-  void clear() { blocks().put(p); p = nullptr; n = 0; }
+  void clear() { blocks().put(p); p = nullptr; n = cap = 0; }
+  // Change the size and keep what is there. What is added has no value yet.
+  void grow(size_t c);
   bool empty() const { return n == 0; }
   size_t size() const { return n; }
   size_t bytes() const { return n * sizeof(T); }
@@ -331,4 +328,11 @@ template <class F> inline void pblocks(int64_t n, int64_t block, F &&f) {
 }
 inline void pcopy(void *d, const void *s, size_t bytes) {
   pblocks((int64_t)bytes, 1 << 21, [&](int64_t a, int64_t b) { std::memcpy((char *)d + a, (const char *)s + a, b - a); });
+}
+template <class T> void Buf<T>::grow(size_t c) {
+  if (c <= cap) { n = c; return; }
+  Buf<T> b;
+  b.alloc(c, c / 8 + 1024);
+  if (n) pcopy(b.p, p, bytes());
+  *this = std::move(b);
 }

@@ -464,9 +464,8 @@ class Session:
         self.bases[self.key()] = new.name
         self.shift_limit(1)
 
-    def _cut(self, change):
-        """Run change(maps) in the engine. It replaces all levels by a new one; maps tells whether
-        to keep track of where everything came from, for a mesh with data to carry over."""
+    def carried(self):
+        """The mesh to carry data over from when the engine makes a new one, and whether it has any."""
         me = self.mesh
         d = me.native_sculpt
         if self.key() != self.mesh_key(me):  # replaced before, and not written back since
@@ -475,6 +474,12 @@ class Session:
             old = d.base if d.level > 0 and d.base else me
         maps = old is not None and list(self.eng.base_sizes()[:2]) == [len(old.vertices), len(old.polygons)] \
             and meshio.has_attributes(old)
+        return old, maps
+
+    def _cut(self, change):
+        """Run change(maps) in the engine. It replaces all levels by a new one; maps tells whether
+        to keep track of where everything came from, for a mesh with data to carry over."""
+        old, maps = self.carried()
         r = change(maps)
         if r and maps:
             self.bases[self.key()] = meshio.cut_base(self.eng, old).name
@@ -488,6 +493,17 @@ class Session:
 
     def remesh(self, res, **how):
         return self._cut(lambda maps: self.eng.remesh(res, maps, **how))
+
+    def stroke_end(self, cancel=False):
+        """Returns False when Carve had to stop at the far side."""
+        self.eng.stroke_end(cancel)
+        left = self.eng.carved()
+        if left == 'HOLE':
+            try:
+                self._cut(self.eng.carve)
+            except (EngineError, MemoryError) as e:
+                print('NativeSculpt: could not open the hole:', e)
+        return left != 'HELD'
 
     def boolean(self, cutters, op, res, **how):
         """Remesh together with other objects, as their modifiers show them."""
@@ -678,7 +694,7 @@ def end(recover=False):
     if s is None:
         return
     if s.stroking:
-        s.eng.stroke_end()
+        s.stroke_end()
         s.stroking = False
     if s.obj is None and recover:
         s.recover()
@@ -887,7 +903,7 @@ def tick():
             _wanted = 'WORKING'
             try:
                 if s and s.stroking:
-                    s.eng.stroke_end()
+                    s.stroke_end()
                     s.stroking = False
                 park()
             finally:
@@ -1048,19 +1064,33 @@ def follow(step):
     redraw()
 
 
+_carve = None  # as it is set, while Blender undoes
+
+
 @persistent
 def on_undo_pre(*_):
+    global _carve
+    _carve = bpy.context.scene.native_sculpt.carve if current and bpy.context.scene else None
     if current:
         current.unlink()
 
 
+def _keep_carve():
+    """Like Blender's settings of brushes, it stays as it is when a stroke is undone."""
+    c = bpy.context.scene
+    if _carve is not None and c and c.native_sculpt.carve != _carve:
+        c.native_sculpt.carve = _carve
+
+
 @persistent
 def on_undo_post(*_):
+    _keep_carve()
     follow('UNDO')
 
 
 @persistent
 def on_redo_post(*_):
+    _keep_carve()
     follow('REDO')
 
 

@@ -1255,12 +1255,136 @@ def test_remesh_many_times():
     assert local > 40
 
 
+def ordered(e): p = np.empty((e.info['verts'], 3), np.float32); e.get_positions(p); return p
+
+
+def surface(e):
+    """The faces by the places of their corners, in an order that does not depend on how they are numbered."""
+    cv, _ = e.base_topology(); f = ordered(e)[cv.reshape(-1, 4)]
+    first = np.lexsort((f[..., 2], f[..., 1], f[..., 0]), axis=1)[:, 0]; f = f[np.arange(len(f))[:, None], (first[:, None] + np.arange(4)) % 4].reshape(-1, 12); return f[np.lexsort(f.T[::-1])]
+
+
+def patched(maps=False, group=False):
+    """Remeshed, sculpted and remeshed again in some places. maps: the way that makes a new mesh each time."""
+    e = make(*cube_sphere(48)); e.remesh(150); view(e)
+    if group: e.mask_shape(HALF); e.group_new()
+    for brush, a, b, k in (('DRAW', (250, 300), (330, 320), {'invert': True}), ('HOOK', (350, 350), (520, 420), {}), ('CLAY', (300, 250), (350, 200), {'sym_x': 1})):
+        stroke(e, brush, (a, b), size=30, strength=1, **k); assert e.remesh(150, maps=maps) == 2; e.check()
+    return e
+
+
+def drawn(e):
+    """What is drawn: the triangles of all chunks, as places."""
+    n = e.chunk_sizes(); off = np.concatenate([[0], np.cumsum(n)]).astype(np.int64); a = np.empty((off[-1], 4), np.float32); e.update_draw(len(n)); e.fill_verts(np.arange(len(n), dtype=np.int32), off[:-1].copy(), a)
+    t, k = e.chunk_tris(0); return a[:, :3][t + np.repeat(off[:-1], k)[:, None]]
+
+
+def test_remesh_local_is_the_same():
+    """In place or as a new mesh: the same surface, and all of it is drawn."""
+    a, b = patched(), patched(True); assert len(surface(a)) == len(surface(b)); assert abs(solid(a)[2] - solid(b)[2]) < 1e-5
+    D = np.array([.5377, .6181, .5734]); p, q = (x[np.argsort(x @ D)] for x in (ordered(a), ordered(b))); i = np.searchsorted(q @ D, p @ D); d = np.full(len(p), 9.)
+    for k in range(-60, 60): d = np.minimum(d, np.linalg.norm(p - q[np.clip(i + k, 0, len(q) - 1)], axis=1))
+    far = p[d > 1e-4]; assert len(far) < 1e-3 * len(p) and all(np.linalg.norm(q - x, axis=1).min() < 1 / 150 for x in far), 'all but a few have the same place: two can be equally near'
+    t = drawn(a).astype(float); assert len(t) == a.info['faces'] * 2; v = np.einsum('ij,ij->i', t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() / 6; assert abs(v - solid(a)[2]) < 1e-4
+    c, k, _ = a.wire(MVP, (0, 0, 1, 0), 9000, 9000, a.info['chunks']); assert len(c) and sum(len(a.wire_lines(i, 0)[0]) for i in range(a.info['chunks'])) == a.info['faces'] * 2
+    close(a.normals(), dense_normals(a), 2e-3)
+
+
+def dense_normals(e):
+    cv, _ = e.base_topology(); q, P = cv.reshape(-1, 4), ordered(e).astype(float); fn = np.cross(P[q[:, 2]] - P[q[:, 0]], P[q[:, 3]] - P[q[:, 1]]); N = np.zeros_like(P)
+    for k in range(4): np.add.at(N, q[:, k], fn)
+    return N / np.linalg.norm(N, axis=1, keepdims=True)
+
+
+def test_remesh_local_undo():
+    """Every state comes back exactly, over many remeshes and strokes in between."""
+    e = make(*cube_sphere(48)); e.remesh(150); view(e); r = np.random.default_rng(3); states = [surface(e)]; ids = [e.info['state']]
+    for k in range(6):
+        c = r.uniform(230, 370, 2); stroke(e, ['HOOK', 'DRAW', 'MOVE'][k % 3], (c, c + r.normal(0, 60, 2)), size=35, strength=1); states.append(surface(e)); ids.append(e.info['state']); assert e.remesh(150) == 2; states.append(surface(e)); ids.append(e.info['state'])
+    for turn_ in range(2):
+        for i in range(len(states) - 2, -1, -1): assert e.undo(); e.check(); assert (surface(e) == states[i]).all() and e.info['state'] == ids[i]
+        for i in range(1, len(states)): assert e.redo(); e.check(); assert (surface(e) == states[i]).all() and e.info['state'] == ids[i]
+    for _ in range(5): e.undo()
+    stroke(e, 'INFLATE', size=40, strength=1); assert e.remesh(150) == 2; e.check(); solid(e)
+
+
+def test_remesh_local_then_others():
+    """What needs a tidy mesh gets one, and undo leads back through it."""
+    box = [(280, 280), (320, 280), (320, 320), (280, 320)]
+    def layer(e): e.layer_add('A'); view(e); stroke(e, 'DRAW', size=40, strength=1)
+    for f in (lambda e: e.divide(), lambda e: e.cut(box, 'REMOVE'), lambda e: e.hide_shape(box, False), lambda e: e.group_normals(), layer, lambda e: e.morph_store(),
+              lambda e: e.group_parts(), lambda e: e.boolean(make(*cube_sphere(12)), 'SUBTRACT', 150, turn(0, move=(1, 0, 0), scale=.4)), lambda e: e.remesh(90), lambda e: e.remesh(150, blur=20)):
+        e = patched(); before, state = surface(e), e.info['state']; f(e); view(e)
+        while e.info['levels'] > 1 or e.info['layers']: assert e.undo()
+        while e.info['state'] > state: assert e.undo()
+        assert e.info['state'] == state and (surface(e) == before).all(); e.check(); assert e.undo(); e.check(); assert e.redo() and (surface(e) == before).all()
+        while e.redo(): pass
+        assert e.info['state'] > state
+    e = patched(); e.divide(); assert e.info['faces'] == 4 * len(surface(patched())); e = patched(); e.group_parts(); view(e); stroke(e, 'DRAW', size=30, strength=1); assert e.remesh(150) == 2; e.check(), solid(e)
+
+
+def test_remesh_local_is_stored():
+    e = patched(group=True); view(e); e.mask_shape(HALF); b = np.empty(e.serialized_size(), np.uint8); e.serialize(b); f = E.Engine.deserialize(b, len(b)); assert (surface(f) == surface(e)).all() and (f.mask_base() == e.mask_base()).all()
+    g, h = (np.empty(e.info['faces'], np.int32) for _ in range(2)); assert e.get_face_sets(g) and f.get_face_sets(h) and (g == h).all() and set(g) == {1, 2}
+    p = ordered(e); p[7] += .01; assert e.sync_positions(p, 1e-5) == 1 and (ordered(e) == p).all() and e.sync_face_sets(g, apply=False) == 0
+
+
+def test_remesh_local_leaves_the_grid():
+    """Far beyond the lattice of the first remesh, and through to the other side."""
+    e = make(*cube_sphere(48)); e.remesh(150); view(e, np.diag([.2, .2, -.1, 1])); stroke(e, 'MOVE', ((330, 300), (570, 300)), size=30, strength=1); assert e.remesh(150) == 2; e.check(); assert solid(e)[1][:, 0].max() > 3
+    e.undo(); e.undo(); view(e); stroke(e, 'MOVE', ((110, 300), (590, 300)), size=40, strength=1, n=30); assert e.remesh(150) == 2; e.check(); q, p, v = solid(e); assert len(p) - len(np.unique(np.sort(np.stack([q, np.roll(q, -1, 1)], -1).reshape(-1, 2), 1), axis=0)) + len(q) == 0, 'a tunnel'
+
+
+def wall(res, thick=.4):
+    p, q = cube_sphere(48); e = make(p * np.array([1, 1, thick], np.float32), q); view(e)
+    if res: e.remesh(res)
+    return e
+def euler(e):
+    q = e.base_topology()[0].reshape(-1, 4); k, n = np.unique(np.sort(np.stack([q, np.roll(q, -1, 1)], -1).reshape(-1, 2), 1), axis=0, return_counts=True); assert (n == 2).all(); return e.info['verts'] - len(k) + len(q)
+def dig(e, brush, n, carve=1, at=(300, 300), cancel=False, **k):
+    e.stroke_begin(brush, carve=carve, **{'size': 50, 'strength': 1, 'invert': brush != 'CREASE', **k})
+    for i in range(n): e.stroke_sample(at[0] + 10 * np.sin(i * 2.4), at[1] + 10 * np.cos(i * 2.4))
+    e.stroke_end(cancel); e.check()
+
+
+def test_carve():
+    """A brush that digs opens a clean hole and leaves the far side where it is. One step for undo, also when it was cancelled."""
+    for brush in ('DRAW', 'CLAY', 'BUILDUP', 'INFLATE', 'CREASE', 'LAYER'):
+        e = wall(120, .045 if brush == 'LAYER' else .12 if brush == 'CREASE' else .3); p = surface(e); low = ordered(e)[:, 2].min(); n = e.info['undo']
+        dig(e, brush, 90); dig(e, brush, 90); assert e.carved() == '' and euler(e) == 0, (brush, e.carved(), euler(e)); assert ordered(e)[:, 2].min() > low - .01, brush
+        assert e.info['undo'] <= n + 2; q = surface(e)
+        while e.info['undo'] > n: assert e.undo()
+        e.check(); assert (surface(e) == p).all(), brush
+        while e.redo(): pass
+        e.check(); assert (surface(e) == q).all(), brush
+    e = wall(120, .3); p = surface(e); n = e.info['undo']; dig(e, 'DRAW', 90, cancel=True); assert e.info['undo'] == n and (surface(e) == p).all() and not e.redo()
+    dig(e, 'DRAW', 90, sym_x=1, at=(380, 300)); assert euler(e) == -2, 'one on each side'
+
+
+def test_carve_is_the_same_brush():
+    """While the far side is not reached nothing is different, for brushes that dig. The others do not care at all."""
+    for brush, inv in (('DRAW', 1), ('CLAY', 1), ('BUILDUP', 1), ('INFLATE', 1), ('CREASE', 0), ('LAYER', 1), ('DRAW', 0), ('CLAY', 0), ('SMOOTH', 0), ('FLATTEN', 1), ('PINCH', 1), ('MOVE', 0)):
+        a, b = (wall(120, 1) for _ in range(2)); n = a.info['undo']
+        for e, c in ((a, 0), (b, 1)): dig(e, brush, 12, carve=c, invert=bool(inv))
+        assert (a.positions() == b.positions()).all() and a.info['undo'] == b.info['undo'] == n + 1, brush
+    # Where the brush reaches both sides, only the near one moves.
+    e = wall(120, .2); p = e.positions().copy(); nz = e.normals()[:, 2].copy(); dig(e, 'DRAW', 2); d = np.abs(e.positions() - p).max(1); assert d[nz < -.5].max() == 0 and d[nz > .5].max() > .01
+
+
+def test_carve_without_a_hole():
+    """A mesh that was not remeshed, or has levels, is held back at the far side. With data to carry over, the hole comes at the end."""
+    for e in (wall(0, .15), wall(120, .15)):
+        if e.info['undo'] > 1 or e.info['faces'] > 20000: e.divide()
+        f = e.info['faces']; dig(e, 'DRAW', 90); assert e.carved() == 'HELD' and e.info['faces'] == f; p = e.positions(); r = np.hypot(p[:, 0], p[:, 1]) < .2; assert p[r, 2].min() > -.153 and p[r & (e.normals()[:, 2] > 0), 2].min() < -.1
+    e = wall(120, .15); p = surface(e); n = e.info['undo']; dig(e, 'DRAW', 60, carve=2); assert e.carved() == 'HOLE' and e.carve(True) and e.carved() == '' and euler(e) == 0 and e.info['undo'] == n + 1; assert e.undo() and (surface(e) == p).all() and e.redo() and euler(e) == 0
+
+
 def test_remesh_carries_mask_groups_levels():
     e = fresh(3); shape = [(300, 0), (600, 0), (600, 600), (300, 600)]; e.mask_shape(shape); e.group_new(); e.mask_shape(shape); top = snap(e); a = e.layer_add('A'); e.morph_store(); e.set_level(1); n = e.info['faces']; assert e.remesh(100) == 1
     q, p, v = solid(e); m = e.mask_values(); g = e.groups(); c = p[q].mean(1)[:, 0]; i = e.info; assert i['levels'] == 1 and i['layers'] == 0 and i['morph_level'] < 0
     for x, y in ((m[p[:, 0] > .1], 1), (m[p[:, 0] < -.1], 0), (g[c > .1], 2), (g[c < -.1], 1)): assert (x == y).all()
     view(e); stroke(e, 'INFLATE', strength=1); e.mask('CLEAR'); g = e.groups(); assert e.remesh(100) == 2; c = solid(e)[1][solid(e)[0]].mean(1)[:, 0]; h = e.groups(); assert (h[c > .1] == 2).all() and (h[c < -.1] == 1).all()
-    f = E.Engine.deserialize(*(lambda b: (e.serialize(b), (b, len(b)))[1])(np.empty(e.serialized_size(), np.uint8))); close(snap(f), snap(e)); f.remesh(100); solid(f)
+    f = E.Engine.deserialize(*(lambda b: (e.serialize(b), (b, len(b)))[1])(np.empty(e.serialized_size(), np.uint8))); close(ordered(f), ordered(e)); f.remesh(100); solid(f)
     e.divide(); view(e); stroke(e, 'CLAY'); e.set_level(0); assert e.info['levels'] == 2
     while e.info['levels'] != 4: assert e.undo()
     assert e.info['level'] == 1 and e.info['faces'] == n; e.set_level(3); close(snap(e), top); assert e.info['layers'] == 1

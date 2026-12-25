@@ -238,7 +238,7 @@ struct Cutter {
     for (auto &e : split) {
       int a = (int)(e.first >> 32), b = (int)(uint32_t)e.first;
       if (a >= nv || b >= nv) continue;
-      for (int k = B.vfo[a]; k < B.vfo[a + 1]; k++) {
+      for (int k = B.vfo[a]; k < B.ve(a); k++) {
         int f = B.vf[k], s0 = B.fbeg(f), n = B.fend(f) - s0;
         if (st[f] >= SPLIT) continue;
         for (int i = 0; i < n; i++) {

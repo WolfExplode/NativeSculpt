@@ -157,6 +157,16 @@ Ctrl+Shift works as in ZBrush, so a box or lasso keeps the inside there:
   brings the levels back. Layers, mask, morph target, UVs and materials are kept; the new faces have no UVs.
 - With **X Symmetry**, hiding also uses the mirrored shape. Trimming cuts the half you draw on and mirrors that cut.
 
+**Carve** (in the tool header) is for brushes that dig in: Draw, Clay, Clay Strips, Inflate and Layer when they subtract, and Crease.
+Nothing changes until the brush gets to the far side. That stays where it is instead of being pushed out, and a hole opens there
+while you go on.
+
+- Holes need a sculpt made with DynaMesh: press **Remesh** once, also after opening the file again. On other meshes, and with
+  subdivision levels, layers, a morph target or hidden parts, the brush stops at the far side and tells you why.
+- Only the place around the stroke is remeshed. A hole and its stroke are one step for undo.
+- With UVs, colors or vertex groups, and with Layer, the hole opens when you release the button.
+- Loose crumbs next to a new hole are removed, up to an eighth of the brush radius each way. Larger pieces that you cut out stay.
+
 **Levels:** changes on a low level keep the detail of the higher ones. Levels are the engine's own;
 Blender's Multires modifier is not used.
 
@@ -186,6 +196,10 @@ Blender's Multires modifier is not used.
   whole parts that are inside out are turned around. The result is always one closed, manifold surface per part.
 - At the same resolution only the places sculpted since the last remesh are rebuilt. All other points stay exactly
   where they are. After changing the resolution, or opening the file again, the whole sculpt is rebuilt once.
+- After a stroke the new faces are put into the mesh where the old ones were, so the time follows from the size of the stroke: at
+  18.8M faces 8 to 70 ms, against 1.6 s for the whole sculpt. The mesh is still made anew (about 0.5 s at 11M) with Blur, Polish,
+  Weld Nearby Parts or booleans, with levels, layers, a morph target or hidden parts, when the mesh has UVs, colors or
+  vertex groups, and when more than half of it changed.
 - Subdivision levels, layers and the morph target become part of the new mesh; undo brings them back. Mask, polygroups,
   materials, vertex groups and point colors are carried over, UVs are not. Sculpts with subdivision levels keep only
   mask, polygroups and materials.
@@ -288,6 +302,7 @@ mesh then stops at that level, while the full sculpt is stored in the .blend fil
   `NS_PROFILE` to different folders to run several parts at once, with `-- part=1/3` and so on
 - `sh scripts/blender.sh tests/bench_mode.py -- levels=6`: times entering, undoing and leaving at 41M vertices
 - `sh scripts/blender.sh tests/bench_cut.py`: times hiding and cutting
+- `sh scripts/blender.sh tests/bench_local.py`: times remeshing again after a stroke, with the redraw
 - `sh scripts/blender.sh tests/bench_navigate.py --gpu-backend vulkan -- levels=6`: times turning, moving and zooming the view
 - `sh scripts/blender.sh tests/bench_work.py -- n=82 levels=5`: lists slow frames while sculpting and turning at 41M vertices, and
   how long the regular write to the real mesh takes

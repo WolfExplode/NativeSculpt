@@ -121,6 +121,8 @@ class NSSettings(bpy.types.PropertyGroup):
                                subtype='ANGLE', step=100, precision=0,
                                description='Face Sets by Normals: how far faces may turn away from the direction of their '
                                            'face set. Lower values make more face sets')
+    carve: BoolProperty(name='Carve', description='Brushes that dig in leave the far side alone instead of pushing it out, and open a hole '
+                        'where they get there. Holes need a sculpt made with Remesh (DynaMesh)')
     divide_smooth: BoolProperty(name='Smooth', default=True,
                                 description='Smooth the surface when dividing. Off: divide without changing the shape')
     remesh_res: IntProperty(name='Resolution', default=128, min=8, max=4096, soft_min=16, soft_max=1024,

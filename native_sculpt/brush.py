@@ -17,6 +17,7 @@ ASSET = {'DRAW': 'Draw', 'CLAY': 'Clay', 'SMOOTH': 'Smooth', 'MOVE': 'Grab', 'IN
          'CREASE': 'Crease Sharp', 'MASK': 'Mask', 'MORPH': 'Morph', 'BUILDUP': 'Clay Strips',
          'FLATTEN': 'Flatten/Contrast', 'TRIM': 'Scrape/Fill', 'PINCH': 'Pinch/Magnify', 'HOOK': 'Snake Hook',
          'LAYER': 'Layer', 'FACE_SET': 'Face Set Paint'}
+CARVES = {'DRAW', 'CLAY', 'BUILDUP', 'INFLATE', 'LAYER', 'CREASE'}  # can dig in, so Carve makes a difference
 REVERSED = {'SUBTRACT', 'DEFLATE', 'CONTRAST', 'MAGNIFY', 'DEEPEN', 'PEAKS'}
 
 _x = np.linspace(0, 1, TABLE, dtype=np.float32)  # 0 at the rim, 1 at the centre

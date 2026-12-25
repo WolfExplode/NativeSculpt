@@ -17,6 +17,9 @@
 #pragma once
 #include <array>
 
+struct Level;
+static void enliven(Level &X);
+
 // What a level made by a remesh remembers about it. Never changed once made.
 struct Dyna {
   int res = 0;
@@ -31,7 +34,19 @@ struct Dyna {
   Buf<uint16_t> first;     // and of each cell, from there
   Buf<int> id;             // in that order: the vertices of the level
   Buf<V3> P;               // positions right after the remesh
-  size_t bytes() const { return top.bytes() + S.bytes() + base.bytes() + first.bytes() + id.bytes() + P.bytes(); }
+  // For patch.h, which changes all of this in place. A block then has cnt vertices from start on in id, with room for
+  // some more, and base is no longer used.
+  bool live = false;
+  int nb = 0, idEnd = 0;
+  Buf<int> at, start, cnt, room;  // block -> its place, and where its vertices are
+  Buf<uint32_t> cell;             // vertex -> block * 512 + cell
+  Buf<int> loc, loc2;             // per block, -1 between patches
+  Buf<uint8_t> flag;              // per vertex, 0 between patches
+  Buf<uint8_t> seen;              // per place, 0 between patches
+  size_t bytes() const {
+    return top.bytes() + S.bytes() + base.bytes() + first.bytes() + id.bytes() + P.bytes() + at.bytes() + start.bytes() + cnt.bytes() +
+           room.bytes() + cell.bytes() + loc.bytes() + loc2.bytes() + flag.bytes() + seen.bytes();
+  }
 };
 
 // How the surface runs through a cell, by which of its corners are inside (bit x + 2y + 4z).
@@ -168,7 +183,7 @@ struct Remesher {
     for (size_t i = 0; i < B.e.size(); i++) {
       const Edge &e = B.e[i];
       int net = 0, face = e.f0;
-      for (int k = B.vfo[e.v0]; k < B.vfo[e.v0 + 1]; k++) {
+      for (int k = B.vfo[e.v0]; k < B.ve(e.v0); k++) {
         int f = B.vf[k], b = B.fbeg(f), n = B.fend(f) - b;
         for (int j = 0; j < n; j++) {
           int x = B.fv[b + j], y = B.fv[b + (j + 1) % n];
@@ -655,7 +670,7 @@ struct Remesher {
         return false;
       }, count);
     else eachTri(P, nullptr, tool ? own() : 0, tool ? tris() : own(), count);
-    F.alloc((size_t)nb * 8);
+    F.alloc((size_t)nb * 8, nb + 32768);
     in.alloc(D.top.n);
     std::atomic<bool> whole{true};
     pfor(D.n[0] * D.n[1], 8, [&](int c) {
@@ -767,7 +782,7 @@ struct Remesher {
     Buf<uint8_t> in0;
     winding(old->P.p, F0, in0);
     auto &S = d->S;
-    S.alloc((size_t)nb * 8);
+    S.alloc((size_t)nb * 8, nb + 32768);
     pfor(nb, 64, [&](int b) { uint64_t x = oldInside(at[b]) ? ~0ull : 0; for (int k = 0; k < 8; k++) S[(size_t)b * 8 + k] = x; });
     eachOld([&](int o, size_t p) { std::memcpy(S.p + (size_t)D.top[p] * 8, old->S.p + (size_t)o * 8, 64); });
     pfor(nb, 64, [&](int b) {
@@ -1252,7 +1267,7 @@ struct Remesher {
   float round(int v) const {
     if (v >= B.nv || B.rim(v)) return 0;
     float m = 1;
-    for (int k = B.vfo[v]; k < B.vfo[v + 1]; k++) m = std::min(m, dot(norm(B.faceNormal(B.vf[k]), B.N[v]), B.N[v]));
+    for (int k = B.vfo[v]; k < B.ve(v); k++) m = std::min(m, dot(norm(B.faceNormal(B.vf[k]), B.N[v]), B.N[v]));
     float t = std::clamp((m - 0.85f) / 0.09f, 0.0f, 1.0f);
     return t * t * (3 - 2 * t);
   }
@@ -1461,7 +1476,7 @@ struct Remesher {
 
     // Vertices, numbered by block and cell.
     d->base.alloc(nb + 1);
-    d->first.alloc((size_t)nb * 512);
+    d->first.alloc((size_t)nb * 512, (size_t)nb * 64 + 2097152);
     pfor(nb, 16, [&](int b) {
       const uint8_t *c = cfg.p + (size_t)b * 512;
       uint16_t *f = d->first.p + (size_t)b * 512;
@@ -1499,9 +1514,10 @@ struct Remesher {
     auto t = std::make_unique<Session>();
     t->lv.push_back(std::make_shared<Level>());
     Level &X = *t->lv[0];
+    X.roomy = true;
     X.nf = t->blF = (int)nf;
     X.nc = t->blC = (int)nf * 4;
-    X.fv.alloc(X.nc);
+    X.fv.alloc(X.nc, X.more(X.nc));
     pfor(nb, 16, [&](int b) {
       int *o = X.fv.p + (size_t)nq[b] * 4;
       int by[8];  // this block, and those before it along x + 2y + 4z
@@ -1526,7 +1542,7 @@ struct Remesher {
     finishBase(*t);
 
     // Where the new vertices are. Those in cells that did not change are the old ones.
-    X.P.alloc(nv);
+    X.P.alloc(nv, X.more(nv));
     Buf<Src> src(nv);
     std::vector<uint8_t> want(nb, 1);
     Buf<uint8_t> between;  // vertices on a weld: there is no old surface to lay them onto
@@ -1566,7 +1582,8 @@ struct Remesher {
       std::vector<int> act;
       std::vector<V3> to;
       if (old) { for (int v = 0; v < nv; v++) if (src[v].tri >= -1) act.push_back(v); to.resize(act.size()); }
-      Buf<V3> tmp(old ? 0 : nv);
+      Buf<V3> tmp;
+      if (!old) tmp.alloc(nv, X.more(nv));
       auto pull = [&](int v, float f, bool slide) {
         V3 g{0, 0, 0};
         int n = 0;
@@ -1590,11 +1607,11 @@ struct Remesher {
       auto lay = [&] {
         if (!old) X.allNormals();
         else {
-          if (X.N.empty()) X.N.alloc(nv);
+          if (X.N.empty()) X.N.alloc(nv, X.more(nv));
           pblocks((int64_t)act.size(), 1024, [&](int64_t a, int64_t b) {
             for (int64_t i = a; i < b; i++) {
               V3 n{0, 0, 0};
-              for (int k = X.vfo[act[i]]; k < X.vfo[act[i] + 1]; k++) n += X.faceNormal(X.vf[k]);
+              for (int k = X.vfo[act[i]]; k < X.ve(act[i]); k++) n += X.faceNormal(X.vf[k]);
               X.N[act[i]] = norm(n);
             }
           });
@@ -1625,7 +1642,7 @@ struct Remesher {
     if (kept) return;
     kept = true;
     for (int i = 0; i < d->top.n; i++) if (d->top[i] < 0) d->top[i] = uni[i] ? -2 : -1;
-    d->P.alloc(P.n);
+    d->P.alloc(P.n, P.n / 8 + 65536);
     pcopy(d->P.p, P.p, P.bytes());
   }
   float maskOf(const Src &q) const {
@@ -1677,7 +1694,7 @@ struct Remesher {
             V3 sum{0, 0, 0};
             for (int c = 0; c < 4; c++) {
               int v = X.fv[f * 4 + c];
-              for (int k = X.vfo[v]; k < X.vfo[v + 1]; k++) { V3 n = N[X.vf[k]]; sum += n * std::exp(len2(n - N[f]) * -4.0f); }
+              for (int k = X.vfo[v]; k < X.ve(v); k++) { V3 n = N[X.vf[k]]; sum += n * std::exp(len2(n - N[f]) * -4.0f); }
             }
             M[f] = norm(sum);
           }
@@ -1688,7 +1705,7 @@ struct Remesher {
         step([&](int v) {
           V3 g{0, 0, 0};
           int n = 0;
-          for (int k = X.vfo[v]; k < X.vfo[v + 1]; k++, n++) {
+          for (int k = X.vfo[v]; k < X.ve(v); k++, n++) {
             const int *y = X.fv.p + (size_t)X.vf[k] * 4;
             V3 u = N[X.vf[k]];
             g += u * dot(u, (X.P[y[0]] + X.P[y[1]] + X.P[y[2]] + X.P[y[3]]) * 0.25f - X.P[v]);
@@ -1731,8 +1748,8 @@ struct Remesher {
     auto &src = made.src;
     Level &X = *t->lv[0];
     const int nv = X.nv, nf = X.nf;
-    X.D.alloc(nv);
-    X.M.zalloc(nv);
+    X.D.alloc(nv, X.more(nv));
+    X.M.zalloc(nv, X.more(nv));
     if (B.hasMask()) pblocks(nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) X.M[v] = maskOf(src[v]); });
     X.allNormals();
     X.measureEdge();
@@ -1758,7 +1775,7 @@ struct Remesher {
           if (same) {  // probably an old face
             int o[4];
             for (int k = 0; k < 4; k++) o[k] = -2 - src[q[k]].tri;
-            for (int k = B.vfo[o[0]]; k < B.vfo[o[0] + 1] && !n; k++) {
+            for (int k = B.vfo[o[0]]; k < B.ve(o[0]) && !n; k++) {
               const int *y = B.fv.p + (size_t)B.vf[k] * 4;
               if (std::find(y, y + 4, o[2]) != y + 4 && std::find(y, y + 4, o[1]) != y + 4 && std::find(y, y + 4, o[3]) != y + 4) from[n++] = B.vf[k];
             }
@@ -1766,7 +1783,7 @@ struct Remesher {
           for (int k = 0; k < 4 && !(same && n); k++) {
             int y = src[q[k]].tri;
             if (y >= 0) from[n++] = faceOf(y);
-            else if (y < -1 && B.vfo[-2 - y] < B.vfo[-1 - y]) from[n++] = B.vf[B.vfo[-2 - y]];
+            else if (y < -1 && B.vfo[-2 - y] < B.ve(-2 - y)) from[n++] = B.vf[B.vfo[-2 - y]];
           }
           auto key = [&](int k) { return from[k] < 0 ? (s.grp ? fresh : -1) : s.grp ? (int)g[from[k]] : of[from[k] >> up]; };
           int best = 0, votes = 0;
@@ -1793,12 +1810,13 @@ struct Remesher {
         }
     }
     for (auto i : {std::make_pair(&X.origF, X.nf), std::make_pair(&X.origV, X.nv), std::make_pair(&X.origC, X.nc)}) {
-      i.first->alloc(i.second);
+      i.first->alloc(i.second, X.more(i.second));
       int *q = i.first->p;
       pblocks(i.second, 1 << 18, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) q[v] = (int)v; });
     }
     keep(X.P);
     X.dyn = d;
+    enliven(X);
     t->encodeDirty(0);
     int r = old && !all ? 2 : 1;
     if (home != s.cur) s.setLevel(home);  // where undo returns to
@@ -1846,6 +1864,8 @@ struct Remesher {
   void makeCapBlocks() { d->top.clear(); at.clear(); makeBlocks(nullptr); }
 };
 
+#include "patch.h"
+
 // gap: how far apart parts may be to be welded, in lattice steps.
 // blur, polish: see Remesher::make().
 static int remesh(Session &s, int res, float gap, float blur, bool polish, bool maps, Session *tool = nullptr, const float *m = nullptr, int op = -1) {
@@ -1857,7 +1877,26 @@ static int remesh(Session &s, int res, float gap, float blur, bool polish, bool 
   int home = s.cur;
   s.setLevel(s.nl() - 1);  // all detail
   s.freshen();
+  if (!tool && !(gap > 0) && !(blur > 0) && !polish && !maps) {
+    int r = patch(s, std::clamp(res, 8, 4096), T);
+    if (r >= 0) return r;
+  }
+  pack(s);
   Remesher r(s, T);
   try { return r.make(std::clamp(res, 8, 4096), gap, blur > 0 ? std::min(blur, 100.0f) : 0.0f, polish, maps, home, tool, m, (Remesher::Op)op); }
   catch (...) { if (s.cur != home) s.setLevel(home); throw; }
+}
+
+bool Session::canCarve() const { return nl() == 1 && lv[0]->dyn && lv[0]->dyn->res > 0 && !mt && !hide && ls.layers.empty(); }
+// Only what changed, or nothing at all.
+static bool carvePatch(Session &s) {
+  static const CellTable T;
+  if (!s.canCarve() || s.active) return false;
+  const float blur = s.lv[0]->dyn->blur;
+  const bool polish = s.lv[0]->dyn->polish;
+  s.freshen();
+  if (patch(s, s.lv[0]->dyn->res, T, &s.came) != 2) return false;
+  s.lv[0]->dyn->blur = blur;  // or the next remesh would smooth all of the sculpt
+  s.lv[0]->dyn->polish = polish;
+  return true;
 }

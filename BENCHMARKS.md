@@ -376,6 +376,36 @@ faces before   after     full remesh          again after a stroke
 After a stroke only chunks and columns of the lattice near it are looked at. What is left goes mostly into making the
 new mesh as a whole: its faces, numbers and neighbors.
 
+### In place (2026-12-24)
+
+After a stroke the new faces now go where the old ones were, and the rest of the mesh is not touched, also on the graphics
+card. `sh scripts/blender.sh tests/bench_local.py`, OpenGL, vsync off, medians of 7 strokes; the redraw is the first one after it.
+
+```
+                      stroke of 10 px      30 px           75 px        whole sculpt
+faces                 remesh  redraw   remesh  redraw   remesh  redraw   remesh  redraw
+1.2M                    2 ms    2 ms     4 ms    2 ms     8 ms    3 ms    110 ms   17 ms
+4.7M                    3 ms    6 ms     8 ms    7 ms    21 ms    8 ms    405 ms   60 ms
+18.8M                   8 ms    7 ms    17 ms    8 ms    69 ms   11 ms   1603 ms  237 ms
+```
+
+A redraw without changes takes 1.4, 5.1 and 5.5 ms. The same pixel size covers more faces on a denser sculpt. Undo and redo take
+0.3 to 3.5 ms at up to 11M, engine only. The write to Blender while idle is still one of the whole mesh.
+
+### Carve (2026-12-25)
+
+Engine only, 4.6M faces, a wall dug through and the hole then widened, 400 samples 4 ms apart. The remesh runs when the brush comes
+through and takes at most about a third of the time after that.
+
+```
+brush radius   per sample, off   on     longest pause   samples over 16 ms
+15 px              0.3 ms      0.9 ms        31 ms             7
+40 px              0.9 ms      1.2 ms        82 ms             5
+90 px              1.8 ms      2.0 ms       239 ms             3
+```
+
+Before the far side is reached, a sample at 17M faces takes 0.25 instead of 0.17 ms (30 px) and 1.2 instead of 0.6 ms (75 px).
+
 ## Stutters (2026-12-24)
 
 OpenGL, vsync off. The worst one was the regular write into the real mesh, which now goes straight to Blender's memory and waits

@@ -992,6 +992,41 @@ def pixels(name):
     w, h = i.size; bpy.data.images.remove(i); return a.reshape(h, w, 4)[..., :3]
 
 
+def test_remesh_in_place_is_drawn():
+    """After a remesh of only a part the view shows the same as with new buffers, also after undo and redo."""
+    o = fresh(24, 1); e = cur().eng; assert e.remesh(220) == 1; front_view(); redraw(4); w, h = sculpt_view(e, o)
+    def same(name):
+        redraw(3); shot(name); a = pixels(name); mod('engine').lib().ns_gl_free(); cur().renderer.levels.clear(); redraw(3); shot(name); b = pixels(name); d = np.abs(a - b).max(-1); assert (d > .02).mean() < 2e-5, (name, (d > .02).sum(), d.max())
+        return b
+    first = same('local_0'); start = e.info['undo']
+    for k, (brush, size) in enumerate((('DRAW', 60), ('HOOK', 40), ('CLAY', 90), ('MOVE', 120))):
+        e.stroke_begin(brush, size=size, strength=1, invert=k == 0)
+        for i in range(16): e.stroke_sample(w / 2 - 120 + 70 * k + 6 * i, h / 2 - 60 + 5 * i)
+        e.stroke_end(); redraw(); assert e.remesh(220) == 2; e.check(); last = same(f'local_{k + 1}')
+    assert np.abs(first - last).max() > .1
+    while e.info['undo'] > start: assert e.undo()
+    assert np.abs(same('local_undo') - first).max() < .02
+    while e.redo(): pass
+    assert np.abs(same('local_redo') - last).max() < .02; cur().touched('x'); cur().flush(); valid(mesh(o)); assert closed(mesh(o)); yield
+
+
+def test_carve():
+    """The checkbox, with real strokes: a hole on a DynaMesh, drawn right, one undo step, and stored. Otherwise the stroke stops."""
+    def slab():
+        o = cube_sphere(24); p = coords(o); mesh(o).vertices.foreach_set('co', (p * [1, .15, 1]).ravel().astype(np.float32)); return o
+    def dig(ui, n=30): x, y = center(); yield from ui.drag([(x + 25 * np.sin(i * 2.4), y + 25 * np.cos(i * 2.4)) for i in range(n)], alt=True)
+    def euler(me): return len(me.vertices) - len(me.edges) + len(me.polygons)
+    o = fresh(24, 0, slab); ui = UI(); front_view(); yield; st().carve = True; st().size = 80; yield
+    p = pos().copy(); yield from dig(ui); assert len(pos()) == len(p) and pos()[:, 1].max() < .152, 'held back'; op('undo'); assert np.abs(pos() - p).max() < 1e-6 and st().carve, 'the setting stays'
+    st().remesh_res = 150; op('remesh'); n = cur().eng.info['undo']; yield from dig(ui); i = cur().eng.info; assert i['undo'] == n + 1, (i['undo'], n); redraw(3); shot('carve'); a = pixels('carve'); mod('engine').lib().ns_gl_free(); cur().renderer.levels.clear(); redraw(3); b = pixels('carve_new'); assert (np.abs(a - b).max(-1) > .02).mean() < 2e-5
+    cur().touched('x'); cur().flush(); valid(mesh(o)); assert closed(mesh(o)) and euler(mesh(o)) == 0; op('undo'); cur().flush(); assert euler(mesh(o)) == 2; op('redo'); S().end(); assert euler(mesh(o)) == 0
+    # Colors are carried over: the hole comes when the button is released.
+    def colored(): o = slab(); me = mesh(o); c = me.color_attributes.new('Col', 'FLOAT_COLOR', 'POINT'); k = np.ones((len(me.vertices), 4), np.float32); k[:, 0] = coords(o)[:, 0] > 0; c.data.foreach_set('color', k.ravel()); return o
+    o = fresh(24, 0, colored); front_view(); st().carve = True; st().size = 80; st().remesh_res = 100; op('remesh'); yield; n = cur().eng.info['undo']; yield from dig(ui); assert cur().eng.info['undo'] == n + 1; S().end(); me = mesh(o); valid(me); assert euler(me) == 0
+    k = np.empty(len(me.vertices) * 4, np.float32); me.color_attributes['Col'].data.foreach_get('color', k); x = coords(o)[:, 0]; assert ((k[::4] > .5) == (x > 0))[np.abs(x) > .1].all()
+    fresh(24, 0, slab); st().carve = False; yield
+
+
 def test_remesh():
     o = fresh(12, 2); ui = UI(); st().remesh_res = 90; st().remesh_drag = False; me = mesh(o); e = cur().eng
     front_view(6); redraw(); miss = [(12, 12), (30, 30), (60, 50)]

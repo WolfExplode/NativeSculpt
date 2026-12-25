@@ -3,6 +3,7 @@
 #include "mesh.h"
 #include "shape.h"
 #include "gl.h"
+#include <chrono>
 #include <cstdio>
 #include <deque>
 #include <map>
@@ -98,11 +99,46 @@ struct Stack {
   std::shared_ptr<Groups> grp;  // empty when there are no polygroups
   int id = 1;  // tells the add-on which base mesh belongs to these levels
 };
+// What a patch replaced, or what replaced that: the two are swapped by undo and redo. See patch.h.
+struct Patch {
+  struct Ch {
+    int c = 0, r0 = 0, room = 0, deadF = 0, deadV = 0, ntri = 0;
+    Buf<int> fv, vfo, vf;
+    Buf<uint8_t> vn, vk;
+    Buf<V3> P, was;
+    Buf<uint32_t> cell;
+    Buf<float> M;     // empty: no mask
+    Buf<uint16_t> G;  // empty: no polygroups
+    std::vector<int> foreign, owners;
+    std::vector<std::pair<int, int>> outer;
+  };
+  struct Bl {
+    int b = 0, start = 0, cnt = 0, room = 0;
+    bool whole = false;  // not only S
+    uint64_t S[8];
+    Buf<uint16_t> first;
+    std::vector<int> id;
+  };
+  struct Top { int p[3], to; };  // place of a block, counted from the origin
+  std::vector<Ch> ch;
+  std::vector<Bl> bl;
+  std::vector<Top> top;
+  int id = 0;  // of the stack
+  size_t bytes() const {
+    size_t s = bl.size() * sizeof(Bl) + top.size() * sizeof(Top);
+    for (auto &k : ch) s += k.fv.bytes() + k.vfo.bytes() + k.vf.bytes() + k.vn.bytes() + k.vk.bytes() + k.P.bytes() + k.was.bytes() + k.cell.bytes() + k.M.bytes() + k.G.bytes();
+    for (auto &k : bl) s += k.first.bytes() + k.id.size() * 4;
+    return s;
+  }
+};
+struct Session;
+static void swapPatch(Session &s, Patch &p);
+static void fitPlaces(Session &s);
 struct Undo {
   // FIT: positions of a coarse level that changed without changing the level above it.
   // SWITCH: surface and morph target traded places; doing it again reverts it.
   // STACK: `stack` holds the other set of levels. Records on the far side of one use its numbering.
-  enum Kind { STROKE, LAYERS, LEVEL, FIT, STACK, SWITCH, HIDE, GROUPS, PAINT } kind = STROKE;
+  enum Kind { STROKE, LAYERS, LEVEL, FIT, STACK, SWITCH, HIDE, GROUPS, PAINT, PATCH } kind = STROKE;
   int level = 0;
   std::vector<UChunk> uc;
   std::vector<int> redraw;
@@ -124,6 +160,7 @@ struct Undo {
   std::shared_ptr<Stack> stack;
   std::shared_ptr<Hide> hide;  // HIDE: the other state
   std::shared_ptr<Groups> grp;  // GROUPS: the other state
+  std::unique_ptr<Patch> patch;
   size_t bytes() const {
     size_t s = 0;
     for (auto &u : uc) s += u.P.bytes() + u.M.bytes() + u.L.bytes() + u.G.bytes();
@@ -132,6 +169,7 @@ struct Undo {
     if (mt) s += mt->P.bytes();
     if (hide) s += hide->F.bytes();
     if (grp) s += grp->F.bytes();
+    if (patch) s += patch->bytes();
     return s + fit.bytes();
   }
 };
@@ -145,6 +183,7 @@ struct BrushParams {
   float strength;  // 0..1
   float spacing;   // fraction of the diameter
   float pressureSize, pressureStrength;  // 0..1 influence
+  int carve;       // digging goes through: 1 with holes during the stroke, 2 with holes left to ns_carve()
 };
 
 struct M4 {
@@ -174,6 +213,9 @@ struct Dab {
   V3 aux;  // clay plane point / move delta
 };
 
+struct Session;
+static bool carvePatch(Session &s);  // see the end of remesh()
+
 struct Session : Stack {
   int nextUid = 1, nextStack = 2;
   std::deque<Undo> undo, redo;
@@ -181,6 +223,8 @@ struct Session : Stack {
   int64_t serial = 0, floor = 0;  // last id given out; state before the oldest step still known
   int64_t state() const { return undo.empty() ? floor : undo.back().id; }
   uint64_t version = 1;  // bumped on each change
+  std::unique_ptr<Session> shadow;  // a packed copy, only while it is stored
+  uint64_t shadowOf = 0;
 
   // stroke state
   bool active = false;
@@ -211,6 +255,17 @@ struct Session : Stack {
   std::shared_ptr<Groups> paintOld;  // what grp was, when paintNew
   bool paintNew = false;
   std::vector<uint8_t> dabHit;    // per chunk, all 0 between dabs
+  // carving, see through()
+  struct Dug { int v; V3 was; };
+  std::vector<std::vector<Dug>> dug;  // per chunk of the dab: what moved
+  std::vector<std::vector<int>> far;  // and what lies in the brush but faces away
+  std::vector<Buf<V3>> faced;         // per slot: the normals when the stroke got there. What it turns over itself is not the far side
+  std::vector<Buf<uint8_t>> gone;     // per slot, once some are: points that came out and stay there until the hole is made
+  std::vector<V3> came;               // where these are, at the end of a piece
+  float reach = 0;                    // radius of the last dab
+  bool carves = false, crossed = false, stuck = false;  // stuck: some of it was held back
+  int pieces = 0;                     // steps this stroke has made already
+  double cutCost = 0, cutAt = 0;      // seconds
 
   Level &L() { return *lv[cur]; }
   int nl() const { return (int)lv.size(); }
@@ -325,8 +380,8 @@ struct Session : Stack {
       int fc = 0;
       for (int v = (int)a; v < b; v++) {
         if (!mv[v]) continue;
-        if (A.vfo[v] == A.vfo[v + 1]) { am[A.chunkOf(v)] = 1; bm[B.chunkOf(B.cV[v])] = 1; }  // loose
-        for (int k = A.vfo[v]; k < A.vfo[v + 1]; k++) {
+        if (A.vfo[v] == A.ve(v)) { am[A.chunkOf(v)] = 1; bm[B.chunkOf(B.cV[v])] = 1; }  // loose
+        for (int k = A.vfo[v]; k < A.ve(v); k++) {
           int f = A.vf[k];
           am[fc = faceChunk(A, f, fc)] = 1;
           for (int c = A.fbeg(f); c < A.fend(f); c++) turned[A.fv[c]] = 1;
@@ -337,7 +392,7 @@ struct Session : Stack {
       for (int v = A.ch[c].v0; v < A.ch[c].v1; v++) {
         if (!turned[v]) continue;
         am[c] = 1;
-        for (int k = A.vfo[v]; k < A.vfo[v + 1]; k++) face[A.vf[k]] = 1;
+        for (int k = A.vfo[v]; k < A.ve(v); k++) face[A.vf[k]] = 1;
       }
     });
     pfor((int)A.ch.size(), 1, [&](int c) { if (am[c]) A.chunkNormals(c); });
@@ -796,7 +851,7 @@ struct Session : Stack {
         if (!k.M.empty()) std::swap_ranges(k.M.p, k.M.p + k.M.n, B.M.p + c.v0);
         if (k.hasL) std::swap(k.L, u.ld->lv[cur][k.c]);
         else if (!k.P.empty()) B.dirtyD[k.c] = 1;
-        if (!k.P.empty()) B.moved[k.c] = 1;
+        if (!k.P.empty()) B.moved[k.c] = B.since[k.c] = 1;
       });
       for (int c : u.redraw) if (pos) B.draw[c] = 1; else if (!B.draw[c]) B.draw[c] = 2;
       if (pos) {
@@ -823,6 +878,8 @@ struct Session : Stack {
       pfor((int)u.uc.size(), 1, [&](int i) { UChunk &k = u.uc[i]; std::swap_ranges(k.G.p, k.G.p + k.G.n, grp->F.p + k.g0); });
       if (gv.src == grp && gv.lv == lv[cur] && u.level == cur && grp->level == cur) for (auto &k : u.uc) gv.repaint(k.c);
       else gv.lv = nullptr;
+    } else if (u.kind == Undo::PATCH) {
+      swapPatch(*this, *u.patch);
     } else if (u.kind == Undo::STACK) {
       std::swap(static_cast<Stack &>(*this), *u.stack);
     } else if (u.kind == Undo::LAYERS) {
@@ -844,6 +901,7 @@ struct Session : Stack {
       }
       else takeTopLevel(u);
     }
+    fitPlaces(*this);
   }
   bool doUndo() {
     if (undo.empty() || active) return false;
@@ -898,7 +956,7 @@ struct Session : Stack {
         }
       }
     });
-    for (size_t c = 0; c < hit.size(); c++) if (hit[c]) B.moved[c] = 1;
+    for (size_t c = 0; c < hit.size(); c++) if (hit[c]) B.moved[c] = B.since[c] = 1;
     B.surfaceChanged(hit, false);
     changedAt(cur);
   }
@@ -1297,6 +1355,7 @@ struct Session : Stack {
     std::vector<int> cs = chunksIn(d, nd);
     if (cs.empty()) return;
     int type = bp.type;
+    reach = r;
     if (type == B_FACE_SET) { prepareTouch(cs); paintDab(cs, d, nd); return; }
     if (type != B_INFLATE && type != B_SMOOTH && type != B_MASK && type != B_MORPH) {
       V3 ac, an;
@@ -1320,17 +1379,30 @@ struct Session : Stack {
       for (int q = 1; q < nd; q++) { tx[q] = flip(tx[0], fl[q]); ty[q] = flip(ty[0], fl[q]); }
     }
     if (type == B_LAYER && layW.size() < rec.uc.size()) layW.resize(rec.uc.size());
+    if (carves) {
+      if (faced.size() < rec.uc.size()) faced.resize(rec.uc.size());
+      if (dug.size() < cs.size()) { dug.resize(cs.size()); far.resize(cs.size()); }
+      for (size_t i = 0; i < cs.size(); i++) { dug[i].clear(); far[i].clear(); }
+    }
+    const bool met = crossed || pieces > 0;  // until then nothing is different on the near side
     const Buf<V3> *morph = type == B_MORPH ? &mt->P : nullptr;
     float snap2 = B.edgeLen * B.edgeLen * 1e-8f;  // close enough: restore the stored point exactly
     pfor((int)cs.size(), 1, [&](int i) {
       int ci = cs[i];
       Chunk &k = B.ch[ci];
       bool saved = false;
-      const uint8_t *hd = hiddenIn(ci);
+      const V3 *side = nullptr;
+      if (carves) {
+        auto &o = faced[slot[ci]];
+        if (o.empty()) { o.alloc(k.v1 - k.v0); std::memcpy(o.p, B.N.p + k.v0, o.bytes()); }
+        side = o.p;
+      }
+      const uint8_t *hd = hiddenIn(ci), *out = carves && slot[ci] < (int)gone.size() && !gone[slot[ci]].empty() ? gone[slot[ci]].p : nullptr;
       for (int v = k.v0; v < k.v1; v++) {
-        if (hd && hd[v]) continue;
+        if ((hd && hd[v]) || (out && out[v - k.v0])) continue;
         V3 p = B.P[v], sum{0, 0, 0}, first{0, 0, 0};
         float wt = 0, wm = 0;
+        bool away = false;
         for (int q = 0; q < nd; q++) {
           V3 e = p - d[q].c;
           float l2 = len2(e);
@@ -1340,6 +1412,14 @@ struct Session : Stack {
           if (w1 <= 0) continue;
           V3 o{0, 0, 0};
           V3 dn = d[q].n;
+          if (carves) {  // the far side stays: front and back only differ where they come close
+            float up = dot(side[v - k.v0], dn);
+            if (met) up = std::min(up, dot(B.N[v], dn));  // or it would crumple more and more
+            if (up < 0) {
+              w1 *= 1 + 4 * up;
+              if (w1 <= 0) { away = true; continue; }
+            }
+          }
           switch (type) {
             case B_DRAW: o = dn * (sgn * amp * w1); break;
             case B_INFLATE: o = B.N[v] * (sgn * amp * w1); break;
@@ -1376,6 +1456,7 @@ struct Session : Stack {
           wt += w1;
           wm = std::max(wm, w1);
         }
+        if (away) far[i].push_back(v);
         if (wt <= 0) continue;
         V3 to{0, 0, 0};
         if (type == B_MORPH) {
@@ -1395,6 +1476,7 @@ struct Session : Stack {
           continue;
         }
         if (type == B_MORPH) { B.P[v] = to; continue; }
+        if (carves) dug[i].push_back({v, p});
         if (type == B_LAYER) {  // never higher than one layer per stroke, however often it is crossed
           auto &b = layW[slot[ci]];
           if (b.empty()) b.zalloc(k.v1 - k.v0);
@@ -1407,7 +1489,113 @@ struct Session : Stack {
         B.P[v] = p + (first + sum) * ((wm / wt) * (1 - B.M[v]));
       }
     });
+    if (carves) through(cs, d, nd);
     markDraw(cs);
+  }
+
+  // Can a hole be opened? Only a mesh made by remesh() can be changed in places, and others should not be replaced.
+  bool canCarve() const;
+  // After a dab: did what it moved come out on the far side? The hole is made by a remesh, since what was pushed
+  // through is inside out and so not part of the volume. When that is not possible, the surface stays where it was.
+  void through(const std::vector<int> &cs, const Dab *d, int nd) {
+    Level &B = L();
+    const int n = (int)cs.size();
+    size_t behind = 0;
+    for (int i = 0; i < n; i++) behind += far[i].size();
+    if (!behind) return;
+    const bool hold = !canCarve();
+    std::vector<int> pts, begin;
+    std::vector<float> top(n), low(n);
+    if (!hold && gone.size() < rec.uc.size()) gone.resize(rec.uc.size());
+    for (int q = 0; q < nd; q++) {
+      const V3 c = d[q].c, dn = d[q].n;
+      const float r = d[q].r, r2 = r * r, e = B.edgeLen;
+      pfor(n, 1, [&](int i) {
+        top[i] = -1e30f; low[i] = 1e30f;
+        for (int v : far[i]) if (len2(B.P[v] - c) < r2 && dot(B.N[v], dn) < -0.25f) top[i] = std::max(top[i], dot(B.P[v] - c, dn));
+        for (Dug &g : dug[i]) if (len2(g.was - c) < r2) low[i] = std::min(low[i], dot(B.P[g.v] - c, dn));
+      });
+      float hi = *std::max_element(top.begin(), top.end()), lo = *std::min_element(low.begin(), low.end());
+      if (lo > hi + 4 * e) continue;  // a thick wall. The back may rise between its points
+      // The far points in a grid across the direction of the brush.
+      V3 x = norm(std::fabs(dn.x) < 0.8f ? cross(dn, {1, 0, 0}) : cross(dn, {0, 1, 0})), y = cross(dn, x);
+      const float cell = std::max(e * 1.5f, r / 256), ic = 1 / cell;
+      const int m = (int)(2 * r * ic) + 1;
+      auto at = [&](float u) { return std::clamp((int)((u + r) * ic), 0, m - 1); };
+      auto place = [&](V3 p) { return at(dot(p, y)) * m + at(dot(p, x)); };
+      begin.assign((size_t)m * m + 1, 0);
+      auto each = [&](auto &&f) {
+        for (int i = 0; i < n; i++) if (top[i] > -1e29f)
+          for (int v : far[i]) { V3 p = B.P[v] - c; if (len2(p) < r2 && dot(B.N[v], dn) < -0.25f) f(v, place(p)); }
+      };
+      each([&](int, int k) { begin[k + 1]++; });
+      for (size_t k = 1; k < begin.size(); k++) begin[k] += begin[k - 1];
+      pts.resize(begin.back());
+      std::vector<int> fill(begin.begin(), begin.end() - 1);
+      each([&](int v, int k) { pts[fill[k]++] = v; });
+      // First whether they meet at all. Then the skin around that place goes too: what is thinner than a face or two would
+      // only be left in shreds.
+      std::atomic<bool> any{false};
+      for (int pass = !hold && crossed; pass < (hold ? 1 : 2); pass++) {
+      const float skin = pass ? 1.5f * e : 0;
+      if (pass && !any && !crossed) break;
+      pfor(n, 1, [&](int i) {
+        if (!pass && !hold && any) return;
+        for (Dug &g : dug[i]) {
+          V3 a = g.was - c, b = B.P[g.v] - c;
+          if (len2(a) >= r2) continue;
+          float h0 = dot(a, dn), h1 = dot(b, dn), best = cell * cell, back = 0;
+          if (h1 >= h0 || h1 > hi + 4 * e || (!gone.empty() && !gone[slot[cs[i]]].empty() && gone[slot[cs[i]]][g.v - B.ch[cs[i]].v0])) continue;
+          int px = at(dot(b, x)), py = at(dot(b, y));
+          bool found = false, rim0 = false;
+          for (int j = std::max(0, py - 1); j <= std::min(m - 1, py + 1); j++)
+            for (int l = std::max(0, px - 1); l <= std::min(m - 1, px + 1); l++)
+              for (int k = begin[(size_t)j * m + l]; k < begin[(size_t)j * m + l + 1]; k++) {
+                V3 t = b - (B.P[pts[k]] - c), side = t - dn * dot(t, dn);
+                float s2 = len2(side);
+                if (s2 >= best) continue;
+                V3 nn = B.N[pts[k]];
+                bool turn = dot(nn, faced[slot[cs[i]]][g.v - B.ch[cs[i]].v0]) >= 0;  // the same surface, where it turns away, or the rim of the hole
+                if (turn && !pass) continue;
+                float h = dot(B.P[pts[k]] - c, dn) - dot(side, nn) / dot(nn, dn);  // its plane, below or above this point
+                if (h0 < h) continue;  // was behind it already: another part of the sculpt, in front of this one
+                best = s2; back = h; found = true; rim0 = turn;
+              }
+          if (!found || h1 >= back + skin) continue;
+          if (!pass) any = true;
+          if (hold) B.P[g.v] = g.was;
+          if (!pass) continue;
+          if (rim0) { if (h1 < back) B.P[g.v] = g.was; continue; }  // no burr on the far side
+          // One step out is enough for the remesh to see it. What goes on moving would only crumple.
+          B.P[g.v] = B.P[g.v] + dn * (back - e - h1);
+          auto &o = gone[slot[cs[i]]];
+          const Chunk &k = B.ch[cs[i]];
+          if (o.empty()) o.zalloc(k.v1 - k.v0);
+          o[g.v - k.v0] = 1;
+        }
+      });
+      }
+      if (any) { if (hold) stuck = true; else crossed = true; }
+    }
+  }
+  static double seconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+  // Opens the hole and goes on with the stroke. All of it stays one step for undo.
+  void openHole(bool go) {
+    const double t = seconds();
+    const bool have = haveLast, held = stuck;
+    const int count = dabs;
+    const BrushParams b = bp;
+    if (active) endPiece(false);
+    if (carvePatch(*this)) {
+      if (pieces) undo.back().chain = true;
+      pieces++;
+      crossed = false;
+    }
+    const bool failed = crossed;
+    if (go) { const float x = lastX, y = lastY, p = lastP, c = carry; startPiece(b); haveLast = have; dabs = count; lastX = x; lastY = y; lastP = p; carry = c; }
+    stuck = held;
+    cutAt = seconds();
+    cutCost = failed ? 1e9 : cutAt - t;  // not again before the end of the stroke
   }
 
   float alphaAt(float u, float v) const {  // both -1..1
@@ -1555,10 +1743,19 @@ struct Session : Stack {
   // ---------------------------------------------------------------- strokes
   bool strokeBegin(const BrushParams &b) {
     if (active) strokeEnd(false);
+    pieces = 0;
+    crossed = stuck = false;
+    cutCost = cutAt = 0;
+    if (b.carve) freshen();  // it goes by the normals from the first dab on
+    return startPiece(b);
+  }
+  bool startPiece(const BrushParams &b) {
     bp = b;
     bp.type = std::clamp(bp.type, 0, (int)B_COUNT - 1);
     if (bp.type == B_MORPH && !morphHere()) throw std::runtime_error("no morph target on this level");
     bp.size = std::max(1.0f, bp.size);
+    const bool raises = bp.type == B_DRAW || bp.type == B_CLAY || bp.type == B_BUILDUP || bp.type == B_INFLATE || bp.type == B_LAYER;
+    carves = bp.carve && (raises ? bp.invert : bp.type == B_CREASE && !bp.invert);
     active = true;
     haveLast = false;
     carry = 0;
@@ -1570,6 +1767,8 @@ struct Session : Stack {
     grab = Hit();
     grabChunks.clear();
     layW.clear();
+    gone.clear();
+    faced.clear();
     paintId = 0;
     return true;
   }
@@ -1584,7 +1783,10 @@ struct Session : Stack {
     if (!rayAt(x, y, o, d)) return false;
     Hit hit = raycast(o, d);
     if (!hit.ok) return false;
-    if (dot(hit.n, d) > 0) hit.n = hit.n * -1.0f;
+    if (dot(hit.n, d) > 0) {
+      if (crossed) return false;  // the far side from within: the hole is there, only not made yet
+      hit.n = hit.n * -1.0f;
+    }
     float sz = bp.size * (1 - bp.pressureSize * (1 - pr));
     float r = radiusAt(hit.p, std::max(1.0f, sz));
     float s = bp.strength * (1 - bp.pressureStrength * (1 - pr));
@@ -1594,6 +1796,8 @@ struct Session : Stack {
     if (bp.type == B_FACE_SET && !paintId) paintBegin(hit.face);
     applyDab(hit.p, hit.n, r, s);
     dabs++;
+    // At most a third of the time goes into holes. The layer brush has to know its points until the end.
+    if (crossed && bp.carve == 1 && bp.type != B_LAYER && seconds() - cutAt >= 2 * cutCost) openHole(true);
     return true;
   }
   // Returns number of dabs applied by this sample.
@@ -1660,7 +1864,21 @@ struct Session : Stack {
   }
   int strokeEnd(bool cancel) {
     if (!active) return 0;
+    int n = endPiece(cancel);
+    if (cancel) {
+      crossed = stuck = false;
+      if (pieces) { doUndo(); redo.clear(); }
+    } else if (crossed && bp.carve == 1 && canCarve()) openHole(false);
+    n += pieces;
+    carves = false;
+    return cancel ? 0 : n;
+  }
+  int endPiece(bool cancel) {
+    if (!active) return 0;
     active = false;
+    came.clear();
+    for (size_t i = 0; i < gone.size(); i++)
+      for (size_t j = 0; j < gone[i].n; j++) if (gone[i][j]) came.push_back(L().P[L().ch[rec.uc[i].c].v0 + j]);
     if (bp.type == B_FACE_SET) return paintEnd(cancel);
     Level &B = L();
     Layer *y = bp.type == B_MASK ? nullptr : recording();
@@ -1685,6 +1903,7 @@ struct Session : Stack {
       B.surfaceChanged(hit, false);
     }
     int n = (int)rec.uc.size();
+    if (carves) rec.chain = pieces++ > 0;
     push(std::move(rec));
     rec = Undo();
     return n;
@@ -1716,7 +1935,7 @@ struct Session : Stack {
         });
       } else
         for (auto &u : rec.uc) B.dirtyD[u.c] = 1;
-      for (auto &u : rec.uc) B.moved[u.c] = 1;
+      for (auto &u : rec.uc) B.moved[u.c] = B.since[u.c] = 1;
       changedAt(cur);
   }
 
@@ -1789,7 +2008,7 @@ struct Session : Stack {
       const uint8_t *hd = hiddenIn(c);
       Box b = box[c];
       for (int v = B.ch[c].v0; v < B.ch[c].v1; v++) {
-        if (B.M[v] >= 0.5f || (hd && hd[v])) continue;
+        if (B.M[v] >= 0.5f || (hd && hd[v]) || B.gone(v)) continue;
         V3 p = B.P[v];
         b.lo = {std::min(b.lo.x, p.x), std::min(b.lo.y, p.y), std::min(b.lo.z, p.z)};
         b.hi = {std::max(b.hi.x, p.x), std::max(b.hi.y, p.y), std::max(b.hi.z, p.z)};
@@ -1840,7 +2059,7 @@ struct Session : Stack {
         float far = std::hypot(ax + dx * t, ay + dy * t);
         if (far > px) continue;
         int other = -1;
-        for (int k = B.vfo[a]; k < B.vfo[a + 1] && other < 0; k++) {
+        for (int k = B.vfo[a]; k < B.ve(a) && other < 0; k++) {
           int e = B.vf[k];
           if (e == f || (H && H->F[e])) continue;
           for (int j = B.fbeg(e); j < B.fend(e); j++) if (B.fv[j] == b) other = e;
@@ -1891,7 +2110,7 @@ struct Session : Stack {
       V3 *q = mt->P.p + k.v0, *p = B.P.p + k.v0;
       if (k.v0 == k.v1 || !std::memcmp(q, p, (size_t)(k.v1 - k.v0) * sizeof(V3))) return;
       std::swap_ranges(p, p + (k.v1 - k.v0), q);
-      hit[c] = B.dirtyD[c] = B.moved[c] = 1;
+      hit[c] = B.dirtyD[c] = B.moved[c] = B.since[c] = 1;
     });
     B.surfaceChanged(hit, false);
     changedAt(cur);
@@ -1918,7 +2137,7 @@ struct Session : Stack {
           Chunk &k = B.ch[u.uc[i].c];
           const V3 *q = mt->P.p + k.v0, *o = u.uc[i].P.p;
           for (int j = 0; j < k.v1 - k.v0; j++) B.P[k.v0 + j] = t == 1 ? q[j] : o[j] + (q[j] - o[j]) * t;
-          hit[u.uc[i].c] = B.dirtyD[u.uc[i].c] = B.moved[u.uc[i].c] = 1;
+          hit[u.uc[i].c] = B.dirtyD[u.uc[i].c] = B.moved[u.uc[i].c] = B.since[u.uc[i].c] = 1;
         });
         B.surfaceChanged(hit, false);
         changedAt(cur);
@@ -1992,7 +2211,7 @@ struct Session : Stack {
         diffP.push_back(B.P[v]);
         // Unmoved points on the rim are shared, which closes the shell there.
         bool rim = B.rim(v);
-        for (int k = B.vfo[v]; k < B.vfo[v + 1]; k++) rim |= !sel[B.vf[k]];
+        for (int k = B.vfo[v]; k < B.ve(v); k++) rim |= !sel[B.vf[k]];
         if (rim && !mv[v]) { bot[v] = top[v]; continue; }
         bot[v] = (int)diffP.size();
         diffP.push_back(mt->P[v]);
@@ -2100,8 +2319,8 @@ struct Session : Stack {
       Chunk &k = B.ch[c];
       int q = 0;
       for (int v = k.v0; v < k.v1; v++) {
-        uint8_t all = B.vfo[v] < B.vfo[v + 1];
-        for (int i = B.vfo[v]; i < B.vfo[v + 1]; i++) all &= hv.F[B.vf[i]];
+        uint8_t all = B.vfo[v] < B.ve(v);
+        for (int i = B.vfo[v]; i < B.ve(v); i++) all &= hv.F[B.vf[i]];
         hv.V[v] = all;
         q += all;
       }
@@ -2268,7 +2487,8 @@ struct Session : Stack {
   int64_t syncGroups(const int *in, bool apply) {
     Level &B = L();
     int nf = B.nf;
-    auto raw = [&](int f) { int64_t x = in ? in[cur ? f : B.origF[f]] : 1; return (int)std::min<int64_t>(x < 0 ? -x : x ? x : 1, INT_MAX); };
+    B.number();
+    auto raw = [&](int f) { int64_t x = in && (cur || B.origF[f] >= 0) ? in[cur ? f : B.origF[f]] : 1; return (int)std::min<int64_t>(x < 0 ? -x : x ? x : 1, INT_MAX); };
     std::atomic<bool> big{false}, plain{true};
     pblocks(nf, 65536, [&](int64_t a, int64_t b) {
       for (int64_t f = a; f < b; f++) { int x = raw((int)f); if (x != 1 && plain) plain = false; if (x > 65535 && !big) big = true; }
@@ -2469,7 +2689,7 @@ struct Session : Stack {
       int s = B.fbeg(f), n = B.fend(f) - s;
       for (int i = 0; i < n; i++) {
         int v = B.fv[s + i], w = B.fv[s + (i + 1) % n];
-        for (int q = B.vfo[v]; q < B.vfo[v + 1]; q++) {
+        for (int q = B.vfo[v]; q < B.ve(v); q++) {
           int g = B.vf[q];
           if (g >= f) break;  // in order; each pair once
           int t = B.fbeg(g), m = B.fend(g) - t;
@@ -2599,7 +2819,7 @@ struct Session : Stack {
       for (int f = k.f0; f < k.f1; f++) {
         if (hf && hf[f]) continue;
         int first = -1;
-        for (int i = B.fbeg(f); i < B.fend(f); i++) if (B.fv[i] >= k.v0) { if (first >= 0) join(first, B.fv[i]); first = B.fv[i]; }
+        for (int i = B.fbeg(f); i < B.fend(f); i++) if (k.owns(B.fv[i])) { if (first >= 0) join(first, B.fv[i]); first = B.fv[i]; }
       }
     });
     for (auto &k : B.ch) {
@@ -2607,7 +2827,7 @@ struct Session : Stack {
       for (int f = k.f0; f < k.f1; f++) {
         if (hf && hf[f]) continue;
         bool edge = false;
-        for (int i = B.fbeg(f); i < B.fend(f); i++) edge |= B.fv[i] < k.v0;
+        for (int i = B.fbeg(f); i < B.fend(f); i++) edge |= !k.owns(B.fv[i]);
         if (edge) for (int i = B.fbeg(f) + 1; i < B.fend(f); i++) join(B.fv[i - 1], B.fv[i]);
       }
     }
@@ -2735,6 +2955,7 @@ struct Session : Stack {
     for (size_t c = 0; c < cs.size(); c++) cs[c] = (int)c;
     maskBegin();
     maskStep(cs, [&](int v) {
+      if (B.gone(v)) return B.M[v];
       D3 p = dbl(B.P[v]);
       if (!q.inside(p) && !(sym && q.inside({-p.x, p.y, p.z}))) return B.M[v];
       if (!hit) hit = true;
@@ -2745,9 +2966,11 @@ struct Session : Stack {
   }
   // The mask of the current level at the vertices of the base mesh, in Blender's order.
   void maskToBase(float *out) const {
-    const Level &A = *lv[0];
+    Level &A = *lv[0];
+    A.number();
     pblocks(A.nv, 32768, [&](int64_t a, int64_t b) {
       for (int64_t v = a; v < b; v++) {
+        if (A.origV[v] < 0) continue;
         int64_t x = v;
         for (int l = 1; l <= cur; l++) x = lv[l]->cV[x];
         out[A.origV[v]] = lv[cur]->M[x];
@@ -2758,7 +2981,10 @@ struct Session : Stack {
   bool maskFromBase(const float *in) {
     if (active) return false;
     Buf<float> w(lv[0]->nv);
+    lv[0]->number();
     for (int v = 0; v < lv[0]->nv; v++) {
+      w[v] = 0;
+      if (lv[0]->origV[v] < 0) continue;
       float x = in[lv[0]->origV[v]];
       w[v] = x > 0 ? std::min(x, 1.0f) : 0.0f;  // also for NaN
     }
@@ -3112,7 +3338,7 @@ static std::vector<uint8_t> classify(const Level &B) {
   std::vector<int> comp, st;
   for (int v0 = 0; v0 < B.nv; v0++) {
     if (best[v0]) continue;
-    if (B.vfo[v0] == B.vfo[v0 + 1]) { best[v0] = 1; continue; }  // loose
+    if (B.vfo[v0] == B.ve(v0)) { best[v0] = 1; continue; }  // loose
     // Along every edge the classes alternate between edge points and the rest.
     comp.assign(1, v0);
     side[v0] = 1;
@@ -3132,7 +3358,7 @@ static std::vector<uint8_t> classify(const Level &B) {
       for (int v : comp) {
         best[v] = side[v] == es ? 2 : 0;
         if (side[v] != es) continue;
-        int nf = B.vfo[v + 1] - B.vfo[v], nn = 0;
+        int nf = B.ve(v) - B.vfo[v], nn = 0;
         B.eachNb(v, [&](int) { nn++; });
         if (!((nf == 4 && nn == 4) || (nf == 2 && nn == 3))) { ok = false; }
       }
@@ -3145,7 +3371,7 @@ static std::vector<uint8_t> classify(const Level &B) {
       while (!st.empty() && ok) {
         int v = st.back();
         st.pop_back();
-        for (int k = B.vfo[v]; k < B.vfo[v + 1]; k++) {
+        for (int k = B.vfo[v]; k < B.ve(v); k++) {
           const int *q = B.fv.p + (size_t)B.vf[k] * 4;
           int j = q[0] == v ? 0 : q[1] == v ? 1 : q[2] == v ? 2 : 3, w = q[(j + 2) & 3];
           if (!best[w]) { best[w] = 4 - best[v]; st.push_back(w); }
@@ -3159,7 +3385,7 @@ static std::vector<uint8_t> classify(const Level &B) {
         for (int v : comp) {
           if (!best[v]) { good = false; break; }
           if (best[v] != face) continue;
-          int nf = B.vfo[v + 1] - B.vfo[v];
+          int nf = B.ve(v) - B.vfo[v];
           if (nf < 3 || B.rim(v)) { good = false; break; }
           bad += nf != 4;
         }
@@ -3192,7 +3418,7 @@ static void reconstruct(Session &s) {
     if (x < 0) throw std::runtime_error(no);
     if (done[x]) continue;
     done[x] = 1;
-    int n = O.vfo[x + 1] - O.vfo[x], g = f;
+    int n = O.ve(x) - O.vfo[x], g = f;
     for (int i = 0; i < n; i++) {
       const int *q = O.fv.p + (size_t)g * 4;
       int j = q[0] == x ? 0 : q[1] == x ? 1 : q[2] == x ? 2 : 3;
@@ -3200,7 +3426,7 @@ static void reconstruct(Session &s) {
       turn.push_back((j + 2) & 3);
       cv.push_back(pv[q[(j + 2) & 3]]);
       int e = q[(j + 3) & 3], nx = -1;
-      for (int k = O.vfo[x]; k < O.vfo[x + 1]; k++) {
+      for (int k = O.vfo[x]; k < O.ve(x); k++) {
         const int *w = O.fv.p + (size_t)O.vf[k] * 4;
         int a = w[0] == x ? 0 : w[1] == x ? 1 : w[2] == x ? 2 : 3;
         if (w[(a + 1) & 3] == e) nx = O.vf[k];
@@ -3427,7 +3653,7 @@ template <class F> static auto guard(F &&f, decltype(f()) bad) -> decltype(f()) 
 }
 #define S(x) (*(Session *)(x))
 
-API int ns_abi() { return 19; }
+API int ns_abi() { return 21; }
 API const char *ns_error() { return g_err.c_str(); }
 API void ns_init() { if (!g_pool) g_pool = new Pool(); }
 API void ns_shutdown() { delete g_pool; g_pool = nullptr; }
@@ -3440,8 +3666,15 @@ API void ns_free(void *s) {
 }
 API int64_t ns_serialize(void *s, uint8_t *p) {
   return guard([&]() -> int64_t {
-    for (int l = 0; l < S(s).nl(); l++) S(s).encodeDirty(l);
-    return (int64_t)serialize(S(s), p);
+    Session &x = S(s);
+    if (x.L().loose) {  // stored packed. It is asked for twice: for the size, and then for the data
+      if (!x.shadow || x.shadowOf != x.version) { x.shadow = packed(x, false); x.shadowOf = x.version; }
+      int64_t n = (int64_t)serialize(*x.shadow, p);
+      if (p) x.shadow.reset();
+      return n;
+    }
+    for (int l = 0; l < x.nl(); l++) x.encodeDirty(l);
+    return (int64_t)serialize(x, p);
   }, -1);
 }
 API void *ns_deserialize(const uint8_t *p, int64_t n) {
@@ -3456,8 +3689,8 @@ API void ns_info(void *h, int64_t *o) {
   if (s.grp) mem += s.grp->F.bytes();
   size_t um = 0;
   for (auto &u : s.undo) um += u.bytes();
-  int64_t v[] = {s.nl(), s.cur, s.L().nv, s.L().nf, (int64_t)s.L().ch.size(), Session::steps(s.undo), Session::steps(s.redo),
-                 (int64_t)s.ls.layers.size(), s.ls.recUid, s.active, (int64_t)s.version, (int64_t)mem, (int64_t)um, s.L().nc,
+  int64_t v[] = {s.nl(), s.cur, s.L().verts(), s.L().faces(), (int64_t)s.L().ch.size(), Session::steps(s.undo), Session::steps(s.redo),
+                 (int64_t)s.ls.layers.size(), s.ls.recUid, s.active, (int64_t)s.version, (int64_t)mem, (int64_t)um, s.L().loose ? (int64_t)s.L().liveF * 4 : s.L().nc,
                  s.id, s.mt ? s.mt->level : -1, s.hidden() ? s.hv.faces : 0, s.grp ? 1 : 0, s.state()};
   std::memcpy(o, v, sizeof v);
 }
@@ -3483,12 +3716,12 @@ static void chunkTris(const Level &B, int i, int lod, const std::vector<uint8_t>
   o.reserve((size_t)c.ntri * 3 >> (2 * lod));
   int own = c.v1 - c.v0;
   auto loc = [&](int v) {
-    if (v >= c.v0) return v - c.v0;
+    if (c.owns(v)) return v - c.v0;
     return own + (int)(std::lower_bound(c.foreign.begin(), c.foreign.end(), v) - c.foreign.begin());
   };
   auto put = [&](int a, int b, int e) { o.push_back(loc(a)); o.push_back(loc(b)); o.push_back(loc(e)); };
   if (!lod) {
-    for (int f = c.f0; f < c.f1; f++) if (!hidden || !hidden[f]) Session::forTris(B, f, put);
+    for (int f = c.f0; f < c.f1; f++) if ((!hidden || !hidden[f]) && !B.dead(f)) Session::forTris(B, f, put);
     return;
   }
   int d = 1 << (2 * lod), sub = d / 4;
@@ -3589,6 +3822,7 @@ static int visible(Level &B, const HideView *hide, const float *m, const float *
   };
   B.eachGroup(inside, [&](int i0, int i1) { for (int i = i0; i < i1; i++) {
     if (hide && hide->fs[i] == 2) continue;
+    if (B.loose && B.ch[i].deadF == B.ch[i].f1 - B.ch[i].f0) continue;
     if (!inside(B.box[i])) continue;
     const Chunk &c = B.ch[i];
     V3 ctr = (c.lo + c.hi) * 0.5f;
@@ -3645,13 +3879,13 @@ static void wireLines(const Level &B, int ci, int top, int k, const uint8_t *hid
   w.end.clear();
   int own = c.v1 - c.v0;
   auto put = [&](int v) {
-    w.ix.push_back(v >= c.v0 ? v - c.v0 : own + (int)(std::lower_bound(c.foreign.begin(), c.foreign.end(), v) - c.foreign.begin()));
+    w.ix.push_back(c.owns(v) ? v - c.v0 : own + (int)(std::lower_bound(c.foreign.begin(), c.foreign.end(), v) - c.foreign.begin()));
   };
   // Of the faces along an edge, the first one that is not hidden draws it. any: is one of them not hidden?
   auto mine = [&](int f, int a, int b, bool any) {
     if (!hidden || !hidden[f]) { if (any) return true; }
     else if (!any) return false;
-    for (int j = B.vfo[a]; j < B.vfo[a + 1]; j++) {
+    for (int j = B.vfo[a]; j < B.ve(a); j++) {
       int g = B.vf[j];
       if (g >= f && !any) break;
       if (g == f || (hidden && hidden[g])) continue;
@@ -3681,6 +3915,7 @@ static void wireLines(const Level &B, int ci, int top, int k, const uint8_t *hid
   int d = 1 << 2 * top;
   if (d == 1) {
     for (int f = c.f0; f < c.f1; f++) {
+      if (B.dead(f)) continue;
       int s = B.fbeg(f), n = B.fend(f) - s;
       for (int i = 0; i < n; i++) {
         int a = B.fv[s + i], b = B.fv[s + (i + 1) % n];
@@ -3731,10 +3966,11 @@ API int ns_wire_lines(void *h, int c, int level, int *out, int *end) {
 // ---- drawing with OpenGL. Buffers belong to a level and are made when it is first drawn.
 struct GLLevel {
   std::weak_ptr<Level> lv;
-  struct Page { int c0, c1; unsigned vbo, ibo; bool drawn; unsigned tint = 0; };
+  struct Page { int c0, c1; unsigned vbo, ibo; bool drawn; size_t nv = 0; unsigned tint = 0; int left = 0, used = 0; };  // left: free places of PATCH_V vertices
   std::vector<Page> pages;
   bool wide = false;            // 32 bit indices
   std::vector<int> page, base;  // per chunk: its page, and its first vertex there
+  std::vector<int> roomV, roomI;  //   and how many vertices and indices it has room for
   std::vector<uint8_t> have;    // vertices were uploaded at least once
   std::vector<int> count;       // per chunk and lod: number of indices
   std::vector<size_t> start;    //   and offset into the page's index buffer
@@ -3778,7 +4014,7 @@ static void fillTint(const Level &B, const uint16_t *gr, int ci, uint32_t *d) {
   int last = -1;
   auto put = [&](int v) {
     int id = 0;
-    for (int j = B.vfo[v]; j < B.vfo[v + 1]; j++) id = std::max<int>(id, gr[B.vf[j]]);
+    for (int j = B.vfo[v]; j < B.ve(v); j++) id = std::max<int>(id, gr[B.vf[j]]);
     if (id != last) color = groupColor(last = id);
     *d++ = color;
   };
@@ -3821,7 +4057,7 @@ API void ns_solid_tints(void *h, const int *list, int n, uint8_t *solid, uint32_
     // Its vertices also touch faces of other chunks. The highest number counts, so lower ones do not matter.
     auto same = [&](int v) {
       int k = 0;
-      for (int j = B.vfo[v]; j < B.vfo[v + 1]; j++) k = std::max<int>(k, gr[B.vf[j]]);
+      for (int j = B.vfo[v]; j < B.ve(v); j++) k = std::max<int>(k, gr[B.vf[j]]);
       return k == id;
     };
     for (int v = c.v0; v < c.v1; v++) if (!same(v)) return;
@@ -3842,7 +4078,7 @@ static bool buildGL(GLLevel &g, const std::shared_ptr<Level> &sp) {
   const Level &B = *sp;
   int n = (int)B.ch.size(), nl = B.lods;
   g.lv = sp;
-  g.page.resize(n); g.base.resize(n); g.have.assign(n, 0); g.cut.assign(n, 0);
+  g.page.resize(n); g.base.resize(n); g.roomV.resize(n); g.roomI.resize(n); g.have.assign(n, 0); g.cut.assign(n, 0);
   g.count.resize((size_t)n * LODS); g.start.resize((size_t)n * LODS);
   for (auto &c : B.ch) g.wide |= drawnVerts(c) >= 65535;
   int w = g.wide ? 4 : 2;
@@ -3868,18 +4104,72 @@ static bool buildGL(GLLevel &g, const std::shared_ptr<Level> &sp) {
     for (int c = a; c < b; c++) {
       g.page[c] = (int)g.pages.size();
       g.base[c] = (int)nv;
-      nv += drawnVerts(B.ch[c]);
+      g.roomV[c] = drawnVerts(B.ch[c]) + (B.dyn ? 512 : 0);  // the rim may get longer
+      g.roomI[c] = (int)(ix[c - a].n / w);
+      nv += g.roomV[c];
       at[c - a] = ni;
       bytes[c - a] = ix[c - a].n;
       for (int l = 0; l < nl; l++) g.start[(size_t)c * LODS + l] += ni;
       ni += ix[c - a].n;
     }
-    GLLevel::Page p{a, b, g_gl.buffer(nv * 16), g_gl.buffer(ni), false};
+    GLLevel::Page p{a, b, g_gl.buffer(nv * 16), g_gl.buffer(ni), false, nv};
     g.pages.push_back(p);
     if (!p.vbo || !p.ibo) return false;
     std::fill(ids.begin(), ids.end(), p.ibo);
     g_gl.upload(b - a, ids.data(), at.data(), bytes.data(), [&](int i, float *o) { std::memcpy(o, ix[i].p, ix[i].n); });
   }
+  return true;
+}
+// Chunks that got other faces: they keep their place in the buffers while there is room, or get another one. False when
+// the buffers have to be made again.
+static bool patchGL(GLLevel &g, Level &B) {
+  constexpr int PATCH_V = 12288, PATCH_I = CHUNK_FACES * 6, MANY = 16;
+  std::vector<int> cs;
+  for (int c = 0; c < (int)B.ch.size(); c++) if (B.topo[c]) { cs.push_back(c); B.topo[c] = 0; }
+  if (cs.empty()) return true;
+  const size_t n = B.ch.size();
+  g.page.resize(n, -1); g.base.resize(n, 0); g.roomV.resize(n, 0); g.roomI.resize(n, 0); g.have.resize(n, 0); g.cut.resize(n, 0);
+  g.count.resize(n * LODS, 0); g.start.resize(n * LODS, 0);
+  if (g.tinted.size() < n) g.tinted.resize(n, 0);
+  const int w = g.wide ? 4 : 2;
+  std::vector<std::vector<int>> t(cs.size());
+  std::vector<uint8_t> none;
+  pfor((int)cs.size(), 1, [&](int i) { chunkTris(B, cs[i], 0, none, t[i]); });
+  std::vector<unsigned> ids(cs.size());
+  std::vector<size_t> at(cs.size()), bytes(cs.size());
+  for (size_t i = 0; i < cs.size(); i++) {
+    int c = cs[i], nv = drawnVerts(B.ch[c]), ni = (int)t[i].size();
+    if (!g.wide && nv >= 65535) return false;
+    if (g.page[c] < 0 || nv > g.roomV[c] || ni > g.roomI[c]) {
+      bool large = nv > PATCH_V || ni > PATCH_I;
+      int p = -1;
+      if (!large) for (int k = 0; k < (int)g.pages.size() && p < 0; k++) if (g.pages[k].left) p = k;
+      if (p < 0) {
+        size_t v = large ? nv + nv / 8 : (size_t)PATCH_V * MANY, x = large ? ni + ni / 8 : (size_t)PATCH_I * MANY;
+        GLLevel::Page q{c, c + 1, g_gl.buffer(v * 16), g_gl.buffer(std::max<size_t>(x, 3) * w), false, v};
+        q.left = large ? 0 : MANY;
+        p = (int)g.pages.size();
+        g.pages.push_back(q);
+        if (!q.vbo || !q.ibo) return false;
+        if (large) { g.roomV[c] = (int)v; g.roomI[c] = (int)x; g.base[c] = 0; g.start[(size_t)c * LODS] = 0; }
+      }
+      auto &q = g.pages[p];
+      if (!large) { g.roomV[c] = PATCH_V; g.roomI[c] = PATCH_I; g.base[c] = q.used * PATCH_V; g.start[(size_t)c * LODS] = (size_t)q.used * PATCH_I * w; q.used++; q.left--; }
+      g.page[c] = p;
+    }
+    g.have[c] = 0;
+    g.tinted[c] = 0;
+    g.cut[c] = 0;
+    g.count[(size_t)c * LODS] = ni;
+    ids[i] = g.pages[g.page[c]].ibo;
+    at[i] = g.start[(size_t)c * LODS];
+    bytes[i] = (size_t)ni * w;
+    if (c < (int)g.wire.size()) { g.wired -= g.wire[c].ix.size(); g.wire[c] = WireLines(); }
+  }
+  g_gl.upload((int)cs.size(), ids.data(), at.data(), bytes.data(), [&](int i, float *o) {
+    if (w == 4) std::memcpy(o, t[i].data(), t[i].size() * 4);
+    else for (size_t k = 0; k < t[i].size(); k++) ((uint16_t *)o)[k] = (uint16_t)t[i][k];
+  });
   return true;
 }
 // Rewrite the finest index buffer of chunks that are partly hidden, or were.
@@ -3928,8 +4218,14 @@ API int ns_gl_draw(void *h, const float *m, const float *cam, float W, float H, 
     s.updateDraw(nullptr);
     GLLevel *g = nullptr;
     for (auto &x : g_levels) if (x.lv.lock() == s.lv[s.cur]) g = &x;
+    if (g && !patchGL(*g, B)) {
+      dropGL(*g);
+      g_levels.erase(g_levels.begin() + (g - g_levels.data()));
+      g = nullptr;
+    }
     const bool fresh = !g;
     if (!g) {
+      std::fill(B.topo.begin(), B.topo.end(), 0);
       g_levels.emplace_back();
       g = &g_levels.back();
       if (!buildGL(*g, s.lv[s.cur])) {
@@ -3970,7 +4266,7 @@ API int ns_gl_draw(void *h, const float *m, const float *cam, float W, float H, 
     const uint16_t *gr = tint ? s.groups() : nullptr;
     bool dye = false;  // new buffers for colors
     if (gr) {
-      for (auto &p : g->pages) if (!p.tint) { p.tint = g_gl.buffer((size_t)(g->base[p.c1 - 1] + drawnVerts(B.ch[p.c1 - 1])) * 4); dye = dye || p.tint; }
+      for (auto &p : g->pages) if (!p.tint) { p.tint = g_gl.buffer(p.nv * 4); dye = dye || p.tint; }
       if (g->groups != s.gv.serial) { g->groups = s.gv.serial; g->tinted.assign(n, 0); }
       else for (int c : retint(s)) g->tinted[c] = 0;
       s.gv.painted.clear();
@@ -4051,6 +4347,7 @@ API int ns_gl_wire(void *h, const float *m, const float *cam, float W, float H) 
     if (!g || !g_gl.ok) return 0;
     const HideView *hide = s.hidden();
     int n = (int)B.ch.size(), serial = hide ? hide->serial : 0, most = wireLods(s);
+    if ((int)g->wire.size() < n && !g->wire.empty()) g->wire.resize(n);
     if (g->wireSerial != serial || (int)g->wire.size() != n || g->wired > ((size_t)64 << 20)) {
       g->wire.clear();
       g->wire.resize(n);
@@ -4164,12 +4461,27 @@ API int ns_edge_at(void *h, float x, float y, float px, float longer, float *o) 
     return (int)r;
   }, -1);
 }
+// How the last stroke with carve ended: 0 all done, 1 a hole is left to ns_carve(), 2 the surface was held back, since
+// this sculpt was not remeshed or has levels, layers, a morph target or hidden parts.
+API int ns_carved(void *h) { return guard([&] { return S(h).crossed ? 1 : S(h).stuck ? 2 : 0; }, -1); }
+// Opens the hole by remeshing in the way that carries data over. One step together with the stroke. maps: see ns_remesh().
+API int ns_carve(void *h, int maps) {
+  return guard([&] {
+    Session &s = S(h);
+    if (!s.crossed || s.active || !s.canCarve()) return 0;
+    s.crossed = false;
+    const int64_t was = s.serial;
+    int r = remesh(s, s.lv[0]->dyn->res, 0, 0, false, maps != 0);
+    if (r) for (size_t i = s.undo.size(); i-- > 0 && s.undo[i].id > was;) s.undo[i].chain = true;
+    return r;
+  }, -1);
+}
 API int ns_undo(void *h) { return guard([&] { return (int)S(h).doUndo(); }, -1); }
 API int ns_redo(void *h) { return guard([&] { return (int)S(h).doRedo(); }, -1); }
-API int ns_divide(void *h, int smooth) { return guard([&] { S(h).divide(smooth != 0); return 1; }, -1); }
+API int ns_divide(void *h, int smooth) { return guard([&] { pack(S(h)); S(h).divide(smooth != 0); return 1; }, -1); }
 API int ns_cage(void *h) { return guard([&] { S(h).cage(); return 1; }, -1); }
 API int ns_delete_lower(void *h) { return guard([&] { deleteLower(S(h)); return 1; }, -1); }
-API int ns_reconstruct(void *h) { return guard([&] { reconstruct(S(h)); return 1; }, -1); }
+API int ns_reconstruct(void *h) { return guard([&] { pack(S(h)); reconstruct(S(h)); return 1; }, -1); }
 API void ns_reconstruct_map(void *h, int *v, int *c, int *f) {
   Session &s = S(h);
   std::copy(s.recV.begin(), s.recV.end(), v);
@@ -4186,6 +4498,7 @@ API int ns_cut_mix(void *h, int kind, int *out) {
 API int ns_cut(void *h, const float *pts, int n, int mode, int sym, int maps) {
   return guard([&]() -> int {
     Session &s = S(h);
+    pack(s);
     Shape q(s.vp.m, s.w, s.h, pts, n);
     return cut(s, q, mode, sym != 0, maps != 0);
   }, -1);
@@ -4198,13 +4511,14 @@ API int ns_remesh(void *h, int res, float gap, float blur, int polish, int maps)
 API int ns_boolean(void *h, void *tool, const float *m, int op, int res, float gap, float blur, int polish, int maps) {
   return guard([&] {
     if (op < 0 || op > 2 || !tool || tool == h) throw std::runtime_error("bad argument");
+    pack(S(tool));
     return remesh(S(h), res, gap, blur, polish != 0, maps != 0, &S(tool), m, op);
   }, -1);
 }
-API int ns_delete_hidden(void *h, int maps) { return guard([&] { return (int)deleteHidden(S(h), maps != 0); }, -1); }
+API int ns_delete_hidden(void *h, int maps) { return guard([&] { pack(S(h)); return (int)deleteHidden(S(h), maps != 0); }, -1); }
 // op: 0 store, 1 delete, 2 switch
 API int ns_morph(void *h, int op) {
-  return guard([&] { if (op == 2) S(h).morphBy(1, true, 0); else S(h).morphSet(op == 0); return 1; }, -1);
+  return guard([&] { if (!op) pack(S(h)); if (op == 2) S(h).morphBy(1, true, 0); else S(h).morphSet(op == 0); return 1; }, -1);
 }
 API int ns_morph_by(void *h, float t, int tag) { return guard([&] { S(h).morphBy(t, false, tag); return 1; }, -1); }
 API int ns_diff_build(void *h, int *n) {
@@ -4236,6 +4550,7 @@ API int ns_hide(void *h, int op, const float *pts, int n, int sym) {
     Session &s = S(h);
     if (s.active) return 0;
     if (op == 2) return s.setHide(nullptr);
+    pack(s);
     if (op == 3) return s.invertHide();
     if (op < 2) return s.hideShape(Shape(s.vp.m, s.w, s.h, pts, n), op == 0, sym != 0);
     V3 o, d;
@@ -4272,6 +4587,7 @@ API int ns_mask_shape(void *h, const float *pts, int n, int on, int sym) {
 API int ns_group(void *h, int op) {
   return guard([&]() -> int {
     Session &s = S(h);
+    if (op < 2) pack(s);
     if (op == 0) return s.groupNew();
     if (op == 1) return s.groupParts();
     if (s.active || !s.grp) return 0;
@@ -4280,11 +4596,12 @@ API int ns_group(void *h, int op) {
   }, -1);
 }
 // One per connected part that faces the same way, up to that many degrees. Returns whether it did.
-API int ns_group_normals(void *h, float degrees) { return guard([&] { return S(h).groupNormals(degrees) ? 1 : 0; }, -1); }
+API int ns_group_normals(void *h, float degrees) { return guard([&] { pack(S(h)); return S(h).groupNormals(degrees) ? 1 : 0; }, -1); }
 // Grow or shrink the polygroup under a pixel. Returns 2 when there is no surface, otherwise whether it did.
 API int ns_group_grow(void *h, float x, float y, int grow) {
   return guard([&]() -> int {
     Session &s = S(h);
+    pack(s);
     V3 o, d;
     if (!s.rayAt(x, y, o, d)) return 2;
     Hit t = s.raycast(o, d);
@@ -4294,7 +4611,9 @@ API int ns_group_grow(void *h, float x, float y, int grow) {
 // Polygroup per face of the current level. False when there are none.
 API int ns_groups(void *h, uint16_t *o) {
   const uint16_t *g = S(h).groups();
-  if (g) pcopy(o, g, (size_t)S(h).L().nf * 2);
+  Level &B = S(h).L();
+  if (g && B.loose) { B.number(); for (int f = 0; f < B.nf; f++) if (B.origF[f] >= 0) o[B.origF[f]] = g[f]; }
+  else if (g) pcopy(o, g, (size_t)B.nf * 2);
   return g != nullptr;
 }
 // The same as Blender's face sets, in its order.
@@ -4303,11 +4622,12 @@ API int ns_get_face_sets(void *h, int *o) {
   const uint16_t *g = s.groups();
   if (!g) return 0;
   Level &B = s.L();
-  pblocks(B.nf, 65536, [&](int64_t a, int64_t b) { for (int64_t f = a; f < b; f++) o[s.cur ? f : B.origF[f]] = g[f]; });
+  B.number();
+  pblocks(B.nf, 65536, [&](int64_t a, int64_t b) { for (int64_t f = a; f < b; f++) if (s.cur || B.origF[f] >= 0) o[s.cur ? f : B.origF[f]] = g[f]; });
   return 1;
 }
 API int64_t ns_sync_face_sets(void *h, const int *in, int apply) {
-  return guard([&]() -> int64_t { return S(h).syncGroups(in, apply != 0); }, -1);
+  return guard([&]() -> int64_t { if (apply) pack(S(h)); return S(h).syncGroups(in, apply != 0); }, -1);
 }
 API void ns_alpha_angle(void *h, float a) { S(h).alphaTurn = a; }
 // Alpha for the brushes that build up, n x n values 0..1, rows from the bottom. n = 0: none.
@@ -4324,6 +4644,7 @@ API int ns_alpha(void *h, const float *p, int n) {
 API int ns_layer_add(void *h, const char *name) {
   return guard([&] {
     Session &s = S(h);
+    pack(s);
     int uid = s.nextUid++;
     s.layerOp(0, [&](LayerState &t) {
       Layer y;
@@ -4384,23 +4705,26 @@ API void ns_get_positions(void *h, float *out) {
   Session &s = S(h);
   Level &B = s.L();
   V3 *o = (V3 *)out;
+  B.number();
   if (s.cur) pcopy(o, B.P.p, B.P.bytes());
-  else pblocks(B.nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) o[B.origV[v]] = B.P[v]; });
+  else pblocks(B.nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) if (B.origV[v] >= 0) o[B.origV[v]] = B.P[v]; });
 }
 // Adopt outside edits of the same topology as an edit of the current level. Returns changed vertices.
 API int64_t ns_sync_positions(void *h, const float *in, float eps) {
   Session &s = S(h);
   Level &B = s.L();
   const V3 *q = (const V3 *)in;
+  B.number();
   std::vector<int64_t> n(B.ch.size(), 0);
   pfor((int)B.ch.size(), 1, [&](int c) {
     for (int v = B.ch[c].v0; v < B.ch[c].v1; v++) {
+      if (!s.cur && B.origV[v] < 0) continue;
       V3 p = q[s.cur ? v : B.origV[v]], d = p - B.P[v];
       if (std::fabs(d.x) > eps || std::fabs(d.y) > eps || std::fabs(d.z) > eps) { B.P[v] = p; n[c]++; }
     }
   });
   int64_t t = 0;
-  for (size_t c = 0; c < n.size(); c++) { t += n[c]; if (n[c]) B.dirtyD[c] = B.moved[c] = 1; }
+  for (size_t c = 0; c < n.size(); c++) { t += n[c]; if (n[c]) B.dirtyD[c] = B.moved[c] = B.since[c] = 1; }
   if (t) {
     B.allNormals();
     std::fill(B.draw.begin(), B.draw.end(), 2);
@@ -4414,10 +4738,11 @@ API int64_t ns_sync_positions(void *h, const float *in, float eps) {
 API void ns_get_base(void *h, int *cv, int *foff, int *ce, int *ev) {
   Session &s = S(h);
   Level &B = *s.lv[0];
-  pblocks(B.nf, 65536, [&](int64_t a, int64_t b) { for (int f = (int)a; f < b; f++) foff[B.origF[f] + 1] = B.fend(f) - B.fbeg(f); });
+  B.number();
+  pblocks(B.nf, 65536, [&](int64_t a, int64_t b) { for (int f = (int)a; f < b; f++) if (B.origF[f] >= 0) foff[B.origF[f] + 1] = B.fend(f) - B.fbeg(f); });
   foff[0] = 0;
-  for (int f = 0; f < B.nf; f++) foff[f + 1] += foff[f];
-  pblocks(B.nc, 65536, [&](int64_t a, int64_t b) { for (int64_t c = a; c < b; c++) cv[B.origC[c]] = B.origV[B.fv[c]]; });
+  for (int f = 0; f < s.blF; f++) foff[f + 1] += foff[f];
+  pblocks(B.nc, 65536, [&](int64_t a, int64_t b) { for (int64_t c = a; c < b; c++) if (B.origC[c] >= 0) cv[B.origC[c]] = B.origV[B.fv[c]]; });
   if (!ce || !ev) return;
   Buf<int> to(B.eo[B.nv]);  // the higher end of each edge, in our numbers
   pblocks(B.nv, 65536, [&](int64_t a, int64_t b) {
@@ -4428,6 +4753,7 @@ API void ns_get_base(void *h, int *cv, int *foff, int *ce, int *ev) {
   });
   pblocks(B.nf, 16384, [&](int64_t a, int64_t b) {
     for (int f = (int)a; f < b; f++) {
+      if (B.origF[f] < 0) continue;
       int s0 = B.fbeg(f), n = B.fend(f) - s0;
       for (int k = 0; k < n; k++) {
         int v = B.fv[s0 + k], w = B.fv[s0 + (k + 1) % n];
@@ -4536,3 +4862,14 @@ API void ns_test_whole(int on) { g_whole = on != 0; }
 API const float *ns_ptr_positions(void *h) { return &S(h).L().P[0].x; }
 API const float *ns_ptr_normals(void *h) { return &S(h).L().N[0].x; }
 API float *ns_ptr_mask(void *h) { return &S(h).L().M[0]; }
+// The same as a copy without empty places, in Blender's order. what: 0 positions, 1 normals, 2 mask. Returns 0 when the level is
+// packed and those above can be used.
+API int ns_dense(void *h, int what, float *o) {
+  Level &B = S(h).L();
+  if (!B.loose) return 0;
+  B.number();
+  if (o) for (int v = 0; v < B.nv; v++) if (int i = B.origV[v]; i >= 0) { if (what == 2) o[i] = B.M[v]; else ((V3 *)o)[i] = what ? B.N[v] : B.P[v]; }
+  return 1;
+}
+// For tests: throws when anything a loose level keeps does not fit together.
+API int ns_check(void *h) { return guard([&] { checkLoose(S(h)); return 1; }, -1); }
