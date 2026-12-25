@@ -4,6 +4,7 @@ import math
 import blf  # noqa: F401  (keeps the font module loaded for the cursor)
 import bpy
 import gpu
+import numpy as np
 from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 from bpy_extras.view3d_utils import region_2d_to_origin_3d, region_2d_to_vector_3d
 from gpu_extras.batch import batch_for_shader
@@ -1063,7 +1064,8 @@ CLASSES += (NS_OT_radial,)
 
 
 class NS_OT_adjust(NeedsSession, bpy.types.Operator):
-    """The first direction counts until the end, so that setting one leaves the other alone."""
+    """Blender's wm.radial_control for two settings: its look, numbers and Ctrl. That one has to know the setting before the
+    pointer moves, and only looks at left and right. The first direction counts until the end, so the other setting stays."""
     bl_idname = 'native_sculpt.adjust'
     bl_label = 'Adjust Size or Strength'
     bl_description = 'Drag left or right for the size of the brush, up or down for its strength'
@@ -1094,17 +1096,20 @@ class NS_OT_adjust(NeedsSession, bpy.types.Operator):
         self.sizes, self.strengths = B.owner(context, b, 'use_unified_size'), B.owner(context, b, 'use_unified_strength')
         self.size_prop = 'unprojected_size' if self.sizes.use_locked_size == 'SCENE' else 'size'
         self.old = getattr(self.sizes, self.size_prop), self.strengths.strength
-        self.way = ''
+        self.way, self.typed, self.snap, self.by, self.shapes = '', '', False, (0, 0), {}
         self.cursor, sc.show_brush = sc.show_brush, False  # Blender's circle follows the pointer, this one stays
         context.window.cursor_modal_set('SCROLL_XY')
-        self.handle = bpy.types.SpaceView3D.draw_handler_add(self.draw_brush, (), 'WINDOW', 'POST_PIXEL')
+        hide_turned()
+        # As Blender does. A handler of the view would blend the colors differently.
+        self.handle = bpy.types.WindowManager.draw_cursor_add(self.draw_brush, (), 'VIEW_3D', 'WINDOW')
         context.window_manager.modal_handler_add(self)
-        self.region.tag_redraw()
+        self.show(context)
         return {'RUNNING_MODAL'}
 
     def modal(self, context, event):
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
-            self.drag(context, event.mouse_region_x - self.at[0], event.mouse_region_y - self.at[1])
+            self.by = event.mouse_region_x - self.at[0], event.mouse_region_y - self.at[1]
+            self.drag(context)
         elif event.type in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS':
             self.close(context, event)
             return {'FINISHED'}
@@ -1113,10 +1118,40 @@ class NS_OT_adjust(NeedsSession, bpy.types.Operator):
             self.strengths.strength = self.old[1]
             self.close(context, event)
             return {'CANCELLED'}
+        elif event.type in {'LEFT_CTRL', 'RIGHT_CTRL'}:  # held since before, as for the mask brush, it does not snap
+            self.snap = event.value == 'PRESS'
+            self.drag(context)
+        elif event.value == 'PRESS':
+            self.type(context, event)
         return {'RUNNING_MODAL'}
 
-    def drag(self, context, dx, dy):
-        dead = 6 * self.ui  # pixels until the direction is clear
+    def type(self, context, event):
+        """A number in place of the pointer: for the size, or the strength after moving up or down."""
+        c = event.unicode if event.unicode and event.unicode in '0123456789.,' else DIGIT_KEYS.get(event.type, '')
+        c = c.replace(',', '.')
+        if event.type == 'BACK_SPACE' and self.typed:
+            self.typed = self.typed[:-1]
+            if not self.typed:  # the pointer again
+                self.drag(context)
+                return
+        elif c and not (c == '.' and '.' in self.typed):
+            self.typed += c
+            self.way = self.way or 'SIZE'
+        else:
+            return
+        v = float('0' + self.typed)
+        if self.way == 'STRENGTH':
+            self.strengths.strength = min(v, self.most())
+        elif self.size_prop == 'size':
+            self.set_pixels(v / 2)
+        else:
+            self.set_pixels(self.radius * v / self.old[0])
+        self.show(context)
+
+    def drag(self, context):
+        if self.typed:
+            return
+        (dx, dy), dead = self.by, 6 * self.ui  # pixels until the direction is clear
         if not self.way:
             if max(abs(dx), abs(dy)) <= dead:
                 return
@@ -1125,21 +1160,41 @@ class NS_OT_adjust(NeedsSession, bpy.types.Operator):
         d = dx if self.way == 'SIZE' else dy
         d = math.copysign(max(0, abs(d) - dead), d)
         if self.way == 'SIZE':
-            self.pixels = min(max(1, self.radius + d), 5000)
-            if self.size_prop == 'size':
-                self.sizes.size = round(2 * self.pixels)
-            else:
-                self.sizes.unprojected_size = self.old[0] * self.pixels / self.radius
+            r = self.radius + d
+            self.set_pixels(max(5, round(r / 5) * 5) if self.snap else r)  # tens of the diameter
         else:
-            self.strengths.strength = min(max(0, self.old[1] + d / (200 * self.ui)), max(1, self.old[1]))
+            v = self.old[1] + d / ((DIAL - DIAL_MIN) * self.ui)
+            self.strengths.strength = min(max(0, round(v, 1) if self.snap else v), self.most())
+        self.show(context)
+
+    def most(self):
+        return max(1, self.old[1])
+
+    def set_pixels(self, r):
+        self.pixels = min(max(1, r), 5000)
+        if self.size_prop == 'size':
+            self.sizes.size = round(2 * self.pixels)
+        else:
+            self.sizes.unprojected_size = self.old[0] * self.pixels / self.radius
+
+    def show(self, context):
+        size = f'{self.sizes.size}' if self.size_prop == 'size' else f'{self.sizes.unprojected_size:.4f}'
+        if self.typed:
+            size = strength = self.typed + '|'
+        else:
+            strength = f'{self.strengths.strength:.3f}'
+        context.area.header_text_set('     '.join([*([f'Size: {size}'] if self.way != 'STRENGTH' else []),
+                                                   *([f'Strength: {strength}'] if self.way != 'SIZE' else [])]))
         context.area.tag_redraw()
 
     def close(self, context, event=None):
         if self.handle:
-            bpy.types.SpaceView3D.draw_handler_remove(self.handle, 'WINDOW')
+            bpy.types.WindowManager.draw_cursor_remove(self.handle)
             self.handle = None
         context.tool_settings.sculpt.show_brush = self.cursor
         context.window.cursor_modal_restore()
+        if context.area:
+            context.area.header_text_set(None)
         if event:
             held.update(event)
         held.stroke(None)
@@ -1147,66 +1202,132 @@ class NS_OT_adjust(NeedsSession, bpy.types.Operator):
     def cancel(self, context):
         self.close(context)
 
-    def draw_brush(self):
+    def draw_brush(self, _):
         if bpy.context.region != self.region:
             return
-        size = f'Size {round(2 * self.pixels)} px'
-        strength = f'Strength {self.strengths.strength:.2f}'
-        draw_disc(self.region, self.at, self.pixels, self.brush, self.strengths.strength, [
-            self.brush.name, *([size] if self.way != 'STRENGTH' else []), *([strength] if self.way != 'SIZE' else [])])
+        at = self.region.x + self.at[0], self.region.y + self.at[1]
+        b, strong = self.brush, self.way == 'STRENGTH'
+        if strong not in self.shapes:
+            self.shapes[strong] = brush_texture(b, strong)
+        if strong:
+            v = self.strengths.strength
+            draw_dial(at, b, self.shapes[strong], v / 2 + 0.5, f'{v:.3f}', ring=v, curve=True)
+        else:
+            draw_rings(at, b, self.shapes[strong], 0.75, ((self.pixels, 2, 0.8), (self.radius, 1, 0.5)))
 
 
-def draw_disc(region, at, r, brush, strength, text, angle=None):
-    """A brush held still, with text on it. The stronger, the more solid. With an angle also where its texture's top is."""
-    (x, y), n, ui = at, 64, bpy.context.preferences.system.ui_scale
-    c = brush.cursor_color_add[:3]
-    rim = [(x + r * math.cos(i * math.tau / n), y + r * math.sin(i * math.tau / n), 0) for i in range(n + 1)]
-    flat, lines = gpu.shader.from_builtin('UNIFORM_COLOR'), gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+DIGIT_KEYS = {**{k: str(i) for i, k in enumerate(DIGITS)}, **{f'NUMPAD_{i}': str(i) for i in range(10)},
+              'PERIOD': '.', 'NUMPAD_PERIOD': '.', 'COMMA': '.'}
+DIAL, DIAL_MIN = 200, 35  # radius of the circles that Blender shows a strength or an angle with
+
+
+def alpha_image(b):
+    """The image that shapes what this brush does, or None."""
+    if B.kind(b) not in {'DRAW', 'CLAY', 'BUILDUP', 'INFLATE', 'LAYER'}:
+        return None
+    return B.image(b) or bpy.context.scene.native_sculpt.alpha
+
+
+def brush_texture(b, falloff, n=256):
+    """What Blender fills the circle with: the brush's image, and its falloff. None: nothing."""
+    image = alpha_image(b)
+    a = meshio.alpha(image, n) if image else None
+    if a is None and not falloff:
+        return None
+    x = (np.arange(n, dtype=np.float32) + 0.5) * 2 / n - 1
+    f = B.falloff(b)
+    v = np.interp(1 - np.hypot(x[:, None], x), np.linspace(0, 1, len(f)), f, left=0)
+    if a is not None:
+        i = np.arange(n) * len(a) // n
+        v = v * a[np.ix_(i, i)]
+    p = np.ones((n, n, 4), np.float32)
+    p[..., 3] = v
+    return gpu.types.GPUTexture((n, n), format='RGBA16F', data=gpu.types.Buffer('FLOAT', n * n * 4, p.ravel()))
+
+
+def draw_line(pts, width, color):
+    sh, w = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR'), bpy.context.window
+    sh.bind()
+    sh.uniform_float('viewportSize', (w.width, w.height))
+    sh.uniform_float('lineWidth', width)
+    sh.uniform_float('color', color)
+    batch_for_shader(sh, 'LINE_STRIP', {'pos': [(*p, 0) for p in pts]}).draw(sh)
+
+
+def circle(at, r, n=80):
+    return [(at[0] + r * math.cos(i * math.tau / n), at[1] + r * math.sin(i * math.tau / n)) for i in range(n + 1)]
+
+
+def draw_rings(at, b, texture, alpha, rings, radius=None):
+    """The brush as Blender's radial control shows it, in the window. rings: radius, width of the line, alpha. The texture fills the first."""
     gpu.state.blend_set('ALPHA')
-    flat.uniform_float('color', (*c, 0.6 * min(1, strength)))
-    batch_for_shader(flat, 'TRIS', {'pos': [p for a, b in zip(rim, rim[1:]) for p in ((x, y, 0), a, b)]}).draw(flat)
-    lines.bind()
-    lines.uniform_float('viewportSize', (region.width, region.height))
-    lines.uniform_float('lineWidth', 2.0)
-    lines.uniform_float('color', (*c, 0.9))
-    batch_for_shader(lines, 'LINE_STRIP', {'pos': rim}).draw(lines)
+    if texture:
+        r, t = radius or rings[0][0], b.texture_slot.angle
+        s, c = r * math.sin(t), r * math.cos(t)
+        uv = [(0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)]
+        pos = [(at[0] + (2 * u - 1) * c - (2 * v - 1) * s, at[1] + (2 * u - 1) * s + (2 * v - 1) * c, 0) for u, v in uv]
+        sh = gpu.shader.from_builtin('IMAGE_COLOR')
+        sh.bind()
+        sh.uniform_float('color', (0, 0, 0, alpha))
+        sh.uniform_sampler('image', texture)
+        batch_for_shader(sh, 'TRIS', {'pos': pos, 'texCoord': uv}).draw(sh)
+    for r, width, a in rings:
+        draw_line(circle(at, r), width, (*b.cursor_color_add[:3], a))
+    gpu.state.blend_set('NONE')
+
+
+def draw_dial(at, b, texture, alpha, text, ring=None, curve=False, angle=None, note=''):
+    """How Blender shows a value that is not a size, in a circle of its own."""
+    (x, y), p = at, bpy.context.preferences
+    ui, theme = p.system.ui_scale, p.themes[0].view_3d.space
+    big, small, color = DIAL * ui, DIAL_MIN * ui, b.cursor_color_add[:3]
+    rings = [(big, 1, 0.5)]
+    if ring is not None:
+        rings.insert(0, (min(ring, 1) * (big - small) + small, 2, 0.8))
+    draw_rings(at, b, texture, alpha, rings, big)
+    gpu.state.blend_set('ALPHA')
     if angle is not None:
         s, c = math.sin(angle), math.cos(angle)
-        batch_for_shader(lines, 'LINE_STRIP', {'pos': [(x - s * r * k, y + c * r * k, 0) for k in (0.7, 1.15)]}).draw(lines)
-    blf.size(0, 14 * ui)
-    blf.color(0, 1, 1, 1, 1)
-    blf.enable(0, blf.SHADOW)
-    blf.shadow(0, 3, 0, 0, 0, 0.9)
-    for i, t in enumerate(text):
-        w, _ = blf.dimensions(0, t)
-        blf.position(0, x - w / 2, y + ((len(text) - 1) / 2 - i) * 20 * ui - 5 * ui, 0)
-        blf.draw(0, t)
-    blf.disable(0, blf.SHADOW)
+        draw_line([(x + c * r, y + s * r) for r in (small, big)], 1, (*color, 0.8))
+    flat, rim = gpu.shader.from_builtin('UNIFORM_COLOR'), circle(at, small)
+    flat.uniform_float('color', (0, 0, 0, 0.2))
+    batch_for_shader(flat, 'TRIS', {'pos': [(*q, 0) for a, c in zip(rim, rim[1:]) for q in (at, a, c)]}).draw(flat)
+    draw_line(rim, 1, (*color, 0.5))
+    if curve:
+        f, u = B.falloff(b), np.linspace(-1, 1, 121)
+        h = np.interp(1 - abs(u), np.linspace(0, 1, len(f)), f)
+        draw_line(np.column_stack((x + u * big, y + h * big)).tolist(), 2, (0.8, 0.8, 0.8, 0.85))
+    points = p.ui_styles[0].widget.points
+    blf.color(0, *theme.text_hi, 1)
+    for t, size, at_y in ((text, 1.75 * points * ui, y), (note, points * ui, y - small - points * ui)):
+        if t:
+            blf.size(0, size)
+            w, h = blf.dimensions(0, t)
+            blf.position(0, x - w / 2, at_y - h / 2, 0)
+            blf.draw(0, t)
     gpu.state.blend_set('NONE')
 
 
 CLASSES += (NS_OT_adjust,)
 
-_turned = None  # what the arrow keys show for a moment: region, place, radius and brush
+_turned = None  # what the arrow keys show for a moment: region, place, brush, its texture and the image that is from
 _turned_handle = None
 
 
-def draw_turned():
+def draw_turned(_):
     if _turned is None or bpy.context.region != _turned[0]:
         return
-    region, at, r, b = _turned
-    angle = b.texture_slot.angle
-    text = [b.name, f'Angle {round(math.degrees(angle)) % 360}\u00b0']
-    if B.image(b) is None and bpy.context.scene.native_sculpt.alpha is None:
-        text.append('No texture or alpha to turn')
-    draw_disc(region, at, r, b, B.strength(bpy.context, b), text, angle)
+    region, at, b, texture, _ = _turned
+    a = b.texture_slot.angle
+    draw_dial((region.x + at[0], region.y + at[1]), b, texture, 0.75, f'{round(math.degrees(a)) % 360}', angle=a,
+              note='' if texture else 'No texture or alpha to turn')
 
 
 def hide_turned():
     global _turned, _turned_handle
     _turned = None
     if _turned_handle:
-        bpy.types.SpaceView3D.draw_handler_remove(_turned_handle, 'WINDOW')
+        bpy.types.WindowManager.draw_cursor_remove(_turned_handle)
         _turned_handle = None
         session.redraw()
 
@@ -1227,9 +1348,13 @@ class NS_OT_turn(NeedsSession, bpy.types.Operator):
         b = B.active(context)
         slot = b.texture_slot
         slot.angle = math.radians((round(math.degrees(slot.angle)) + self.degrees) % 360)
-        _turned = context.region, (event.mouse_region_x, event.mouse_region_y), B.pixels(context, b), b
+        image = alpha_image(b)
+        uid = image.session_uid if image else 0
+        same = _turned is not None and _turned[2] == b and _turned[4] == uid
+        _turned = (context.region, (event.mouse_region_x, event.mouse_region_y), b,
+                   _turned[3] if same else brush_texture(b, False), uid)
         if _turned_handle is None:
-            _turned_handle = bpy.types.SpaceView3D.draw_handler_add(draw_turned, (), 'WINDOW', 'POST_PIXEL')
+            _turned_handle = bpy.types.WindowManager.draw_cursor_add(draw_turned, (), 'VIEW_3D', 'WINDOW')
         if bpy.app.timers.is_registered(hide_turned):
             bpy.app.timers.unregister(hide_turned)
         bpy.app.timers.register(hide_turned, first_interval=1, persistent=True)

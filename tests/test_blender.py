@@ -552,8 +552,21 @@ def test_bbrush_held_brush():
     ui.key('LEFTMOUSE', ctrl=True); yield; yield; assert abs(mb.size - size - 88) <= 3 and abs(mb.strength - strength) < 1e-6, mb.size; ui.move(*c, ctrl=True); yield; ui.key('F', ctrl=True); yield; yield
     for _ in range(2): ui.move(c[0], c[1] - 60, ctrl=True); yield
     redraw(); shot('adjust_mask'); ui.key('LEFTMOUSE', ctrl=True); yield; yield; assert mb.strength < strength - .2 and both() == was; yield from key('CTRL', 'RELEASE'); assert name() == 'Draw' and tool() == 'builtin.brush' and sc.show_brush and not e.has_mask() and e.info['undo'] == undo; ui.move(*c); yield
+    # Ctrl snaps, also when it was held for the mask brush, but then only once it is pressed again.
+    def go(dx, dy, **m):
+        for _ in range(2): ui.move(c[0] + dx, c[1] + dy, **m); yield
+    def end(k='RET', **m): ui.key(k, **m); yield; yield; ui.move(*c); yield; assert sc.show_brush and not C.window.modal_operators[:]
+    draw.size, draw.strength = 83, .43; ui.key('F'); yield; yield; yield from go(30, 0); free = draw.size; yield from key('CTRL', 'PRESS', ctrl=True); assert free % 10 and draw.size % 10 == 0 and abs(draw.size - free) <= 5, (free, draw.size)
+    yield from key('CTRL', 'RELEASE'); assert draw.size == free; yield from end()
+    ui.key('F'); yield; yield; yield from key('CTRL', 'PRESS', ctrl=True); yield from go(0, 40, ctrl=True); assert abs(draw.strength - .6) < 1e-6, draw.strength; yield from key('CTRL', 'RELEASE'); assert .55 < draw.strength < .65 and draw.strength != .6, draw.strength; kept = draw.strength; redraw(); shot('adjust_strength'); yield from end()
+    yield from key('CTRL', 'PRESS', ctrl=True); mb.size = 83; ui.key('F', ctrl=True); yield; yield; yield from go(30, 0, ctrl=True); assert mb.size % 10; yield from key('CTRL', 'RELEASE'); yield from key('CTRL', 'PRESS', ctrl=True); assert mb.size % 10 == 0; yield from key('CTRL', 'RELEASE'); yield from end(); assert name() == 'Draw'
+    # Numbers: the size at once, the strength after moving up or down. The pointer does nothing meanwhile.
+    def typing(*ks):
+        for k in ks: ui.key(k); yield; yield
+    lvl = e.info['level']; ui.key('F'); yield; yield; yield from typing('ONE', 'NUMPAD_2', 'FIVE'); assert draw.size == 125; yield from go(70, 0); assert draw.size == 125; yield from typing('BACK_SPACE'); assert draw.size == 12; yield from typing('BACK_SPACE', 'BACK_SPACE'); assert draw.size > 200, 'the pointer again'; yield from typing('NINE', 'ZERO'); yield from end(); assert draw.size == 90 and st().B.name == 'Draw'
+    ui.key('F'); yield; yield; yield from go(0, 30); yield from typing('PERIOD', 'TWO', 'PERIOD', 'FIVE'); assert abs(draw.strength - .25) < 1e-6 and draw.size == 90; yield from typing('BACK_SPACE', 'BACK_SPACE', 'BACK_SPACE', 'SEVEN'); assert draw.strength == 1, 'the most'; yield from end('ESC'); assert draw.strength == kept and e.info['level'] == lvl
     # A size in the scene.
-    draw.use_locked_size = 'SCENE'; draw.unprojected_size = .3; old = draw.unprojected_size; ui.key('F'); yield; yield; ui.move(c[0] + 40, c[1]); yield; ui.key('RET'); yield; yield; assert old * 1.2 < draw.unprojected_size < old * 2, draw.unprojected_size; draw.use_locked_size = 'VIEW'; ui.move(*c); yield
+    draw.use_locked_size = 'SCENE'; draw.unprojected_size = .3; old = draw.unprojected_size; ui.key('F'); yield; yield; ui.move(c[0] + 40, c[1]); yield; ui.key('RET'); yield; yield; assert old * 1.2 < draw.unprojected_size < old * 2, draw.unprojected_size; ui.key('F'); yield; yield; yield from typing('PERIOD', 'FOUR'); yield from end(); assert abs(draw.unprojected_size - .4) < 1e-4, draw.unprojected_size; draw.use_locked_size = 'VIEW'; ui.move(*c); yield
     yield from key('SHIFT', 'PRESS', shift=True); assert name() == 'Smooth', 'the next time'
     # Another brush picked with Shift held stays for Shift.
     with C.temp_override(**view3d()): mod('brush').activate('PINCH')

@@ -73,7 +73,7 @@ adds those of the BBrush add-on:
 | Ctrl+Shift + click on the sculpt, beside it | Isolate or hide the polygroup; show everything |
 | Ctrl+W | New face set from the mask, which is cleared, or from what is visible |
 | Ctrl + plus / minus | Grow / shrink the polygroup under the pointer; beside the sculpt, the mask |
-| F, Shift+F, Ctrl+F | Drag sideways for the size, up or down for the strength: of the brush, of the Shift brush, of the mask brush. The first direction counts. Click to confirm, right click or Esc to cancel. When your keymap has another key for the size, that one |
+| F, Shift+F, Ctrl+F | Drag sideways for the size, up or down for the strength: of the brush, of the Shift brush, of the mask brush. The first direction counts. Ctrl snaps to tens of the size, tenths of the strength. Type a number to set the size, or after moving up or down the strength. Click or Enter to confirm, right click or Esc to cancel. When your keymap has another key for the size, that one |
 | Left, right arrow | Turn the brush's texture or alpha by 1°, with Shift by 15°, instead of changing the frame |
 | Shift + wheel, Ctrl + wheel | Blender's size of the Shift brush, of the mask brush. One for all brushes when Size is unified |
 | Right click | Brush menu. Shift + right button is left to other add-ons |
