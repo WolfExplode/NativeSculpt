@@ -183,7 +183,8 @@ struct BrushParams {
   float strength;  // 0..1
   float spacing;   // fraction of the diameter
   float pressureSize, pressureStrength;  // 0..1 influence
-  int carve;       // digging goes through: 1 with holes during the stroke, 2 with holes left to ns_carve()
+  int carve;       // digging goes through: 1 with holes during the stroke, 2 with holes left to ns_carve(). 3 and 4: the same, but
+                   // everything under the brush goes at once
 };
 
 struct M4 {
@@ -213,8 +214,10 @@ struct Dab {
   V3 aux;  // clay plane point / move delta
 };
 
+#include "swath.h"
+
 struct Session;
-static bool carvePatch(Session &s);  // see the end of remesh()
+static int carvePatch(Session &s, const Swath *cut = nullptr);  // as patch()
 
 struct Session : Stack {
   int nextUid = 1, nextStack = 2;
@@ -231,7 +234,7 @@ struct Session : Stack {
   BrushParams bp{};
   M4 vp{}, ivp{};
   float w = 1, h = 1;
-  float lastX = 0, lastY = 0, lastP = 1, carry = 0;
+  float lastX = 0, lastY = 0, lastP = 1, lastR = 0, carry = 0;
   bool haveLast = false;
   int dabs = 0;
   Undo rec;
@@ -264,6 +267,8 @@ struct Session : Stack {
   std::vector<V3> came;               // where these are, at the end of a piece
   float reach = 0;                    // radius of the last dab
   bool carves = false, crossed = false, stuck = false;  // stuck: some of it was held back
+  bool cuts = false;                  // straight through
+  Swath path;                         // where, and not done yet
   int pieces = 0;                     // steps this stroke has made already
   double cutCost = 0, cutAt = 0;      // seconds
 
@@ -1586,7 +1591,7 @@ struct Session : Stack {
     const int count = dabs;
     const BrushParams b = bp;
     if (active) endPiece(false);
-    if (carvePatch(*this)) {
+    if (carvePatch(*this) == 2) {
       if (pieces) undo.back().chain = true;
       pieces++;
       crossed = false;
@@ -1596,6 +1601,53 @@ struct Session : Stack {
     stuck = held;
     cutAt = seconds();
     cutCost = failed ? 1e9 : cutAt - t;  // not again before the end of the stroke
+  }
+
+  // The path on the screen while the stroke goes on. Mirrored parts are there too when they are cut along the same view.
+  Swath shownPath() const {
+    Swath r = path;
+    r.simplify();
+    const size_t n = r.segs.size();
+    for (int k = 1; k < r.nflip; k++) {
+      // Does the mirror leave the lines of sight where they are? Tried with the corners of the view, near and far.
+      auto see = [&](float x, float y, float z, V3 &q) { V3 p = r.ivp.persp({x, y, z}); float c; q = r.vp.persp(Swath::flip(p, r.flips[k]), &c); return c > 1e-6f && std::isfinite(q.x) && std::isfinite(q.y); };
+      bool same = true;
+      for (int i = 0; i < 4 && same; i++) {
+        V3 a, b;
+        same = see(i & 1 ? .5f : -.5f, i & 2 ? .5f : -.5f, 0.2f, a) && see(i & 1 ? .5f : -.5f, i & 2 ? .5f : -.5f, 0.99f, b) && std::fabs(a.x - b.x) < 2e-3f && std::fabs(a.y - b.y) < 2e-3f;
+      }
+      if (!same) continue;
+      for (size_t i = 0; i < n; i++) {
+        Swath::Seg s = r.segs[i];
+        V3 a, b;
+        if (!see(2 * s.ax / w - 1, 2 * s.ay / h - 1, 0.9f, a) || !see(2 * s.bx / w - 1, 2 * s.by / h - 1, 0.9f, b)) continue;
+        r.segs.push_back({(a.x + 1) * 0.5f * w, (a.y + 1) * 0.5f * h, s.ar, (b.x + 1) * 0.5f * w, (b.y + 1) * 0.5f * h, s.br});
+      }
+    }
+    return r;
+  }
+  // Takes away what is under the path. The mesh changes in place.
+  void cutPath() {
+    active = false;
+    int r = -1;
+    path.simplify();
+    try { r = carvePatch(*this, &path); } catch (...) { active = true; throw; }
+    active = true;
+    if (r == 2) undo.back().chain = pieces++ > 0;
+    if (r >= 0) path.segs.clear();
+  }
+  int cutSample(float x, float y, float pr) {
+    if (!canCarve()) { stuck = true; return 0; }
+    const float r = std::max(1.0f, bp.size * (1 - bp.pressureSize * (1 - pr)));
+    if (!haveLast) { path.segs.push_back({x, y, r, x, y, r}); haveLast = true; }
+    else {
+      if (std::hypot(x - lastX, y - lastY) < 0.5f) x = lastX, y = lastY, pr = lastP;
+      else path.segs.push_back({lastX, lastY, lastR, x, y, r});
+    }
+    if (lastX != x || lastY != y || path.segs.size() == 1) lastR = r;
+    lastX = x; lastY = y; lastP = pr;
+    dabs++;
+    return 1;
   }
 
   float alphaAt(float u, float v) const {  // both -1..1
@@ -1747,7 +1799,11 @@ struct Session : Stack {
     crossed = stuck = false;
     cutCost = cutAt = 0;
     if (b.carve) freshen();  // it goes by the normals from the first dab on
-    return startPiece(b);
+    startPiece(b);
+    cuts = carves && b.carve >= 3;
+    path.segs.clear();
+    if (cuts) { path.vp = vp; path.ivp = ivp; path.w = w; path.h = h; path.nflip = mirrors(path.flips); }
+    return true;
   }
   bool startPiece(const BrushParams &b) {
     bp = b;
@@ -1803,6 +1859,7 @@ struct Session : Stack {
   // Returns number of dabs applied by this sample.
   int strokeSample(float x, float y, float pr) {
     if (!active) return 0;
+    if (cuts) return cutSample(x, y, pr);
     int before = dabs;
     if (bp.type == B_MOVE) {
       if (!grab.ok) {
@@ -1864,11 +1921,16 @@ struct Session : Stack {
   }
   int strokeEnd(bool cancel) {
     if (!active) return 0;
+    if (cuts) {
+      if (cancel) path.segs.clear();
+      else if (!path.segs.empty() && bp.carve == 3) cutPath();
+      crossed = !path.segs.empty();
+    }
     int n = endPiece(cancel);
     if (cancel) {
       crossed = stuck = false;
       if (pieces) { doUndo(); redo.clear(); }
-    } else if (crossed && bp.carve == 1 && canCarve()) openHole(false);
+    } else if (crossed && !cuts && bp.carve == 1 && canCarve()) openHole(false);
     n += pieces;
     carves = false;
     return cancel ? 0 : n;
@@ -3653,7 +3715,7 @@ template <class F> static auto guard(F &&f, decltype(f()) bad) -> decltype(f()) 
 }
 #define S(x) (*(Session *)(x))
 
-API int ns_abi() { return 21; }
+API int ns_abi() { return 22; }
 API const char *ns_error() { return g_err.c_str(); }
 API void ns_init() { if (!g_pool) g_pool = new Pool(); }
 API void ns_shutdown() { delete g_pool; g_pool = nullptr; }
@@ -4461,6 +4523,17 @@ API int ns_edge_at(void *h, float x, float y, float px, float longer, float *o) 
     return (int)r;
   }, -1);
 }
+// The path of a stroke that cuts straight through: x, y, radius of both ends of each piece, in pixels. Returns their number.
+API int ns_swath(void *h, float *o, int most) {
+  return guard([&] {
+    Session &s = S(h);
+    if (!s.active || !s.cuts || s.path.segs.empty()) return 0;
+    Swath p = s.shownPath();
+    int n = std::min(most, (int)p.segs.size());
+    std::memcpy(o, p.segs.data(), n * sizeof(Swath::Seg));
+    return n;
+  }, -1);
+}
 // How the last stroke with carve ended: 0 all done, 1 a hole is left to ns_carve(), 2 the surface was held back, since
 // this sculpt was not remeshed or has levels, layers, a morph target or hidden parts.
 API int ns_carved(void *h) { return guard([&] { return S(h).crossed ? 1 : S(h).stuck ? 2 : 0; }, -1); }
@@ -4471,8 +4544,27 @@ API int ns_carve(void *h, int maps) {
     if (!s.crossed || s.active || !s.canCarve()) return 0;
     s.crossed = false;
     const int64_t was = s.serial;
-    int r = remesh(s, s.lv[0]->dyn->res, 0, 0, false, maps != 0);
-    if (r) for (size_t i = s.undo.size(); i-- > 0 && s.undo[i].id > was;) s.undo[i].chain = true;
+    int r;
+    const int res = s.lv[0]->dyn->res;
+    if (s.path.segs.empty()) r = remesh(s, res, 0, 0, false, maps != 0);
+    else {
+      std::vector<float> co;
+      std::vector<int> cv, off;
+      V3 lo{1e30f, 1e30f, 1e30f}, hi = lo * -1.0f;
+      for (auto &k : s.lv[0]->ch) {
+        if (k.deadV == k.v1 - k.v0) continue;
+        lo = {std::min(lo.x, k.lo.x), std::min(lo.y, k.lo.y), std::min(lo.z, k.lo.z)};
+        hi = {std::max(hi.x, k.hi.x), std::max(hi.y, k.hi.y), std::max(hi.z, k.hi.z)};
+      }
+      s.path.simplify();
+      s.path.mesh(lo, hi, co, cv, off);
+      s.path.segs.clear();
+      if (cv.empty()) return 0;
+      std::unique_ptr<Session> tool(createSession(co.data(), (int)co.size() / 3, cv.data(), off.data(), (int)off.size() - 1, nullptr, 0, nullptr));
+      const float one[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+      r = remesh(s, res, 0, 0, false, maps != 0, tool.get(), one, Remesher::SUBTRACT);
+    }
+    if (r && s.pieces) for (size_t i = s.undo.size(); i-- > 0 && s.undo[i].id > was;) s.undo[i].chain = true;
     return r;
   }, -1);
 }

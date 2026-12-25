@@ -158,14 +158,19 @@ Ctrl+Shift works as in ZBrush, so a box or lasso keeps the inside there:
 - With **X Symmetry**, hiding also uses the mirrored shape. Trimming cuts the half you draw on and mirrors that cut.
 
 **Carve** (in the tool header) is for brushes that dig in: Draw, Clay, Clay Strips, Inflate and Layer when they subtract, and Crease.
-Nothing changes until the brush gets to the far side. That stays where it is instead of being pushed out, and a hole opens there
-while you go on.
+It has two modes:
+
+- **Dig** works like the brush until that gets to the far side. The far side stays where it is instead of being pushed out, and a
+  hole opens there while you go on.
+- **Cut Through** is an eraser: everything under the brush goes, right through the sculpt along the view, whatever the strength and
+  falloff. You see it at once, and the mesh is cut when you release the button. The mask does not protect from it, and with
+  mirroring, parts that are cut from another direction only show then.
 
 - Holes need a sculpt made with DynaMesh: press **Remesh** once, also after opening the file again. On other meshes, and with
   subdivision levels, layers, a morph target or hidden parts, the brush stops at the far side and tells you why.
 - Only the place around the stroke is remeshed. A hole and its stroke are one step for undo.
-- With UVs, colors or vertex groups, and with Layer, the hole opens when you release the button.
-- Loose crumbs next to a new hole are removed, up to an eighth of the brush radius each way. Larger pieces that you cut out stay.
+- In Dig mode with UVs, colors or vertex groups, and with Layer, the hole opens when you release the button.
+- Dig removes loose crumbs next to a new hole, up to an eighth of the brush radius each way. Larger pieces that you cut out stay.
 
 **Levels:** changes on a low level keep the detail of the higher ones. Levels are the engine's own;
 Blender's Multires modifier is not used.

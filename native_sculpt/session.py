@@ -79,6 +79,7 @@ class Session:
         self.limit = obj.native_sculpt_write_level
         self.flushed = self.eng.info['version'] if not self.note else -1
         self.last_edit = self.last_flush = time.monotonic()
+        self.cutting = None  # the region of the stroke, for on_draw
         self.stroking = False  # the mouse is busy: no writing back, no other operators
         self.gesture = False
         self.parked = False   # the object has its real mesh for a moment, for a render or an export
@@ -495,15 +496,20 @@ class Session:
         return self._cut(lambda maps: self.eng.remesh(res, maps, **how))
 
     def stroke_end(self, cancel=False):
-        """Returns False when Carve had to stop at the far side."""
+        """Returns why Carve could not do its work, or an empty text."""
         self.eng.stroke_end(cancel)
-        left = self.eng.carved()
+        self.cutting = None
+        left, i = self.eng.carved(), self.eng.info
         if left == 'HOLE':
             try:
                 self._cut(self.eng.carve)
             except (EngineError, MemoryError) as e:
-                print('NativeSculpt: could not open the hole:', e)
-        return left != 'HELD'
+                return f'Carve: {e or "not enough memory"}'
+        elif left == 'HELD':
+            return 'Carve cannot open a hole: ' + (
+                'show everything first' if i['hidden'] else 'it needs a sculpt without subdivision levels, layers and morph target'
+                if i['levels'] > 1 or i['layers'] or i['morph_level'] >= 0 else 'press Remesh once, then it can')
+        return ''
 
     def boolean(self, cutters, op, res, **how):
         """Remesh together with other objects, as their modifiers show them."""
@@ -853,8 +859,14 @@ def on_draw():
     try:
         st = ctx.scene.native_sculpt
         s.renderer.use_lights(draw.lights(ctx.space_data.shading, o.active_material))
-        s.renderer.draw(r.perspective_matrix, r.view_matrix, s.world, surface_color(ctx, o), (ctx.region.width, ctx.region.height),
+        size = ctx.region.width, ctx.region.height
+        path = s.eng.swath() if s.stroking and s.cutting == now else ()
+        if len(path):  # what is about to be cut away is gone from this view already
+            draw.block(path, size, 0)
+        s.renderer.draw(r.perspective_matrix, r.view_matrix, s.world, surface_color(ctx, o), size,
                         face_set_opacity(ctx.space_data.overlay), wire_color(ctx, o))
+        if len(path):
+            draw.block(path, size, 1)
         if st.silhouette:
             s.renderer.silhouette(r.perspective_matrix, s.world, r.view_matrix, silhouette_box(ctx, st),
                                   (0.0, 0.0, 0.0), (0.8, 0.8, 0.8))
@@ -1070,7 +1082,8 @@ _carve = None  # as it is set, while Blender undoes
 @persistent
 def on_undo_pre(*_):
     global _carve
-    _carve = bpy.context.scene.native_sculpt.carve if current and bpy.context.scene else None
+    st = bpy.context.scene.native_sculpt if current and bpy.context.scene else None
+    _carve = st and (st.carve, st.carve_mode)
     if current:
         current.unlink()
 
@@ -1078,8 +1091,9 @@ def on_undo_pre(*_):
 def _keep_carve():
     """Like Blender's settings of brushes, it stays as it is when a stroke is undone."""
     c = bpy.context.scene
-    if _carve is not None and c and c.native_sculpt.carve != _carve:
-        c.native_sculpt.carve = _carve
+    st = c and c.native_sculpt
+    if _carve and st and (st.carve, st.carve_mode) != _carve:
+        st.carve, st.carve_mode = _carve
 
 
 @persistent

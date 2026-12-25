@@ -406,6 +406,17 @@ brush radius   per sample, off   on     longest pause   samples over 16 ms
 
 Before the far side is reached, a sample at 17M faces takes 0.25 instead of 0.17 ms (30 px) and 1.2 instead of 0.6 ms (75 px).
 
+Cut Through takes 0.02 ms per sample at any density, as the view only leaves out what is under the brush. The cut comes when the
+button is released, and takes as long as there is new wall to make, about 4 million points a second. Engine only, for a
+stroke along a third of the view with brushes of 15 to 90 px, through a flat slab, and through a ball of the same width:
+
+```
+faces     slab                 ball
+2M        120 -  170 ms        230 -  310 ms
+14 - 18M  800 - 1700 ms       1400 - 1900 ms
+27M                           2700 - 3800 ms
+```
+
 ## Stutters (2026-12-24)
 
 OpenGL, vsync off. The worst one was the regular write into the real mesh, which now goes straight to Blender's memory and waits

@@ -180,7 +180,10 @@ def _tool_settings(self, context):
         _blender_tool_settings(self, context)
         b = brush.active(context)
         if running() and context.mode == 'SCULPT' and b and brush.is_brush_tool(brush.tool(context)) and brush.kind(b) in brush.CARVES:
-            self.layout.prop(context.scene.native_sculpt, 'carve')
+            st, r = context.scene.native_sculpt, self.layout.row(align=True)
+            r.prop(st, 'carve')
+            if st.carve:
+                r.prop(st, 'carve_mode', text='')
 
 
 _blender_tool_settings = None

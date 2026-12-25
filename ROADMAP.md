@@ -25,7 +25,7 @@ is not slower than before.
 - Union, Subtract and Intersect with another object
 - Repairs broken meshes, and welds parts that are close to each other
 - Blur and Polish
-- Carve: brushes that dig in open holes instead of pushing the far side out
+- Carve: brushes that dig in open holes instead of pushing the far side out, or cut straight through
 - Next: keep polygroups apart, live preview of booleans
 
 **0.8 Part of Blender's Sculpt Mode** (built)

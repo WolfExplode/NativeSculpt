@@ -1379,6 +1379,35 @@ def test_carve_without_a_hole():
     e = wall(120, .15); p = surface(e); n = e.info['undo']; dig(e, 'DRAW', 60, carve=2); assert e.carved() == 'HOLE' and e.carve(True) and e.carved() == '' and euler(e) == 0 and e.info['undo'] == n + 1; assert e.undo() and (surface(e) == p).all() and e.redo() and euler(e) == 0
 
 
+def test_carve_through():
+    """Everything under the brush goes, along the view, at the end of the stroke. In place and as a boolean the same."""
+    path = [(200 + 4 * i, 300 + 30 * np.sin(i * .2)) for i in range(50)]; A, B = np.array(path)[:-1], np.array(path)[1:]; per = np.array([[1.8, 0, .6, 0], [.2, 1.9, -.5, 0], [-.3, .2, .9, 2.4], [-.3, .2, .95, 2.6]])
+    def off(e, m):  # pixels to the path
+        p = np.c_[ordered(e), np.ones(e.info['verts'])] @ m.T; p = (p[:, :2] / p[:, 3:] + 1) * 300; d = np.full(len(p), 1e9)
+        for a, b in zip(A, B): t = np.clip((p - a) @ (b - a) / ((b - a) ** 2).sum(), 0, 1); d = np.minimum(d, np.linalg.norm(p - a - t[:, None] * (b - a), axis=1))
+        return d
+    for m in (MVP, per):
+        sizes = []
+        for carve in (3, 4):
+            e = wall(150, 1); view(e, m); old = surface(e); n = e.info['undo']; e.stroke_begin('CLAY', size=25, strength=.01, invert=True, carve=carve)
+            for i, p in enumerate(path): e.stroke_sample(*p); assert e.info['faces'] == len(old)
+            s = e.swath(); assert 5 < len(s) < 50 and (s[:, 2] == 25).all() and np.allclose(s[-1, 3:5], path[-1]); e.stroke_end(); assert e.carved() == ('HOLE' if carve == 4 else ''); assert carve == 3 or e.carve(True) == 2
+            e.check(); q, p, v = solid(e); d = off(e, m); assert d.min() > 22.5 and euler(e) == 0; inner = np.linalg.norm(p, axis=1) < .97; assert inner.sum() > 1000 and np.percentile(np.abs(d[inner] - 25), 99) < 1.2
+            sizes.append(v); new = surface(e); assert e.info['undo'] == n + 1; e.undo(); e.check(); assert (surface(e) == old).all(); e.redo(); e.check(); assert (surface(e) == new).all()
+        assert abs(sizes[0] - sizes[1]) < .003 * sizes[0]
+    # Cancelled, mirrored, beside the sculpt, on one that cannot be cut, and with nothing left.
+    e = wall(100, 1); p = surface(e); e.stroke_begin('DRAW', size=30, invert=True, carve=3); e.stroke_sample(300, 300); e.stroke_end(True); assert (surface(e) == p).all() and e.carved() == '' and e.info['undo'] == 1
+    e.stroke_begin('DRAW', size=20, invert=True, carve=3, sym_x=3); e.stroke_sample(360, 350); assert len(e.swath()) == 4; e.stroke_end(); e.check(); assert euler(e) == -6, 'four holes'
+    n = e.info['undo']; e.stroke_begin('DRAW', size=20, invert=True, carve=3); e.stroke_sample(20, 20); e.stroke_end(); assert e.info['undo'] == n and e.carved() == ''
+    e.stroke_begin('DRAW', size=900, invert=True, carve=3); e.stroke_sample(300, 300); e.stroke_end(); assert e.carved() == 'HOLE'
+    try: e.carve(); assert False
+    except E.EngineError as x: assert 'left' in str(x)
+    e.check(); f = wall(0, 1); f.stroke_begin('DRAW', size=30, invert=True, carve=3); f.stroke_sample(300, 300); f.stroke_end(); assert f.carved() == 'HELD' and not f.info['undo']
+    # Strokes before it that were not remeshed yet, and a brush that builds up instead.
+    e = wall(150, 1); stroke(e, 'HOOK', ((350, 350), (520, 420)), size=30, strength=1); dig(e, 'DRAW', 3, carve=3); assert e.carved() == '' and euler(e) == 0
+    e = wall(100, 1); dig(e, 'DRAW', 5, carve=3, invert=False); assert euler(e) == 2 and ordered(e)[:, 2].max() > 1.05
+
+
 def test_remesh_carries_mask_groups_levels():
     e = fresh(3); shape = [(300, 0), (600, 0), (600, 600), (300, 600)]; e.mask_shape(shape); e.group_new(); e.mask_shape(shape); top = snap(e); a = e.layer_add('A'); e.morph_store(); e.set_level(1); n = e.info['faces']; assert e.remesh(100) == 1
     q, p, v = solid(e); m = e.mask_values(); g = e.groups(); c = p[q].mean(1)[:, 0]; i = e.info; assert i['levels'] == 1 and i['layers'] == 0 and i['morph_level'] < 0

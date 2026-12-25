@@ -48,7 +48,7 @@ def lib():
             'ns_view': (None, vp, vp, vp, f, f), 'ns_raycast': (i, vp, f, f, vp),
             'ns_falloff': (None, vp),
             'ns_radius_at': (f, vp, f, f, f, f),
-            'ns_stroke_begin': (i, vp, vp), 'ns_stroke_sample': (i, vp, f, f, f), 'ns_stroke_end': (i, vp, i), 'ns_carved': (i, vp), 'ns_carve': (i, vp, i),
+            'ns_stroke_begin': (i, vp, vp), 'ns_stroke_sample': (i, vp, f, f, f), 'ns_stroke_end': (i, vp, i), 'ns_carved': (i, vp), 'ns_swath': (i, vp, vp, i), 'ns_carve': (i, vp, i),
             'ns_transform_begin': (i, vp, i, vp), 'ns_transform_to': (i, vp, vp), 'ns_free_center': (i, vp, vp),
             'ns_edge_at': (i, vp, f, f, f, f, vp),
             'ns_undo': (i, vp), 'ns_redo': (i, vp), 'ns_divide': (i, vp, i), 'ns_cage': (i, vp), 'ns_delete_lower': (i, vp),
@@ -74,7 +74,7 @@ def lib():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 21:
+        if d.ns_abi() != 22:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d
@@ -241,7 +241,8 @@ class Engine:
                      spacing=0.1, pressure_size=0.0, pressure_strength=0.0, carve=0):
         """sym_x: X symmetry, or the sum of 1 for X, 2 for Y and 4 for Z. falloff: a name or an array of TABLE values.
         carve: a brush that digs leaves the far side alone, and makes a hole where it gets there. 1: during the stroke,
-        2: carved() tells at the end that carve() is needed, for a mesh with data to carry over."""
+        2: carved() tells at the end that carve() is needed, for a mesh with data to carry over. 3, 4: as 1 and 2, but
+        everything under the brush goes, right through the sculpt along the view, when the stroke ends."""
         if not isinstance(falloff, str):
             t = np.ascontiguousarray(falloff, np.float32)
             assert t.shape == (TABLE,)
@@ -256,6 +257,11 @@ class Engine:
 
     def stroke_end(self, cancel=False):
         return self._check(lib().ns_stroke_end(self.h, cancel))
+
+    def swath(self):
+        """What a stroke with carve 3 or 4 has gone over so far: rows of x, y, radius at both ends of a piece, in pixels."""
+        a = np.empty((4096, 6), np.float32)
+        return a[:self._check(lib().ns_swath(self.h, a.ctypes.data, len(a)))]
 
     def carved(self):
         """After a stroke with carve. '': all is done, 'HOLE': carve() has to open one, 'HELD': the surface stopped at

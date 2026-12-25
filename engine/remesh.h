@@ -1889,14 +1889,19 @@ static int remesh(Session &s, int res, float gap, float blur, bool polish, bool 
 
 bool Session::canCarve() const { return nl() == 1 && lv[0]->dyn && lv[0]->dyn->res > 0 && !mt && !hide && ls.layers.empty(); }
 // Only what changed, or nothing at all.
-static bool carvePatch(Session &s) {
+static int carvePatch(Session &s, const Swath *cut) {
   static const CellTable T;
-  if (!s.canCarve() || s.active) return false;
+  if (!s.canCarve() || s.active) return -1;
   const float blur = s.lv[0]->dyn->blur;
   const bool polish = s.lv[0]->dyn->polish;
   s.freshen();
-  if (patch(s, s.lv[0]->dyn->res, T, &s.came) != 2) return false;
+  int r = patch(s, s.lv[0]->dyn->res, T, &s.came, cut);
+  if (r < 0 && s.lv[0]->loose) {  // mostly empty places by now: tidy up, and once more
+    pack(s);
+    if (s.canCarve()) r = patch(s, s.lv[0]->dyn->res, T, &s.came, cut);
+  }
+  if (r != 2) return r;
   s.lv[0]->dyn->blur = blur;  // or the next remesh would smooth all of the sculpt
   s.lv[0]->dyn->polish = polish;
-  return true;
+  return r;
 }

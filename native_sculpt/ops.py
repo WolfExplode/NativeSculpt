@@ -219,7 +219,8 @@ class NS_OT_stroke(bpy.types.Operator):
         pen = event.is_tablet
         self.eng.stroke_begin(brush, size, strength, invert, B.symmetry(s.obj.data), falloff, spacing,
                               float(pen and b.use_pressure_size), float(pen and b.use_pressure_strength),
-                              0 if not st.carve else 2 if s.carried()[1] else 1)
+                              0 if not st.carve else s.carried()[1] + (3 if st.carve_mode == 'CUT' else 1))
+        s.cutting = self.region_ptr.as_pointer()
         self.begun = True
         self.title = 'Mask' if brush == 'MASK' else brush.replace('_', ' ').title()
         self.sample(event)
@@ -279,12 +280,9 @@ class NS_OT_stroke(bpy.types.Operator):
     def finish(self, context, cancel):
         s = session.current
         self.release(context)
-        if self.begun and not s.stroke_end(cancel):
-            i = self.eng.info
-            self.report({'WARNING'}, 'Carve stopped at the far side: ' + (
-                'show everything to open a hole' if i['hidden'] else
-                'holes need a sculpt without subdivision levels, layers and morph target'
-                if i['levels'] > 1 or i['layers'] or i['morph_level'] >= 0 else 'press Remesh once, then it can open holes'))
+        text = s.stroke_end(cancel) if self.begun else ''
+        if text:
+            self.report({'WARNING'}, text)
         s.stroking = False
         if not self.begun:
             return {'CANCELLED'}

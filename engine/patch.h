@@ -411,17 +411,24 @@ struct Patcher : Remesher {
     D.seen.zalloc(D.top.n);
     return true;
   }
-  void addBlock(int p) {
-    int b = D.nb++;
-    added.push_back({p, D.top[p]});
+  void addBlock(int p) { addBlocks(&p, 1); }
+  void addBlocks(const int *ps, size_t n) {
+    const int b0 = D.nb;
+    D.nb += (int)n;
     D.S.grow((size_t)D.nb * 8); D.first.grow((size_t)D.nb * 512);
     for (Buf<int> *q : {&D.at, &D.start, &D.cnt, &D.room, &D.loc, &D.loc2}) q->grow(D.nb);
-    std::memset(D.S.p + (size_t)b * 8, D.top[p] == -2 ? 255 : 0, 64);
-    std::memset(D.first.p + (size_t)b * 512, 0, 1024);
-    D.at[b] = p;
-    D.start[b] = D.idEnd; D.cnt[b] = D.room[b] = 0;
-    D.loc[b] = D.loc2[b] = -1;
-    D.top[p] = b;
+    for (size_t i = 0; i < n; i++) added.push_back({ps[i], D.top[ps[i]]});
+    pblocks((int64_t)n, 512, [&](int64_t x, int64_t y) {
+      for (int64_t i = x; i < y; i++) {
+        const int b = b0 + (int)i, p = ps[i];
+        std::memset(D.S.p + (size_t)b * 8, D.top[p] == -2 ? 255 : 0, 64);
+        std::memset(D.first.p + (size_t)b * 512, 0, 1024);
+        D.at[b] = p;
+        D.start[b] = D.idEnd; D.cnt[b] = D.room[b] = 0;
+        D.loc[b] = D.loc2[b] = -1;
+        D.top[p] = b;
+      }
+    });
   }
 
   // ---- which points of the lattice change
@@ -648,6 +655,81 @@ struct Patcher : Remesher {
     for (auto &f : flip) set(f[0], f[1], f[2] != 0);
   }
 
+  // Takes away everything under the path of a brush. Returns whether there was something.
+  const Swath *cut = nullptr;
+  bool erase() {
+    V3 org{(float)D.o[0] * 8, (float)D.o[1] * 8, (float)D.o[2] * 8};
+    auto where = [&](float x, float y, float z) { return (org + V3{x + 0.5f, y + 0.5f, z + 0.5f}) * h; };  // of a point of the lattice
+    constexpr int C = 8;  // blocks are looked at in groups of this many each way
+    const int g[3] = {(D.n[0] + C - 1) / C, (D.n[1] + C - 1) / C, (D.n[2] + C - 1) / C};
+    struct Found { std::vector<int> all, some, add, drop; };  // blocks to clear, to look at. Places inside: to make a block of, to clear
+    std::vector<Found> found((size_t)g[0] * g[1] * g[2]);
+    pfor((int)found.size(), 1, [&](int i) {
+      const int c[3] = {i % g[0] * C, i / g[0] % g[1] * C, i / g[0] / g[1] * C};
+      V3 m = where(c[0] * 8 + C * 4 - 0.5f, c[1] * 8 + C * 4 - 0.5f, c[2] * 8 + C * 4 - 0.5f);
+      const float r = C * 8 * 0.8661f * h, sl = cut->slack(m, r);
+      if (sl > 0 && cut->at(m) > (r + 4 * h) * sl) return;
+      Found &o = found[i];
+      thread_local std::vector<Swath::Seg> sg;
+      cut->near(m, r + 10 * h, sg);
+      if (sg.empty()) return;
+      for (int z = c[2]; z < std::min(c[2] + C, D.n[2]); z++) for (int y = c[1]; y < std::min(c[1] + C, D.n[1]); y++) for (int x = c[0]; x < std::min(c[0] + C, D.n[0]); x++) {
+        const int p = (int)place(x, y, z), b = D.top[p];
+        if (b == -1) continue;
+        if (b >= 0) { const uint64_t *S = points(b); uint64_t any = 0; for (int k = 0; k < 8; k++) any |= S[k]; if (!any) continue; }
+        V3 q = where(x * 8 + 3.5f, y * 8 + 3.5f, z * 8 + 3.5f);
+        const float e = 9.3f * h, s1 = cut->slack(q, e), f = s1 > 0 ? cut->at(q, nullptr, sg.data(), sg.size()) : 0;
+        if (f > e * s1) continue;
+        const bool whole = f < -e * s1;
+        (b >= 0 ? whole ? o.all : o.some : whole ? o.drop : o.add).push_back(b >= 0 ? b : p);
+      }
+    });
+    std::vector<int> all, some, add, drop;
+    for (auto &f : found) { all.insert(all.end(), f.all.begin(), f.all.end()); some.insert(some.end(), f.some.begin(), f.some.end()); add.insert(add.end(), f.add.begin(), f.add.end()); drop.insert(drop.end(), f.drop.begin(), f.drop.end()); }
+    std::sort(add.begin(), add.end());
+    if (!add.empty()) addBlocks(add.data(), add.size());
+    for (int p : add) some.push_back(D.top[p]);
+    std::unordered_map<int, size_t> was;  // a place changes sides only once
+    if (!drop.empty()) for (size_t i = 0; i < flips.size(); i++) was[flips[i].first] = i;
+    for (int p : drop) {
+      auto i = was.find(p);
+      if (i != was.end()) flips[i->second].second = -1; else flips.push_back({p, -2});
+      D.top[p] = -1;
+    }
+    std::vector<Bits> gone(some.size());
+    pfor((int)some.size(), 16, [&](int i) {
+      gone[i] = {};
+      const int p = D.at[some[i]], x = p % D.n[0] * 8, y = p / D.n[0] % D.n[1] * 8, z = p / D.n[0] / D.n[1] * 8;
+      const uint64_t *S = points(some[i]);
+      thread_local std::vector<Swath::Seg> sg;
+      cut->near(where(x + 3.5f, y + 3.5f, z + 3.5f), 6.1f * h, sg);
+      if (sg.empty()) return;
+      for (int k = 0; k < 8; k++) for (int j = 0; j < 8; j++) if (S[k] >> (j * 8) & 255) gone[i][k] |= (uint64_t)cut->inside8(where((float)x, (float)(y + j), (float)(z + k)), h, sg) << (j * 8);
+      for (int k = 0; k < 8; k++) gone[i][k] &= S[k];
+    });
+    bool any = !drop.empty();
+    auto clear = [&](int b, const Bits *m) {
+      uint64_t x = 0;
+      if (m) for (uint64_t k : *m) x |= k;
+      if (m && !x) return;
+      any = true;
+      int l = touchBlock(b);
+      for (int k = 0; k < 8; k++) { uint64_t t = m ? (*m)[k] : LS[l][k]; LS[l][k] &= ~t; LQ[l][k] |= t; }
+    };
+    for (int b : all) clear(b, nullptr);
+    for (size_t i = 0; i < some.size(); i++) clear(some[i], &gone[i]);
+    return any;
+  }
+  // Onto the wall of the cut, when that is closer than the old surface.
+  V3 ontoCut(V3 p, V3 n, V3 to, Src &src, const std::vector<Swath::Seg> &sg) const {
+    V3 g, q = p;
+    if (std::fabs(cut->at(p, &g, sg.data(), sg.size())) > 4 * h) return to;
+    for (int k = 0; k < 2; k++) { float f = cut->at(q, &g, sg.data(), sg.size()); q = q - g * std::clamp(f, -2 * h, 2 * h); }
+    if (dot(n, g) >= 0) return to;  // the wall looks into the cut
+    if (src.tri >= 0 && len2(to - p) <= len2(q - p) && cut->at(to, nullptr, sg.data(), sg.size()) > -0.05f * h) return to;
+    src = Src();
+    return q;
+  }
   // Beside a hole: takes away what is less than three points thick and within three steps of the given places. Else skins
   // and burrs, which the lattice cannot show whole, would be left as shreds.
   void trimSkins(const std::vector<V3> &at) {
@@ -994,7 +1076,16 @@ struct Patcher : Remesher {
         if (nwFirst[b] == nwFirst[b + 1]) return;
         thread_local Near q;
         load(b, q);
-        for (int i = nwFirst[b]; i < nwFirst[b + 1]; i++) np[i] = onto(b, q, np[i], nn[i], ns[i]);
+        thread_local std::vector<Swath::Seg> sg;
+        if (cut) {
+          int p = D.at[cb[b]];
+          V3 m{(float)((p % D.n[0] + D.o[0]) * 8 + 4), (float)((p / D.n[0] % D.n[1] + D.o[1]) * 8 + 4), (float)((p / D.n[0] / D.n[1] + D.o[2]) * 8 + 4)};
+          cut->near(m * h, 16 * h, sg);
+        }
+        for (int i = nwFirst[b]; i < nwFirst[b + 1]; i++) {
+          V3 to = onto(b, q, np[i], nn[i], ns[i]);
+          np[i] = cut ? ontoCut(np[i], nn[i], to, ns[i], sg) : to;
+        }
       });
     };
     relax(0.7f, false);
@@ -1011,33 +1102,37 @@ struct Patcher : Remesher {
     return a;
   }
   static constexpr int NEW_V = CHUNK_FACES + 512;
-  // An empty chunk at the end.
-  int addChunk() {
-    int c = (int)B.ch.size(), g = c / 32;
-    Chunk k;
-    k.f0 = B.nf; k.f1 = B.nf + CHUNK_FACES;
-    k.v0 = B.nv; k.v1 = B.nv + NEW_V;
-    k.deadF = CHUNK_FACES; k.deadV = NEW_V;
-    k.r0 = B.vfEnd; k.room = NEW_V * 5;
-    k.lo = {1e30f, 1e30f, 1e30f}; k.hi = k.lo * -1.0f;
-    B.nf = k.f1; B.nv = k.v1; B.nc = B.nf * 4; B.vfEnd += k.room;
+  // Empty chunks at the end. Returns the first of them.
+  int addChunks(int n) {
+    const int c0 = (int)B.ch.size(), f0 = B.nf, v0 = B.nv, r0 = B.vfEnd, ROOM = NEW_V * 5;
+    B.nf += n * CHUNK_FACES; B.nv += n * NEW_V; B.nc = B.nf * 4; B.vfEnd += n * ROOM;
     B.fv.grow(B.nc); B.vf.grow(B.vfEnd);
-    std::fill(B.fv.p + (size_t)k.f0 * 4, B.fv.p + (size_t)k.f1 * 4, k.v0);
-    std::fill(B.vf.p + k.r0, B.vf.p + B.vfEnd, 0);
     B.P.grow(B.nv); B.N.grow(B.nv); B.D.grow(B.nv); B.M.grow(B.nv); B.vfo.grow(B.nv); B.vn.grow(B.nv); B.vk.grow(B.nv);
     D.P.grow(B.nv); D.cell.grow(B.nv); D.flag.grow(B.nv);
-    for (int v = k.v0; v < k.v1; v++) { B.P[v] = B.D[v] = D.P[v] = NOWHERE; B.N[v] = {0, 0, 1}; B.M[v] = 0; B.vfo[v] = k.r0; B.vn[v] = B.vk[v] = D.flag[v] = 0; D.cell[v] = 0; }
-    if (s.grp) {
-      s.grp->F.grow(B.nf);
-      std::fill(s.grp->F.p + k.f0, s.grp->F.p + k.f1, (uint16_t)1);
+    if (s.grp) s.grp->F.grow(B.nf);
+    for (int i = 0; i < n; i++) {
+      Chunk k;
+      k.f0 = f0 + i * CHUNK_FACES; k.f1 = k.f0 + CHUNK_FACES;
+      k.v0 = v0 + i * NEW_V; k.v1 = k.v0 + NEW_V;
+      k.deadF = CHUNK_FACES; k.deadV = NEW_V;
+      k.r0 = r0 + i * ROOM; k.room = ROOM;
+      k.lo = {1e30f, 1e30f, 1e30f}; k.hi = k.lo * -1.0f;
+      const int g = (c0 + i) / 32;
+      B.ch.push_back(k);
+      B.box.push_back({k.lo, k.hi});
+      if (g >= (int)B.group.size()) { B.group.push_back({k.lo, k.hi}); B.regroup.push_back(1); }
+      B.regroup[g] = 1;
+      for (auto *x : {&B.moved, &B.draw, &B.up, &B.dirtyD, &B.topo}) x->push_back(1);
+      B.since.push_back(0);
     }
-    B.ch.push_back(k);
-    B.box.push_back({k.lo, k.hi});
-    if (g >= (int)B.group.size()) { B.group.push_back({k.lo, k.hi}); B.regroup.push_back(1); }
-    B.regroup[g] = 1;
-    for (auto *x : {&B.moved, &B.draw, &B.up, &B.dirtyD, &B.topo}) x->push_back(1);
-    B.since.push_back(0);
-    return c;
+    pfor(n, 1, [&](int i) {
+      const Chunk &k = B.ch[c0 + i];
+      std::fill(B.fv.p + (size_t)k.f0 * 4, B.fv.p + (size_t)k.f1 * 4, k.v0);
+      std::fill(B.vf.p + k.r0, B.vf.p + k.r0 + ROOM, 0);
+      for (int v = k.v0; v < k.v1; v++) { B.P[v] = B.D[v] = D.P[v] = NOWHERE; B.N[v] = {0, 0, 1}; B.M[v] = 0; B.vfo[v] = k.r0; B.vn[v] = B.vk[v] = D.flag[v] = 0; D.cell[v] = 0; }
+      if (s.grp) std::fill(s.grp->F.p + k.f0, s.grp->F.p + k.f1, (uint16_t)1);
+    });
+    return c0;
   }
   std::unique_ptr<Patch> commit() {
     // The faces that go: those around the vertices that go, each counted at the first of them.
@@ -1103,22 +1198,29 @@ struct Patcher : Remesher {
     };
     V3 lo{1e30f, 1e30f, 1e30f}, hi = lo * -1.0f;
     for (size_t i = 0; i < np.n; i++) { V3 p = np[i]; lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)}; hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)}; }
+    int spare0 = 0, spare1 = 0;  // chunks made at once, when many are needed
     auto more = [&]() -> int {
-      int best = -1;
-      for (int c = 0; c < (int)B.ch.size(); c++) {
+      int best = spare0 < spare1 ? spare0++ : -1;
+      if (best < 0) for (int c = 0; c < (int)B.ch.size(); c++) {
         const Chunk &k = B.ch[c];
         if (k.deadF < 512 || k.deadV < 640 || num.count(c)) continue;
         bool empty = k.deadF == k.f1 - k.f0;
         if (!empty && (k.lo.x > hi.x || k.lo.y > hi.y || k.lo.z > hi.z || k.hi.x < lo.x || k.hi.y < lo.y || k.hi.z < lo.z)) continue;
         if (best < 0 || k.deadF > B.ch[best].deadF) best = c;
       }
-      if (best < 0) best = addChunk();
+      if (best < 0) best = addChunks(1);
       int r = use(best);
       const Chunk &k = B.ch[best];
       for (int f = k.f0; f < k.f1; f++) if (B.dead(f)) room[r].f.push_back(f);
       for (int v = k.v0; v < k.v1; v++) if (!B.vn[v]) room[r].v.push_back(v);
       return r;
     };
+    {
+      int64_t want = (int64_t)lateF.size(), wantV = (int64_t)nw.size();
+      for (auto &r : room) { want -= (int64_t)(r.f.size() - r.nf); wantV -= (int64_t)r.v.size(); }
+      want = std::max(want / CHUNK_FACES, wantV / NEW_V);
+      if (want > 8) { spare0 = addChunks((int)want); spare1 = spare0 + (int)want; }
+    }
     for (int i : lateF) { int r = anyRoom(true); if (r < 0) r = more(); faceAt[i] = takeF(r); faceIn[i] = r; }
     for (int i = 0; i < (int)nw.size(); i++) {
       for (int k = aroundFirst[i]; k < aroundFirst[i + 1] && vertAt[i] < 0; k++) vertAt[i] = takeV(faceIn[aroundFace[k]]);
@@ -1267,8 +1369,8 @@ struct Patcher : Remesher {
 };
 
 // Returns 0: nothing changed, 2: done, -1: this has to be done the other way.
-// hole: where a stroke came out on the far side. Then also when so much has changed that doing all would be as fast.
-static int patch(Session &s, int res, const CellTable &T, const std::vector<V3> *hole = nullptr) {
+// cut: takes that away as well. hole: where a stroke came out on the far side. Then also when so much has changed that doing all would be as fast.
+static int patch(Session &s, int res, const CellTable &T, const std::vector<V3> *hole = nullptr, const Swath *cut = nullptr) {
   if (s.nl() != 1 || s.mt || s.hide || !s.ls.layers.empty()) return -1;
   Level &B = s.L();
   if (!B.dyn || !B.dyn->live || B.dyn->res != res || !B.closed || !B.quads) return -1;
@@ -1279,11 +1381,16 @@ static int patch(Session &s, int res, const CellTable &T, const std::vector<V3> 
   if (B.nf > 190000000 || B.vf.n > 1900000000) return -1;
   fitPlaces(s);
   Patcher p(s, T);
-  if (!p.findMoves()) { std::fill(B.since.begin(), B.since.end(), 0); return 0; }
-  if (!p.fitGrid()) return -1;
-  p.mark();
-  if (!p.wind()) return -1;
-  if (hole) p.trimSkins(*hole);
+  p.cut = cut;
+  bool moves = p.findMoves();
+  if (!moves && !cut) { std::fill(B.since.begin(), B.since.end(), 0); return 0; }
+  if (moves) {
+    if (!p.fitGrid()) return -1;
+    p.mark();
+    if (!p.wind()) return -1;
+    if (hole && !cut) p.trimSkins(*hole);
+  }
+  if (cut && !p.erase() && !moves) return 0;
   p.specks();
   if (!p.makeCellsHere() || !p.build()) return -1;
   if (p.nf.empty() && p.removed.size() >= (size_t)B.verts()) return -1;  // nothing would be left

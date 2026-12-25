@@ -123,6 +123,10 @@ class NSSettings(bpy.types.PropertyGroup):
                                            'face set. Lower values make more face sets')
     carve: BoolProperty(name='Carve', description='Brushes that dig in leave the far side alone instead of pushing it out, and open a hole '
                         'where they get there. Holes need a sculpt made with Remesh (DynaMesh)')
+    carve_mode: EnumProperty(name='Carve Mode', items=[
+        ('DIG', 'Dig', 'Work like the brush, and open a hole where it gets to the far side'),
+        ('CUT', 'Cut Through', 'Take away everything under the brush, right through the sculpt along the view. '
+         'Strength and falloff do not matter')])
     divide_smooth: BoolProperty(name='Smooth', default=True,
                                 description='Smooth the surface when dividing. Off: divide without changing the shape')
     remesh_res: IntProperty(name='Resolution', default=128, min=8, max=4096, soft_min=16, soft_max=1024,

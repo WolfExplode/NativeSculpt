@@ -1024,7 +1024,16 @@ def test_carve():
     def colored(): o = slab(); me = mesh(o); c = me.color_attributes.new('Col', 'FLOAT_COLOR', 'POINT'); k = np.ones((len(me.vertices), 4), np.float32); k[:, 0] = coords(o)[:, 0] > 0; c.data.foreach_set('color', k.ravel()); return o
     o = fresh(24, 0, colored); front_view(); st().carve = True; st().size = 80; st().remesh_res = 100; op('remesh'); yield; n = cur().eng.info['undo']; yield from dig(ui); assert cur().eng.info['undo'] == n + 1; S().end(); me = mesh(o); valid(me); assert euler(me) == 0
     k = np.empty(len(me.vertices) * 4, np.float32); me.color_attributes['Col'].data.foreach_get('color', k); x = coords(o)[:, 0]; assert ((k[::4] > .5) == (x > 0))[np.abs(x) > .1].all()
-    fresh(24, 0, slab); st().carve = False; yield
+    # Straight through: gone from the view while the button is down, and then for good.
+    o = fresh(24, 0, slab); front_view(); st().carve = True; st().carve_mode = 'CUT'; st().size = 80; st().remesh_res = 150; x, y = center(); path = [(x - 100 + 10 * i, y + 30 * np.sin(i * .5)) for i in range(20)]
+    ui.move(*path[0]); yield; ui.ev('LEFTMOUSE', 'PRESS', alt=True); yield
+    for q in path[1:]: ui.move(*q, alt=True); yield
+    ui.ev('LEFTMOUSE', 'RELEASE', alt=True); yield; assert cur().eng.carved() == 'HELD' and cur().eng.info['undo'] == 0; op('remesh'); redraw(2); n = cur().eng.info['faces']
+    ui.move(*path[0]); yield; ui.ev('LEFTMOUSE', 'PRESS', alt=True); yield
+    for q in path[1:]: ui.move(*q, alt=True); yield
+    assert cur().stroking and cur().eng.info['faces'] == n and len(cur().eng.swath()); a = pixels('carve_cut'); ui.ev('LEFTMOUSE', 'RELEASE', alt=True); yield; yield; assert cur().eng.info['faces'] != n; b = pixels('carve_cut_done'); d = np.abs(a - b).max(-1); assert (d > .1).mean() < 3e-3, "only the rim"
+    op('undo'); assert st().carve_mode == 'CUT' and cur().eng.info['faces'] == n; op('redo'); S().end(); valid(mesh(o)); assert closed(mesh(o)) and euler(mesh(o)) == 0
+    fresh(24, 0, slab); st().carve = False; st().carve_mode = 'DIG'; yield
 
 
 def test_remesh():

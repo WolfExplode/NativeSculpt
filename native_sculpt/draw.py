@@ -2,6 +2,7 @@
 """Chunked viewport drawing through Blender's gpu module."""
 import gpu
 import numpy as np
+from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
 
 from .engine import lib
@@ -157,6 +158,39 @@ def shader(kind='SCULPT', source='VBO'):
         info.fragment_source('void main() { out_color = vec4(color.rgb, 1.0); }' if kind == 'SHADE' else WIRE if wire else FRAG)
         _shaders[kind, source] = gpu.shader.create_from_info(info)
     return _shaders[kind, source]
+
+
+def block(path, size, depth):
+    """Only sets the depth, 0 nearest to 1 farthest, where a round brush went over the screen. path: see Engine.swath."""
+    t = np.linspace(0, 2 * np.pi, 49, dtype=np.float32)
+    ring = np.stack([np.cos(t), np.sin(t)], -1)
+    tris = []
+    for p, r in ((path[:, :2], path[:, 2]), (path[:, 3:5], path[:, 5])):
+        c = np.repeat(p[:, None], 48, 1)
+        o = p[:, None] + ring * r[:, None, None]
+        tris.append(np.stack([c, o[:, :-1], o[:, 1:]], 2).reshape(-1, 2))
+    a, b, ra, rb = path[:, :2], path[:, 3:5], path[:, 2:3], path[:, 5:6]
+    d = b - a
+    n = np.stack([-d[:, 1], d[:, 0]], -1) / np.maximum(1e-6, np.linalg.norm(d, axis=1))[:, None]
+    q = [a + n * ra, a - n * ra, b - n * rb, b + n * rb]
+    tris.append(np.stack([q[0], q[1], q[2], q[0], q[2], q[3]], 1).reshape(-1, 2))
+    p = np.concatenate(tris)
+    p = np.concatenate([p / np.array(size, np.float32) * 2 - 1, np.full((len(p), 1), depth * 2 - 1, np.float32)], 1).astype(np.float32)
+    sh = gpu.shader.from_builtin('UNIFORM_COLOR')
+    sh.bind()
+    sh.uniform_float('color', (0, 0, 0, 1))
+    batch = batch_for_shader(sh, 'TRIS', {'pos': p})
+    gpu.state.depth_test_set('ALWAYS')
+    gpu.state.depth_mask_set(True)
+    gpu.state.face_culling_set('NONE')
+    gpu.state.color_mask_set(False, False, False, False)
+    with gpu.matrix.push_pop(), gpu.matrix.push_pop_projection():
+        gpu.matrix.load_identity()
+        gpu.matrix.load_projection_matrix(Matrix.Identity(4))
+        batch.draw(sh)
+    gpu.state.color_mask_set(True, True, True, True)
+    gpu.state.depth_mask_set(False)
+    gpu.state.depth_test_set('NONE')
 
 
 class LevelBuffers:
