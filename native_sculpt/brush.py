@@ -183,14 +183,15 @@ def falloff(b):
     return np.array([c.evaluate(c.curves[0], 1 - x) for x in _x.tolist()], np.float32).clip(0, 1)
 
 
-def _owner(context, b, unified):
+def owner(context, b, unified):
+    """What has the size or strength: the brush, or the settings for all brushes."""
     ups = context.tool_settings.sculpt.unified_paint_settings
     return ups if getattr(ups, unified) else b
 
 
 def pixels(context, b):
     """Radius on the screen. Not for brushes with a size in the scene."""
-    return max(1.0, _owner(context, b, 'use_unified_size').size / 2)
+    return max(1.0, owner(context, b, 'use_unified_size').size / 2)
 
 
 def resize(context, by):
@@ -198,7 +199,7 @@ def resize(context, by):
     b = active(context)
     if b is None:
         return
-    o = _owner(context, b, 'use_unified_size')
+    o = owner(context, b, 'use_unified_size')
     if o.use_locked_size == 'SCENE':
         bpy.ops.brush.scale_size(scalar=1.1 if by > 0 else 1 / 1.1)
     else:
@@ -207,7 +208,7 @@ def resize(context, by):
 
 def radius(context, b, eng, point, scale):
     """Radius in pixels at a point of the surface."""
-    o = _owner(context, b, 'use_unified_size')
+    o = owner(context, b, 'use_unified_size')
     if o.use_locked_size != 'SCENE':
         return pixels(context, b)
     one = eng.radius_at(point, 1.0) * scale
@@ -215,7 +216,7 @@ def radius(context, b, eng, point, scale):
 
 
 def strength(context, b):
-    return _owner(context, b, 'use_unified_strength').strength
+    return owner(context, b, 'use_unified_strength').strength
 
 
 def image(b):

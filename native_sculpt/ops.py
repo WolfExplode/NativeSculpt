@@ -212,6 +212,7 @@ class NS_OT_stroke(bpy.types.Operator):
         if brush not in {'MOVE', 'HOOK'} and b.use_smooth_stroke:  # those have to stay under the pointer
             self.length = b.smooth_stroke_radius
         s.use_alpha(B.image(b) or st.alpha)
+        self.eng.turn_alpha(b.texture_slot.angle)
         s.last_hit = s.obj.matrix_world @ Vector(hit[:3].tolist())
         pen = event.is_tablet
         self.eng.stroke_begin(brush, size, strength, invert, B.symmetry(s.obj.data), falloff, spacing,
@@ -416,7 +417,7 @@ class NS_OT_morph(NeedsSession, bpy.types.Operator):
 
     @classmethod
     def description(cls, context, p):
-        return next(i.description for i in cls.bl_rna.properties['op'].enum_items if i.identifier == p.op)
+        return next(i.description for i in p.bl_rna.properties['op'].enum_items if i.identifier == p.op)
 
     def execute(self, context):
         s = session.current
@@ -455,7 +456,7 @@ class NS_OT_mask(NeedsSession, bpy.types.Operator):
 
     @classmethod
     def description(cls, context, p):
-        return next(i.description for i in cls.bl_rna.properties['op'].enum_items if i.identifier == p.op)
+        return next(i.description for i in p.bl_rna.properties['op'].enum_items if i.identifier == p.op)
 
     def execute(self, context):
         session.current.eng.mask(self.op)
@@ -474,7 +475,7 @@ class NS_OT_layer(NeedsSession, bpy.types.Operator):
 
     @classmethod
     def description(cls, context, p):
-        return next(i.description for i in cls.bl_rna.properties['op'].enum_items if i.identifier == p.op)
+        return next(i.description for i in p.bl_rna.properties['op'].enum_items if i.identifier == p.op)
 
     def execute(self, context):
         s, wm = session.current, context.window_manager
@@ -574,7 +575,7 @@ class NS_OT_vertex_group(NeedsSession, bpy.types.Operator):
 
     @classmethod
     def description(cls, context, p):
-        return (next(i.description for i in cls.bl_rna.properties['op'].enum_items if i.identifier == p.op)
+        return (next(i.description for i in p.bl_rna.properties['op'].enum_items if i.identifier == p.op)
                 + '. With subdivision levels, vertex groups are only as fine as level 1')
 
     def invoke(self, context, event):
@@ -589,7 +590,7 @@ class NS_OT_vertex_group(NeedsSession, bpy.types.Operator):
             for n in names:
                 p = menu.layout.operator('native_sculpt.vertex_group', text=n, icon='GROUP_VERTEX', translate=False)
                 p.op, p.name = op, n
-        context.window_manager.popup_menu(draw, title=self.bl_rna.properties['op'].enum_items[op].name)
+        context.window_manager.popup_menu(draw, title=self.properties.bl_rna.properties['op'].enum_items[op].name)
         return {'FINISHED'}
 
     def execute(self, context):
@@ -710,16 +711,18 @@ class NS_OT_group(NeedsSession, bpy.types.Operator):
     op: EnumProperty(items=[
         ('NEW', 'Group', 'Make a face set from the mask and clear the mask. Without a mask: from what is visible'),
         ('PARTS', 'Auto Groups', 'Give every connected part its own face set'),
+        ('NORMALS', 'Group by Normals', 'Give every side its own face set: connected faces that point the same way, up to Max Angle'),
         ('CLEAR', 'Remove', 'Give everything the same face set')])
 
     @classmethod
     def description(cls, context, p):
-        return next(i.description for i in cls.bl_rna.properties['op'].enum_items if i.identifier == p.op)
+        return next(i.description for i in p.bl_rna.properties['op'].enum_items if i.identifier == p.op)
 
     def execute(self, context):
         s = session.current
         try:
-            r = {'NEW': s.eng.group_new, 'PARTS': s.eng.group_parts, 'CLEAR': s.eng.group_clear}[self.op]()
+            r = {'NEW': s.eng.group_new, 'PARTS': s.eng.group_parts, 'CLEAR': s.eng.group_clear,
+                 'NORMALS': lambda: s.eng.group_normals(math.degrees(context.scene.native_sculpt.group_angle))}[self.op]()
         except EngineError as x:
             self.report({'WARNING'}, str(x))
             return {'CANCELLED'}
@@ -876,6 +879,13 @@ def own_keys(km):
     """The user's keys of Blender's Sculpt Mode, whatever they are, for what the engine does instead."""
     theirs = bpy.context.window_manager.keyconfigs.user.keymaps.get('Sculpt')
     seen = set()
+    # The key for the brush's size, F in Blender, does size and strength. With Shift or Ctrl for the brush that they pick.
+    for k in list(theirs.keymap_items) if theirs else ():
+        if k.active and k.idname == 'wm.radial_control' and k.properties.data_path_primary == 'tool_settings.sculpt.brush.size' and not (
+                k.any or k.ctrl or k.shift or k.alt or k.oskey or k.key_modifier != 'NONE') and k.type not in {i[0] for i in seen}:
+            for what, ctrl, shift in (('CHOSEN', 0, 0), ('SHIFT', 0, 1), ('MASK', 1, 0)):
+                _key(km, 'native_sculpt.adjust', k.type, {'what': what}, ctrl=ctrl, shift=shift)
+                seen.add((k.type, 'PRESS', False, ctrl, shift, 0, 0, 'NONE'))
     for k in list(theirs.keymap_items) if theirs else ():
         new = INSTEAD[k.idname](k.properties) if k.active and k.idname in INSTEAD else None
         on = k.type, k.value, k.any, k.ctrl, k.shift, k.alt, k.oskey, k.key_modifier
@@ -897,6 +907,9 @@ def bbrush_keys(km):
     for a, b, shrink in (('EQUAL', 'NUMPAD_PLUS', False), ('MINUS', 'NUMPAD_MINUS', True)):
         _key(km, 'native_sculpt.grow', a, {'shrink': shrink}, ctrl=True)
         _key(km, 'native_sculpt.grow', b, {'shrink': shrink}, ctrl=True)
+    for k, way in (('LEFT_ARROW', 1), ('RIGHT_ARROW', -1)):  # as in Photoshop
+        _key(km, 'native_sculpt.turn', k, {'degrees': way}, repeat=True)
+        _key(km, 'native_sculpt.turn', k, {'degrees': 15 * way}, shift=True, repeat=True)
     size_keys(km)
     # Shift alone is left to other add-ons. Also without a session: BBrush brought this menu, a keymap may lack it.
     for ctrl, shift, alt in ((0, 0, 0), (1, 0, 0), (0, 0, 1), (1, 1, 0), (1, 0, 1), (0, 1, 1), (1, 1, 1)):
@@ -994,6 +1007,9 @@ def unregister():
     if _cursor is not None:
         bpy.types.WindowManager.draw_cursor_remove(_cursor)
         _cursor = None
+    if bpy.app.timers.is_registered(hide_turned):
+        bpy.app.timers.unregister(hide_turned)
+    hide_turned()
     drop_keys()
     for c in reversed(CLASSES):
         bpy.utils.unregister_class(c)
@@ -1043,3 +1059,181 @@ class NS_OT_radial(NeedsSession, bpy.types.Operator):
 
 
 CLASSES += (NS_OT_radial,)
+
+
+class NS_OT_adjust(NeedsSession, bpy.types.Operator):
+    """The first direction counts until the end, so that setting one leaves the other alone."""
+    bl_idname = 'native_sculpt.adjust'
+    bl_label = 'Adjust Size or Strength'
+    bl_description = 'Drag left or right for the size of the brush, up or down for its strength'
+    what: EnumProperty(name='Brush', options={'SKIP_SAVE'}, items=[
+        ('CHOSEN', 'Chosen Brush', ''), ('SHIFT', 'Shift Brush', 'The brush used while holding Shift'),
+        ('MASK', 'Mask Brush', 'The brush used while holding Ctrl')])
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and context.region_data is not None and B.active(context) is not None
+
+    def invoke(self, context, event):
+        s, sc = session.current, context.tool_settings.sculpt
+        what = '' if self.what == 'CHOSEN' else self.what
+        if what:
+            held.lend(context, what)
+        else:
+            held.rest()
+        held.stroke(what)  # the brush stays, also when the key is let go before the end
+        b = self.brush = B.active(context)
+        self.region, self.ui = context.region, context.preferences.system.ui_scale
+        self.at = event.mouse_region_x, event.mouse_region_y
+        s.renderer.update()
+        s.eng.set_view(context.region_data.perspective_matrix @ s.obj.matrix_world, self.region.width, self.region.height)
+        hit = s.eng.raycast(*self.at)
+        self.radius = self.pixels = (B.pixels(context, b) if hit is None else
+                                     B.radius(context, b, s.eng, hit[:3], s.obj.matrix_world.median_scale))
+        self.sizes, self.strengths = B.owner(context, b, 'use_unified_size'), B.owner(context, b, 'use_unified_strength')
+        self.size_prop = 'unprojected_size' if self.sizes.use_locked_size == 'SCENE' else 'size'
+        self.old = getattr(self.sizes, self.size_prop), self.strengths.strength
+        self.way = ''
+        self.cursor, sc.show_brush = sc.show_brush, False  # Blender's circle follows the pointer, this one stays
+        context.window.cursor_modal_set('SCROLL_XY')
+        self.handle = bpy.types.SpaceView3D.draw_handler_add(self.draw_brush, (), 'WINDOW', 'POST_PIXEL')
+        context.window_manager.modal_handler_add(self)
+        self.region.tag_redraw()
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
+            self.drag(context, event.mouse_region_x - self.at[0], event.mouse_region_y - self.at[1])
+        elif event.type in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS':
+            self.close(context, event)
+            return {'FINISHED'}
+        elif event.type in {'RIGHTMOUSE', 'ESC'} and event.value == 'PRESS':
+            setattr(self.sizes, self.size_prop, self.old[0])
+            self.strengths.strength = self.old[1]
+            self.close(context, event)
+            return {'CANCELLED'}
+        return {'RUNNING_MODAL'}
+
+    def drag(self, context, dx, dy):
+        dead = 6 * self.ui  # pixels until the direction is clear
+        if not self.way:
+            if max(abs(dx), abs(dy)) <= dead:
+                return
+            self.way = 'SIZE' if abs(dx) >= abs(dy) else 'STRENGTH'
+            context.window.cursor_modal_set('SCROLL_X' if self.way == 'SIZE' else 'SCROLL_Y')
+        d = dx if self.way == 'SIZE' else dy
+        d = math.copysign(max(0, abs(d) - dead), d)
+        if self.way == 'SIZE':
+            self.pixels = min(max(1, self.radius + d), 5000)
+            if self.size_prop == 'size':
+                self.sizes.size = round(2 * self.pixels)
+            else:
+                self.sizes.unprojected_size = self.old[0] * self.pixels / self.radius
+        else:
+            self.strengths.strength = min(max(0, self.old[1] + d / (200 * self.ui)), max(1, self.old[1]))
+        context.area.tag_redraw()
+
+    def close(self, context, event=None):
+        if self.handle:
+            bpy.types.SpaceView3D.draw_handler_remove(self.handle, 'WINDOW')
+            self.handle = None
+        context.tool_settings.sculpt.show_brush = self.cursor
+        context.window.cursor_modal_restore()
+        if event:
+            held.update(event)
+        held.stroke(None)
+
+    def cancel(self, context):
+        self.close(context)
+
+    def draw_brush(self):
+        if bpy.context.region != self.region:
+            return
+        size = f'Size {round(2 * self.pixels)} px'
+        strength = f'Strength {self.strengths.strength:.2f}'
+        draw_disc(self.region, self.at, self.pixels, self.brush, self.strengths.strength, [
+            self.brush.name, *([size] if self.way != 'STRENGTH' else []), *([strength] if self.way != 'SIZE' else [])])
+
+
+def draw_disc(region, at, r, brush, strength, text, angle=None):
+    """A brush held still, with text on it. The stronger, the more solid. With an angle also where its texture's top is."""
+    (x, y), n, ui = at, 64, bpy.context.preferences.system.ui_scale
+    c = brush.cursor_color_add[:3]
+    rim = [(x + r * math.cos(i * math.tau / n), y + r * math.sin(i * math.tau / n), 0) for i in range(n + 1)]
+    flat, lines = gpu.shader.from_builtin('UNIFORM_COLOR'), gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    gpu.state.blend_set('ALPHA')
+    flat.uniform_float('color', (*c, 0.6 * min(1, strength)))
+    batch_for_shader(flat, 'TRIS', {'pos': [p for a, b in zip(rim, rim[1:]) for p in ((x, y, 0), a, b)]}).draw(flat)
+    lines.bind()
+    lines.uniform_float('viewportSize', (region.width, region.height))
+    lines.uniform_float('lineWidth', 2.0)
+    lines.uniform_float('color', (*c, 0.9))
+    batch_for_shader(lines, 'LINE_STRIP', {'pos': rim}).draw(lines)
+    if angle is not None:
+        s, c = math.sin(angle), math.cos(angle)
+        batch_for_shader(lines, 'LINE_STRIP', {'pos': [(x - s * r * k, y + c * r * k, 0) for k in (0.7, 1.15)]}).draw(lines)
+    blf.size(0, 14 * ui)
+    blf.color(0, 1, 1, 1, 1)
+    blf.enable(0, blf.SHADOW)
+    blf.shadow(0, 3, 0, 0, 0, 0.9)
+    for i, t in enumerate(text):
+        w, _ = blf.dimensions(0, t)
+        blf.position(0, x - w / 2, y + ((len(text) - 1) / 2 - i) * 20 * ui - 5 * ui, 0)
+        blf.draw(0, t)
+    blf.disable(0, blf.SHADOW)
+    gpu.state.blend_set('NONE')
+
+
+CLASSES += (NS_OT_adjust,)
+
+_turned = None  # what the arrow keys show for a moment: region, place, radius and brush
+_turned_handle = None
+
+
+def draw_turned():
+    if _turned is None or bpy.context.region != _turned[0]:
+        return
+    region, at, r, b = _turned
+    angle = b.texture_slot.angle
+    text = [b.name, f'Angle {round(math.degrees(angle)) % 360}\u00b0']
+    if B.image(b) is None and bpy.context.scene.native_sculpt.alpha is None:
+        text.append('No texture or alpha to turn')
+    draw_disc(region, at, r, b, B.strength(bpy.context, b), text, angle)
+
+
+def hide_turned():
+    global _turned, _turned_handle
+    _turned = None
+    if _turned_handle:
+        bpy.types.SpaceView3D.draw_handler_remove(_turned_handle, 'WINDOW')
+        _turned_handle = None
+        session.redraw()
+
+
+class NS_OT_turn(NeedsSession, bpy.types.Operator):
+    bl_idname = 'native_sculpt.turn'
+    bl_label = 'Turn Brush'
+    bl_description = 'Turn the texture or alpha of the brush'
+    degrees: IntProperty(name='Degrees', default=1, description='Counterclockwise')
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and context.region_data is not None and B.active(context) is not None
+
+    def invoke(self, context, event):
+        global _turned, _turned_handle
+        held.rest()  # Shift is for larger steps here
+        b = B.active(context)
+        slot = b.texture_slot
+        slot.angle = math.radians((round(math.degrees(slot.angle)) + self.degrees) % 360)
+        _turned = context.region, (event.mouse_region_x, event.mouse_region_y), B.pixels(context, b), b
+        if _turned_handle is None:
+            _turned_handle = bpy.types.SpaceView3D.draw_handler_add(draw_turned, (), 'WINDOW', 'POST_PIXEL')
+        if bpy.app.timers.is_registered(hide_turned):
+            bpy.app.timers.unregister(hide_turned)
+        bpy.app.timers.register(hide_turned, first_interval=1, persistent=True)
+        context.area.tag_redraw()
+        return {'FINISHED'}
+
+
+CLASSES += (NS_OT_turn,)

@@ -22,6 +22,7 @@ for op in ('GROW', 'SHRINK', 'BLUR', 'SHARPEN', 'INVERT'): t('mask ' + op.lower(
 t('group from mask', e.group_new)
 t('isolate a polygroup by clicking', lambda: e.hide_click(700, 540)); t('show all', e.show_all)
 t('auto groups', e.group_parts); t('undo of that', e.undo)
+t('group by normals', e.group_normals); t('undo of that', e.undo)
 for b in T.E.BRUSHES[8:]:
     r = []; e.stroke_begin(b, size=40, strength=.4)
     for x in np.linspace(440, 700, 60): a = time.perf_counter(); e.stroke_sample(x, 540); e.refresh(); r.append((time.perf_counter() - a) * 1e3)

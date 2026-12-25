@@ -66,13 +66,13 @@ def lib():
             'ns_corner_attr': (i, vp, vp, i, vp), 'ns_copy': (None, vp, vp, i64), 'ns_hash': (C.c_uint64, vp, i64),
             'ns_ptr_positions': (vp, vp), 'ns_ptr_normals': (vp, vp), 'ns_ptr_mask': (vp, vp), 'ns_test_whole': (None, i),
             'ns_mask_base': (None, vp, vp), 'ns_mask_set_base': (i, vp, vp),
-            'ns_mask_shape': (i, vp, vp, i, i, i), 'ns_group': (i, vp, i), 'ns_group_grow': (i, vp, f, f, i), 'ns_groups': (i, vp, vp), 'ns_get_face_sets': (i, vp, vp), 'ns_sync_face_sets': (i64, vp, vp, i), 'ns_alpha': (i, vp, vp, i),
+            'ns_mask_shape': (i, vp, vp, i, i, i), 'ns_group': (i, vp, i), 'ns_group_normals': (i, vp, f), 'ns_group_grow': (i, vp, f, f, i), 'ns_groups': (i, vp, vp), 'ns_get_face_sets': (i, vp, vp), 'ns_sync_face_sets': (i64, vp, vp, i), 'ns_alpha': (i, vp, vp, i), 'ns_alpha_angle': (None, vp, f),
         }
         for name, (res, *args) in sigs.items():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 17:
+        if d.ns_abi() != 18:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d
@@ -331,6 +331,10 @@ class Engine:
         return bool(self._check(lib().ns_group(self.h, 0)))
 
     def group_parts(self): return bool(self._check(lib().ns_group(self.h, 1)))
+    def group_normals(self, degrees=45.0):
+        """A group per connected part that faces the same way, up to that many degrees (5 to 90) from its direction."""
+        return bool(self._check(lib().ns_group_normals(self.h, degrees)))
+
     def group_clear(self): return bool(self._check(lib().ns_group(self.h, 2)))
 
     def group_grow(self, x, y, grow=True):
@@ -356,6 +360,10 @@ class Engine:
         """Square array of 0..1, rows from the bottom, that shapes the brushes which build up. None: no alpha."""
         a = np.ascontiguousarray(a if a is not None else np.empty((0, 0)), np.float32)
         self._check(lib().ns_alpha(self.h, a.ctypes.data, len(a)))
+
+    def turn_alpha(self, angle):
+        """Radians, counterclockwise on the screen."""
+        lib().ns_alpha_angle(self.h, angle)
 
     # ---- hiding. Points are region pixels; two of them make a line that acts on its left side.
     def _hide(self, op, pts=(), sym=False):

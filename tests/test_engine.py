@@ -932,6 +932,14 @@ def test_snake_hook_follows():
         close(e.normals(), ref_normals(e), 5e-2); e.undo(); assert (snap(e) == p0).all()
 
 
+def test_alpha_angle():
+    """An alpha that is on in its right half only: turned by a quarter it works in the upper half."""
+    a = np.zeros((64, 64), np.float32); a[:, 32:] = 1
+    for angle, axis, sign in ((0, 0, 1), (np.pi / 2, 1, 1), (np.pi, 0, -1), (3 * np.pi / 2, 1, -1)):
+        e = fresh(4); p0 = snap(e); e.set_alpha(a); e.turn_alpha(angle); stroke(e, 'DRAW', ((300, 300), (300, 300)), 1, size=100, strength=1)
+        m = p0[np.abs(snap(e) - p0).max(1) > 1e-6]; up = m[:, axis] * sign; assert len(m) and up.min() > -.05 and up.max() > .1, (angle, up.min(), up.max())
+
+
 def test_alpha():
     e = fresh(4); p0 = snap(e); a = np.zeros((32, 32), np.float32); a[16:, 16:] = 1  # upper right quarter only
     e.set_alpha(a); stroke(e, 'DRAW', ((300, 300), (300, 300)), 1, size=100, strength=1); m = np.abs(snap(e) - p0).max(1) > 1e-6
@@ -987,6 +995,41 @@ def test_polygroups():
     b = np.empty(e.serialized_size(), np.uint8); e.serialize(b); f = E.Engine.deserialize(b, len(b)); assert (f.groups() == top).all() and f.info['grouped']
     e.set_level(2); g2 = e.groups().copy(); e.delete_lower(); assert (e.groups() == g2).all(); e.set_level(2); assert (e.groups() == top).all()
     e.undo(); e.set_level(4); assert (e.groups() == top).all(); e.group_clear(); assert e.groups() is None; e.undo(); assert (e.groups() == top).all()
+
+
+def boxy(n, power=None, at=(0, 0, 0)):
+    """A cube of n x n faces per side, or with a power one with round edges."""
+    co, q = cube_sphere(n); a = np.abs(co.astype(float)); r = a.max(1) if power is None else (a ** power).sum(1) ** (1 / power)
+    return (co / r[:, None] + at).astype(np.float32), q
+
+
+def test_polygroups_by_normals():
+    side = lambda c: np.abs(c).argmax(1) * 2 + (c[np.arange(len(c)), np.abs(c).argmax(1)] < 0)
+    def sets(e): o = np.empty(e.info['faces'], np.int32); assert e.get_face_sets(o); return o  # in the order of centers_any
+    def same(g, s): return len(set(zip(g.tolist(), s.tolist()))) == len(set(g.tolist())) == len(set(s.tolist()))
+    for n in (1, 12):  # the sides of a cube, in one undo step
+        e = make(*boxy(n)); view(e); u = e.info['undo']; assert e.group_normals(45); g = e.groups().copy(); assert same(sets(e), side(centers_any(e))) and e.info['undo'] == u + 1
+        e.undo(); assert e.groups() is None; e.redo(); assert (e.groups() == g).all()
+    # Round edges of a dense mesh, where neighbours hardly differ, are divided in the middle. The same on every density.
+    for n in (24, 80):
+        e = make(*boxy(n, 10)); view(e); assert e.group_normals(50); g = sets(e); c = centers_any(e); a = np.sort(np.abs(c), 1); mid = a[:, 2] - a[:, 1] > .06; assert len(np.unique(g)) == 6 and same(g[mid], side(c)[mid]), n
+    # Every face is within the angle of its group, about, and smaller angles make more groups.
+    e = fresh(4); last = 0
+    for angle in (80, 45, 20):
+        assert e.group_normals(angle); g = e.groups(); c = centers(e); c /= np.linalg.norm(c, axis=1)[:, None]; ids = np.unique(g); assert len(ids) > last; last = len(ids)
+        for i in ids: m = c[g == i].mean(0); assert np.degrees(np.arccos((c[g == i] @ (m / np.linalg.norm(m))).min())) < angle * 1.25 + 4, (angle, i)
+    # Parts that do not touch have their own, also when they face the same way.
+    p, q = boxy(6); two = np.concatenate([p, p + np.float32([4, 0, 0])]), np.concatenate([q, q + len(p)]); e = make(*two); assert e.group_normals(45); assert len(np.unique(e.groups())) == 12
+    # Hidden faces keep theirs.
+    e = make(*boxy(12)); view(e); e.mask_shape(HALF); e.group_new(); g = e.groups().copy(); e.hide_shape(HALF, keep=True); h = e.info['hidden']; assert 0 < h < len(g)
+    assert e.group_normals(45); k = e.groups(); assert (k > 2).sum() == len(g) - h and (k[k <= 2] == g[k <= 2]).all()
+    # Noise makes no specks. On a low level the finer ones follow.
+    p, q = boxy(80); p = p + RNG.normal(0, .004, p.shape).astype(np.float32); e = make(p, q); assert e.group_normals(45); n = np.bincount(e.groups()); assert n[n > 0].min() >= len(q) // 10000 and np.sort(n)[-6:].min() > len(q) / 6 * .9
+    e = make(*boxy(4)); e.divide(); e.divide(); e.set_level(0); assert e.group_normals(45); g = e.groups().copy(); e.set_level(2); assert (e.groups() == np.repeat(g, 16)).all()
+    # Triangles, an open sheet, a face without area, and an edge with three faces.
+    co = np.array([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 1, 1), (0, 0, 1), (0, 0, 0)], np.float32); e = make(co, [(0, 1, 2), (0, 2, 3), (0, 3, 4, 5), (0, 5, 6)]); assert e.group_normals(45)
+    g = e.groups(); assert len(np.unique(g)) in (2, 3)
+    co = np.array([(0, 0, 0), (0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1)], np.float32); e = make(co, [(0, 2, 1), (0, 1, 3), (0, 1, 4)]); assert e.group_normals(45) and len(np.unique(e.groups())) == 2
 
 
 def test_polygroups_grow():

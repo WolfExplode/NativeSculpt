@@ -345,7 +345,7 @@ class NS_OT_hide(NeedsSession, bpy.types.Operator):
 
     @classmethod
     def description(cls, context, p):
-        return next(i.description for i in cls.bl_rna.properties['op'].enum_items if i.identifier == p.op)
+        return next(i.description for i in p.bl_rna.properties['op'].enum_items if i.identifier == p.op)
 
     def execute(self, context):
         s = session.current

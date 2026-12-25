@@ -51,7 +51,7 @@ have no effect. For the others (Cloth, Pose, Paint, ...) a message says so; turn
 use. During the stroke that is Blender's active brush, so the shelf and the toolbar show it too, and its own falloff, spacing, pen
 pressure and texture apply. Afterwards the chosen brush is back. With the BBrush and ZBrush shortcuts, Ctrl+Shift shows the hide or cut tool.
 With the BBrush shortcuts that brush is Blender's active one as soon as the key is held: the shelf, the cursor and the header show it, and
-it has Blender's own size and strength for it. A brush picked in the shelf with Shift held is the Shift brush from then on.
+it has Blender's own size and strength for it (one for all brushes when they are unified). A brush picked in the shelf with Shift held is the Shift brush from then on.
 
 ### Shortcuts
 
@@ -68,6 +68,8 @@ adds those of the BBrush add-on:
 | Ctrl+Shift + click on the sculpt, beside it | Isolate or hide the polygroup; show everything |
 | Ctrl+W | New face set from the mask, which is cleared, or from what is visible |
 | Ctrl + plus / minus | Grow / shrink the polygroup under the pointer; beside the sculpt, the mask |
+| F, Shift+F, Ctrl+F | Drag sideways for the size, up or down for the strength: of the brush, of the Shift brush, of the mask brush. The first direction counts. Click to confirm, right click or Esc to cancel. When your keymap has another key for the size, that one |
+| Left, right arrow | Turn the brush's texture or alpha by 1°, with Shift by 15°, instead of changing the frame |
 | Shift + wheel, Ctrl + wheel | Blender's size of the Shift brush, of the mask brush. One for all brushes when Size is unified |
 | Right click | Brush menu. Shift + right button is left to other add-ons |
 | Click on another object | Go on with that one |
@@ -118,7 +120,9 @@ strength, the eye hides the layer. The bottom button merges a layer down, or int
 The **Mask** menu also turns the mask into a **vertex group**, adds it to one, or takes the mask from one. With subdivision
 levels, Blender's vertex groups belong to level 1, so they are only as fine as that level.
 
-**Polygroups:** **Face Set from Masked or Visible** does the same as Ctrl+W, **Face Sets from Loose Parts** gives every connected part its own. They
+**Polygroups:** **Face Set from Masked or Visible** does the same as Ctrl+W, **Face Sets from Loose Parts** gives every connected part its own. **Face Sets by
+Normals** gives every side its own, like ZBrush's Group by Normals: connected faces that point the same way, up to the **Max Angle** below
+it in the menu. Patches smaller than 1/10000 of the visible faces join a neighbor, so fine detail does not end up in specks. They
 are Blender's face sets: those a mesh already has are taken over, and what you make here is in the mesh afterwards, also for Blender's
 own tools. As in Blender, faces in no other set have number 1 and stay white, a new set gets the next number, and Ctrl+W with
 everything visible and no mask puts all faces back into one set. They follow subdivision levels and cuts.

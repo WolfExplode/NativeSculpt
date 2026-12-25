@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import math
 import os
 
 import bpy
@@ -116,6 +117,10 @@ class NSSettings(bpy.types.PropertyGroup):
     silhouette_shift: IntVectorProperty(size=2)  # away from the corner
     silhouette_corner: EnumProperty(name='Corner', default='BL', update=_corner, items=[
         ('BL', 'Bottom Left', ''), ('BR', 'Bottom Right', ''), ('TL', 'Top Left', ''), ('TR', 'Top Right', '')])
+    group_angle: FloatProperty(name='Max Angle', default=math.radians(45), min=math.radians(5), max=math.radians(90),
+                               subtype='ANGLE', step=100, precision=0,
+                               description='Face Sets by Normals: how far faces may turn away from the direction of their '
+                                           'face set. Lower values make more face sets')
     divide_smooth: BoolProperty(name='Smooth', default=True,
                                 description='Smooth the surface when dividing. Off: divide without changing the shape')
     remesh_res: IntProperty(name='Resolution', default=128, min=8, max=4096, soft_min=16, soft_max=1024,

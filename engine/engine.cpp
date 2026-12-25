@@ -205,6 +205,7 @@ struct Session : Stack {
   V3 right{1, 0, 0};              // screen direction, for the alpha
   Buf<float> alpha;               // alphaN x alphaN, rows from the bottom; empty for none
   int alphaN = 0;
+  float alphaTurn = 0;            // radians, counterclockwise on the screen
   int paintId = 0;                // polygroup brush: the group it paints, 0 before the first dab
   std::shared_ptr<Groups> paintOld;  // what grp was, when paintNew
   bool paintNew = false;
@@ -1311,6 +1312,10 @@ struct Session : Stack {
     if (useAlpha) {
       tx[0] = norm(right - d[0].n * dot(right, d[0].n), {1, 0, 0});
       ty[0] = cross(d[0].n, tx[0]);
+      V3 x0 = tx[0], y0 = ty[0];
+      float ct = std::cos(alphaTurn), st = std::sin(alphaTurn);
+      tx[0] = x0 * ct + y0 * st;
+      ty[0] = y0 * ct - x0 * st;
       for (int q = 1; q < nd; q++) { tx[q] = flip(tx[0], fl[q]); ty[q] = flip(ty[0], fl[q]); }
     }
     if (type == B_LAYER && layW.size() < rec.uc.size()) layW.resize(rec.uc.size());
@@ -2206,6 +2211,211 @@ struct Session : Stack {
     return true;
   }
 
+  // One group per connected visible part that faces about the same way, up to `degrees` from the direction of its
+  // group. Neighbouring faces are not compared: on a dense mesh they hardly differ, not even along an edge. The
+  // directions are those most of the surface has, so flat sides stay whole and rounded edges are divided between them.
+  bool groupNormals(float degrees) {
+    if (active) return false;
+    Level &B = L();
+    const HideView *H = hidden();
+    const uint8_t *hf = H ? H->F.p : nullptr;
+    const float PI = 3.14159265f, most = std::clamp(degrees, 5.0f, 90.0f) * PI / 180;
+    // The area per direction, in the cells of a cube. No normal in a cell is further than CELL from another one.
+    constexpr int R = 32, CELLS = 6 * R * R;
+    constexpr float CELL = 0.09f;
+    auto normal = [&](int f, V3 &n) {
+      n = B.faceNormal(f);
+      float l = std::sqrt(len2(n));
+      if (!(l > 0 && l < 1e30f)) return 0.0f;
+      n = n * (1 / l);
+      return l;
+    };
+    auto cell = [&](V3 n) {
+      float x = std::fabs(n.x), y = std::fabs(n.y), z = std::fabs(n.z), u, v, m;
+      int side;
+      if (x >= y && x >= z) { side = n.x < 0; m = x; u = n.y; v = n.z; }
+      else if (y >= z) { side = 2 + (n.y < 0); m = y; u = n.x; v = n.z; }
+      else { side = 4 + (n.z < 0); m = z; u = n.x; v = n.y; }
+      auto at = [&](float a) { return std::clamp((int)((a / m + 1) * (R / 2)), 0, R - 1); };
+      return (side * R + at(u)) * R + at(v);
+    };
+    struct Sum { double x = 0, y = 0, z = 0, a = 0; };
+    constexpr int64_t BLOCK = 1 << 20;
+    std::vector<std::vector<Sum>> part((B.nf + BLOCK - 1) / BLOCK);
+    pblocks(B.nf, BLOCK, [&](int64_t a, int64_t b) {
+      auto &s = part[a / BLOCK];
+      s.resize(CELLS);
+      for (int f = (int)a; f < b; f++) {
+        V3 n;
+        float l;
+        if ((hf && hf[f]) || !(l = normal(f, n))) continue;
+        Sum &c = s[cell(n)];
+        c.x += (double)n.x * l; c.y += (double)n.y * l; c.z += (double)n.z * l; c.a += l;
+      }
+    });
+    struct Cell { V3 n; Sum s; double score = 0; bool taken = false; };
+    std::vector<Cell> cells;
+    std::vector<int> cellAt(CELLS, -1);
+    for (int i = 0; i < CELLS; i++) {
+      Sum t;
+      for (auto &s : part) { t.x += s[i].x; t.y += s[i].y; t.z += s[i].z; t.a += s[i].a; }
+      double l = std::sqrt(t.x * t.x + t.y * t.y + t.z * t.z);
+      if (!(l > 0)) continue;
+      cellAt[i] = (int)cells.size();
+      cells.push_back({V3{(float)(t.x / l), (float)(t.y / l), (float)(t.z / l)}, t});
+    }
+    part.clear();
+    // Again and again the direction with the most area around it, without what the ones before it cover.
+    const float around = std::cos(std::min(most / 2, PI / 18)), cover = std::cos(most);
+    pfor((int)cells.size(), 64, [&](int i) { for (auto &o : cells) if (dot(o.n, cells[i].n) >= around) cells[i].score += o.s.a; });
+    // Little that is left just outside, as at round corners, gets none of its own. Little: under half of what a ball has.
+    double little = 0;
+    for (auto &o : cells) little += o.s.a;
+    little *= (1 - around) / 4;
+    const float nearly = std::cos(most * 1.25f);
+    std::vector<V3> dirs;
+    while (true) {
+      int top = -1;
+      for (int i = 0; i < (int)cells.size(); i++) if (!cells[i].taken && (top < 0 || cells[i].score > cells[top].score)) top = i;
+      if (top < 0) break;
+      if (cells[top].score < little && std::any_of(dirs.begin(), dirs.end(), [&](V3 d) { return dot(cells[top].n, d) >= nearly; })) {
+        cells[top].taken = true;
+        for (auto &o : cells) if (dot(o.n, cells[top].n) >= around) o.score -= cells[top].s.a;
+        continue;
+      }
+      double x = 0, y = 0, z = 0;
+      for (auto &o : cells) if (!o.taken && dot(o.n, cells[top].n) >= around) { x += o.s.x; y += o.s.y; z += o.s.z; }
+      double l = std::sqrt(x * x + y * y + z * z);
+      V3 d = l > 0 ? V3{(float)(x / l), (float)(y / l), (float)(z / l)} : cells[top].n;
+      dirs.push_back(d);
+      for (int i = 0; i < (int)cells.size(); i++) {
+        Cell &c = cells[i];
+        if (c.taken || (i != top && dot(c.n, d) < cover)) continue;
+        c.taken = true;
+        for (auto &o : cells) if (dot(o.n, c.n) >= around) o.score -= c.s.a;
+      }
+    }
+    if (dirs.empty()) dirs.push_back({0, 0, 1});
+    // Each face goes to the nearest one. Per cell, those that can be.
+    std::vector<std::vector<int>> can(cells.size());
+    pfor((int)cells.size(), 64, [&](int i) {
+      auto away = [&](V3 d) { return std::acos(std::clamp(dot(cells[i].n, d), -1.0f, 1.0f)); };
+      float best = 10;
+      for (V3 d : dirs) best = std::min(best, away(d));
+      for (int k = 0; k < (int)dirs.size(); k++) if (away(dirs[k]) <= best + 2 * CELL) can[i].push_back(k);
+    });
+    Buf<uint16_t> dir(B.nf);  // 0: hidden
+    pblocks(B.nf, 16384, [&](int64_t a, int64_t b) {
+      for (int f = (int)a; f < b; f++) {
+        dir[f] = 0;
+        if (hf && hf[f]) continue;
+        V3 n;
+        int k = 0;
+        if (normal(f, n)) {
+          float best = -2;
+          if (int c = cellAt[cell(n)]; c >= 0) for (int j : can[c]) if (float x = dot(n, dirs[j]); x > best) { best = x; k = j; }
+        }
+        dir[f] = (uint16_t)(1 + k);
+      }
+    });
+
+    // The connected parts of those. Faces are neighbours over an edge.
+    auto around4 = [&](int f, auto &&fn) {
+      int s = B.fbeg(f), n = B.fend(f) - s;
+      for (int i = 0; i < n; i++) {
+        int v = B.fv[s + i], w = B.fv[s + (i + 1) % n];
+        for (int q = B.vfo[v]; q < B.vfo[v + 1]; q++) {
+          int g = B.vf[q];
+          if (g >= f) break;  // in order; each pair once
+          int t = B.fbeg(g), m = B.fend(g) - t;
+          for (int j = 0; j < m; j++) {
+            int x = B.fv[t + j], y = B.fv[t + (j + 1) % m];
+            if ((x == w && y == v) || (x == v && y == w)) { fn(g); break; }
+          }
+        }
+      }
+    };
+    Buf<int> up(B.nf);
+    pblocks(B.nf, 65536, [&](int64_t a, int64_t b) { for (int64_t f = a; f < b; f++) up[f] = (int)f; });
+    auto root = [&](int f) { while (up[f] != f) { up[f] = up[up[f]]; f = up[f]; } return f; };
+    auto join = [&](int a, int b) { a = root(a); b = root(b); if (a < b) up[b] = a; else up[a] = b; };
+    int nc = (int)B.ch.size();
+    std::vector<std::vector<std::pair<int, int>>> across(nc);
+    pfor(nc, 1, [&](int c) {
+      Chunk &k = B.ch[c];
+      for (int f = k.f0; f < k.f1; f++)
+        if (dir[f]) around4(f, [&](int g) { if (dir[g] == dir[f]) { if (g >= k.f0) join(f, g); else across[c].push_back({f, g}); } });
+    });
+    for (auto &l : across) for (auto [f, g] : l) join(f, g);
+    std::vector<std::vector<std::pair<int, int>>>().swap(across);
+    // Number them: at first at the lowest face of each, as -1 - number, then everywhere.
+    std::vector<int> first(nc + 1, 0);
+    pfor(nc, 1, [&](int c) { for (int f = B.ch[c].f0; f < B.ch[c].f1; f++) first[c + 1] += dir[f] && up[f] == f; });
+    for (int c = 0; c < nc; c++) first[c + 1] += first[c];
+    int parts = first[nc];
+    if (!parts) return false;
+    Buf<int> id(B.nf);
+    pfor(nc, 1, [&](int c) { int n = first[c]; for (int f = B.ch[c].f0; f < B.ch[c].f1; f++) if (dir[f] && up[f] == f) id[f] = n++; });
+    pfor(nc, 1, [&](int c) {
+      for (int f = B.ch[c].f0; f < B.ch[c].f1; f++) {
+        if (!dir[f] || up[f] == f) continue;
+        int r = f;
+        while (up[r] != r) r = up[r];
+        id[f] = id[r];
+      }
+    });
+    up.clear();
+
+    // Specks, as fine detail makes them, join the part they share the longest border with.
+    std::vector<int64_t> size(parts, 0);
+    int64_t all = 0;
+    for (int f = 0; f < B.nf; f++) if (dir[f]) { size[id[f]]++; all++; }
+    const int64_t least = all / 10000;
+    std::vector<int> to(parts);
+    for (int i = 0; i < parts; i++) to[i] = i;
+    if (std::any_of(size.begin(), size.end(), [&](int64_t n) { return n < least; })) {
+      using Border = std::pair<uint64_t, int>;  // both parts, number of edges
+      auto pack = [](std::vector<Border> &l) {
+        std::sort(l.begin(), l.end());
+        size_t n = 0;
+        for (auto &x : l) if (n && l[n - 1].first == x.first) l[n - 1].second += x.second; else l[n++] = x;
+        l.resize(n);
+      };
+      std::vector<std::vector<Border>> per(nc);
+      pfor(nc, 1, [&](int c) {
+        for (int f = B.ch[c].f0; f < B.ch[c].f1; f++) {
+          if (!dir[f]) continue;
+          around4(f, [&](int g) {
+            if (!dir[g] || id[g] == id[f] || (size[id[g]] >= least && size[id[f]] >= least)) return;
+            per[c].push_back({(uint64_t)std::min(id[f], id[g]) << 32 | (uint32_t)std::max(id[f], id[g]), 1});
+          });
+        }
+        pack(per[c]);
+      });
+      std::vector<Border> l;
+      for (auto &p : per) { l.insert(l.end(), p.begin(), p.end()); std::vector<Border>().swap(p); }
+      pack(l);
+      std::sort(l.begin(), l.end(), [](const Border &a, const Border &b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+      auto end = [&](int i) { while (to[i] != i) { to[i] = to[to[i]]; i = to[i]; } return i; };
+      for (auto &x : l) {
+        int a = end((int)(x.first >> 32)), b = end((int)(uint32_t)x.first);
+        if (a == b || (size[a] >= least && size[b] >= least)) continue;
+        if (a > b) std::swap(a, b);
+        to[b] = a;
+        size[a] += size[b];
+      }
+    }
+    int base = !hf ? 0 : grp ? topGroup(grp->F) : 1, n = 0;
+    std::vector<int> number(parts);
+    for (int i = 0; i < parts; i++) {
+      int r = i;
+      while (to[r] != r) r = to[r];
+      number[i] = r == i ? 1 + (base + n++) % 65535 : number[r];  // r < i
+    }
+    regroup([&](int f) { return dir[f] ? number[id[f]] : -1; });
+    return true;
+  }
+
   // The polygroup of a face takes the visible faces around it, or leaves those at its border to its neighbours.
   bool groupGrow(int face, bool grow) {
     const uint16_t *g = groups();
@@ -3072,7 +3282,7 @@ template <class F> static auto guard(F &&f, decltype(f()) bad) -> decltype(f()) 
 }
 #define S(x) (*(Session *)(x))
 
-API int ns_abi() { return 17; }
+API int ns_abi() { return 18; }
 API const char *ns_error() { return g_err.c_str(); }
 API void ns_init() { if (!g_pool) g_pool = new Pool(); }
 API void ns_shutdown() { delete g_pool; g_pool = nullptr; }
@@ -3913,6 +4123,8 @@ API int ns_group(void *h, int op) {
     return 1;
   }, -1);
 }
+// One per connected part that faces the same way, up to that many degrees. Returns whether it did.
+API int ns_group_normals(void *h, float degrees) { return guard([&] { return S(h).groupNormals(degrees) ? 1 : 0; }, -1); }
 // Grow or shrink the polygroup under a pixel. Returns 2 when there is no surface, otherwise whether it did.
 API int ns_group_grow(void *h, float x, float y, int grow) {
   return guard([&]() -> int {
@@ -3941,6 +4153,7 @@ API int ns_get_face_sets(void *h, int *o) {
 API int64_t ns_sync_face_sets(void *h, const int *in, int apply) {
   return guard([&]() -> int64_t { return S(h).syncGroups(in, apply != 0); }, -1);
 }
+API void ns_alpha_angle(void *h, float a) { S(h).alphaTurn = a; }
 // Alpha for the brushes that build up, n x n values 0..1, rows from the bottom. n = 0: none.
 API int ns_alpha(void *h, const float *p, int n) {
   return guard([&] {

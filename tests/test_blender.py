@@ -525,8 +525,35 @@ def test_bbrush_held_brush():
     # Undo has Ctrl held.
     p = pos(); yield from ui.drag(line()); q = pos(); assert (p != q).any(); yield from key('CTRL', 'PRESS', ctrl=True); ui.key('Z', ctrl=True); yield; yield; yield; assert (pos() == p).all() and name() == 'Mask'; yield from key('CTRL', 'RELEASE'); assert name() == 'Draw' and tool() == 'builtin.brush'
     yield from key('CTRL', 'PRESS', ctrl=True); yield from key('SHIFT', 'PRESS', ctrl=True, shift=True); assert name() == 'Draw' and tool() == 'native_sculpt.held_' + st().cut_tool.lower(), (name(), tool()); ui.key('Z', ctrl=True, shift=True); yield; yield; yield; assert (pos() == q).all(); yield from key('CTRL', 'RELEASE', shift=True); assert name() == 'Smooth'; yield from key('SHIFT', 'RELEASE'); assert name() == 'Draw'
-    # Shift+F is for the chosen brush.
-    st().U.use_unified_strength = False; ui.move(*c); yield; old = st().B.strength; yield from key('SHIFT', 'PRESS', shift=True); assert name() == 'Smooth'; ui.key('F', shift=True); yield; yield; ui.move(c[0] - 60, c[1]); yield; ui.ev('LEFTMOUSE', 'PRESS'); ui.ev('LEFTMOUSE', 'RELEASE'); yield; yield; yield; assert name() == 'Draw' and st().B.strength != old; st().B.strength = old; ui.move(*c); yield
+    # F does size and strength of the chosen brush, Shift+F those of the Shift brush. Shift may be let go meanwhile.
+    U = st().U; U.use_unified_size = U.use_unified_strength = False; sc = C.tool_settings.sculpt; draw = st().B; draw.strength = .5; undo = e.info['undo']; q = pos(); held = lambda: mod('held').current(C)
+    yield from key('SHIFT', 'PRESS', shift=True); smooth = st().B; assert name() == 'Smooth'; smooth.strength = .5; yield from key('SHIFT', 'RELEASE'); both = lambda: (draw.size, round(draw.strength, 3), smooth.size, round(smooth.strength, 3))
+    for shift in (False, True):
+        m = {'shift': True} if shift else {}; b = smooth if shift else draw
+        for dx, dy, end in ((50, 20, 'LEFTMOUSE'), (-20, 60, 'RET'), (10, -60, 'LEFTMOUSE'), (60, 0, 'ESC'), (0, 60, 'RIGHTMOUSE'), (3, 3, 'LEFTMOUSE')):
+            ui.move(*c); yield; was = both(); size, strength = b.size, b.strength
+            if shift: yield from key('SHIFT', 'PRESS', **m)
+            ui.key('F', **m); yield; yield; assert not sc.show_brush and name() == ('Smooth' if shift else 'Draw'), (name(), shift)
+            if shift and end == 'RET': yield from key('SHIFT', 'RELEASE'); m = {}; assert name() == 'Smooth', 'until the end'
+            ui.move(c[0] + dx, c[1] + dy, **m); yield; ui.move(c[0] + dx, c[1] + dy, **m); yield
+            if (dx, end) in ((50, 'LEFTMOUSE'), (-20, 'RET')): redraw(); shot(f'adjust_{"shift" if shift else "main"}_{"size" if dx == 50 else "strength"}')
+            ui.key(end, **m); yield; yield
+            if m: yield from key('SHIFT', 'RELEASE')
+            m = {'shift': True} if shift else {}; yield
+            assert sc.show_brush and name() == 'Draw' and held() == '' and not C.window.modal_operators[:]; now = both(); i = 2 * shift
+            assert now[2 - i:4 - i] == was[2 - i:4 - i], 'the other brush stays'
+            if end in ('ESC', 'RIGHTMOUSE') or dx == 3: assert now == was, (now, was)
+            elif abs(dx) > abs(dy): assert abs(b.size - size - 2 * (dx - 6)) <= 3 and abs(b.strength - strength) < 1e-6, (b.size, size)
+            else: assert b.size == size and (b.strength - strength) * dy > 0 and abs(b.strength - strength) > .2, (b.strength, strength)
+    assert e.info['undo'] == undo and (pos() == q).all(); ui.move(*c); yield
+    # Ctrl+F: those of the mask brush.
+    yield from key('CTRL', 'PRESS', ctrl=True); mb = st().B; assert name() == 'Mask'; was = both(); size, strength = mb.size, mb.strength = 80, .5; ui.key('F', ctrl=True); yield; yield; assert name() == 'Mask' and not sc.show_brush
+    for _ in range(2): ui.move(c[0] + 50, c[1], ctrl=True); yield
+    ui.key('LEFTMOUSE', ctrl=True); yield; yield; assert abs(mb.size - size - 88) <= 3 and abs(mb.strength - strength) < 1e-6, mb.size; ui.move(*c, ctrl=True); yield; ui.key('F', ctrl=True); yield; yield
+    for _ in range(2): ui.move(c[0], c[1] - 60, ctrl=True); yield
+    redraw(); shot('adjust_mask'); ui.key('LEFTMOUSE', ctrl=True); yield; yield; assert mb.strength < strength - .2 and both() == was; yield from key('CTRL', 'RELEASE'); assert name() == 'Draw' and tool() == 'builtin.brush' and sc.show_brush and not e.has_mask() and e.info['undo'] == undo; ui.move(*c); yield
+    # A size in the scene.
+    draw.use_locked_size = 'SCENE'; draw.unprojected_size = .3; old = draw.unprojected_size; ui.key('F'); yield; yield; ui.move(c[0] + 40, c[1]); yield; ui.key('RET'); yield; yield; assert old * 1.2 < draw.unprojected_size < old * 2, draw.unprojected_size; draw.use_locked_size = 'VIEW'; ui.move(*c); yield
     yield from key('SHIFT', 'PRESS', shift=True); assert name() == 'Smooth', 'the next time'
     # Another brush picked with Shift held stays for Shift.
     with C.temp_override(**view3d()): mod('brush').activate('PINCH')
@@ -1105,6 +1132,9 @@ def test_polygroup_controls():
     yield from ui.drag([(20, 20), (20, 20)], **HELD); assert e.info['hidden'] == 0
     op('divide'); redraw(); assert (e.groups() == np.repeat(g, 4)).all(); S().end(); activate(o); op('start'); assert (cur().eng.groups() == np.repeat(g, 4)).all(); redraw()
     op('group', op='PARTS'); assert set(np.unique(cur().eng.groups())) == {1}; op('group', op='CLEAR'); assert not cur().eng.info['grouped']; redraw()
+    counts = []
+    for a in (80, 45, 20): st().group_angle = np.radians(a); assert op('group', op='NORMALS') == {'FINISHED'}; counts.append(len(np.unique(cur().eng.groups())))
+    assert 1 < counts[0] < counts[1] < counts[2], counts; g = cur().eng.groups().copy(); shot('groups_normals'); op('undo'); assert len(np.unique(cur().eng.groups())) == counts[1]; op('redo'); assert (cur().eng.groups() == g).all()
 
 
 def sets(me): a = me.attributes.get('.sculpt_face_set'); return a and np.array([d.value for d in a.data])
@@ -1284,6 +1314,57 @@ def test_alpha_image():
     st().alpha = i; st().size = 100; bpy.ops.ed.undo_push(message='alpha'); x, y = center(); yield from ui.drag([(x, y), (x, y)]); m = np.abs(pos() - p).max(1) > 1e-6; assert m.any() and p[m][:, 0].min() > -.05, p[m][:, 0].min(); op('undo')
     a[:, :, :3] = 1; i.pixels.foreach_set(a.ravel()); i.update(); yield from ui.drag([(x, y), (x, y)]); assert p[np.abs(pos() - p).max(1) > 1e-6][:, 0].min() < -.1, 'changed images are taken over'; op('undo')
     bpy.data.images.remove(i); yield from ui.drag([(x, y), (x, y)]); assert cur().alpha is None
+
+
+def test_turn_brush():
+    """The arrow keys turn the alpha as in Photoshop, and leave the frame alone."""
+    fresh(12, 3, keys='BBRUSH'); front_view(); ui = UI(); c = center(); p = pos(); frame = bpy.context.scene.frame_current; b = st().B; deg = lambda: round(np.degrees(b.texture_slot.angle)) % 360; b.texture_slot.angle = 0
+    i = bpy.data.images.new('half', 64, 64); a = np.zeros((64, 64, 4), np.float32); a[..., 3] = 1; a[:, 32:, :3] = 1; i.pixels.foreach_set(a.ravel()); st().alpha = i; st().size = 100; bpy.ops.ed.undo_push(message='alpha')
+    ui.move(*c); yield
+    for k, m, want in (('LEFT_ARROW', {}, 1), ('RIGHT_ARROW', {}, 0), ('RIGHT_ARROW', {}, 359), ('LEFT_ARROW', {}, 0), *[('LEFT_ARROW', {'shift': True}, 15 * n) for n in range(1, 7)]):
+        ui.key(k, **m); yield; yield; assert deg() == want and st().B.name == 'Draw', (k, m, deg())
+    redraw(); shot('turned'); assert mod('ops')._turned
+    yield from ui.drag([c, c]); m = np.abs(pos() - p).max(1) > 1e-6; assert m.any() and p[m][:, 2].min() > -.05 and p[m][:, 0].min() < -.1, 'now the upper half'
+    assert bpy.context.scene.frame_current == frame; t = time.perf_counter()
+    while mod('ops')._turned and time.perf_counter() - t < 5: yield
+    assert not mod('ops')._turned and not mod('ops')._turned_handle; b.texture_slot.angle = 0; st().alpha = None; bpy.data.images.remove(i)
+
+
+def test_layer_slider_drag():
+    """The strength below the list and the one in it follow a mouse drag, each as one undo step."""
+    fresh(12, 3); w = view3d()['window']; a = next(a for a in w.screen.areas if a.type == 'PROPERTIES'); sp = a.spaces.active; ui = UI()
+    base = pos(); op('layer', op='ADD'); stroke(); full = pos(); L = bpy.context.window_manager.native_sculpt_layers
+    ui.move(300, 300); sp.pin_id = None; sp.use_pin_id = False; sp.context = 'DATA'
+    for _ in range(8): yield
+    r = next(r for r in a.regions if r.type == 'WINDOW')
+    with bpy.context.temp_override(window=w, area=a, region=r):
+        for _ in range(9): bpy.ops.view2d.scroll_down(page=True)
+    for _ in range(20): yield
+    shot('layer_slider')
+    def go(x, y, *e): ui.x, ui.y = int(x), int(y); ui.ev(*(e or ('MOUSEMOVE', 'NOTHING')))
+    for name, up in (('below', 118), ('list', 244)):  # pixels above the bottom of the scrolled panel
+        L[0].strength = 1; cur().push(); op('layer', op='RECORD', uid=L[0].uid); n = cur().eng.info['undo']; seen = []
+        for _ in range(5): yield
+        x, y = r.x + r.width * .58, r.y + up; go(x, y); yield; go(x, y); yield; go(x, y, 'LEFTMOUSE', 'PRESS'); yield
+        for k in range(1, 11):
+            go(x - 6 * k, y); yield; yield
+            if k == 5:  # a pause, in which the add-on stores its undo step
+                for _ in range(30): yield
+            seen.append(round(L[0].strength, 3))
+        shot('layer_slider_' + name); go(ui.x, y, 'LEFTMOUSE', 'RELEASE'); yield; yield; print(' ', name, seen)
+        assert len(set(seen)) > 6 and seen == sorted(seen, reverse=True), (name, seen)
+        assert cur().eng.info['undo'] == n + 1; close(pos(), base + (full - base) * L[0].strength, 1e-5)
+
+
+def test_button_tooltips():
+    """The buttons that describe themselves by what they do."""
+    n = 0
+    for m in ('ops', 'gesture'):
+        for c in vars(mod(m)).values():
+            if isinstance(c, type) and 'description' in vars(c) and 'op' in getattr(c, '__annotations__', {}):
+                p = bpy.context.window_manager.operator_properties_last(c.bl_idname)
+                for i in p.bl_rna.properties['op'].enum_items: p.op = i.identifier; assert c.description(bpy.context, p), (c, i.identifier); n += 1
+    assert n > 10, n
 
 
 def test_silhouette():

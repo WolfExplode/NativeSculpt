@@ -10,7 +10,7 @@ is not slower than before.
 ## Stages
 
 **0.6 Workflow (BBrush) and everyday tools** (built)
-- Polygroups: from the mask, from what is visible, one per part; Ctrl+Shift+click isolates them
+- Polygroups: from the mask, from what is visible, one per part, by normals; Ctrl+Shift+click isolates them
 - Mask with a rectangle or lasso; grow, shrink, blur and sharpen the mask
 - Brushes: Clay Buildup, Flatten, Trim Dynamic, Pinch, Snake Hook, Layer
 - Alphas, lazy mouse

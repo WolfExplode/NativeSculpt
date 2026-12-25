@@ -82,6 +82,8 @@ def draw_face_sets(self, context):
     l = self.layout
     l.operator('native_sculpt.group', text='Face Set from Masked or Visible').op = 'NEW'
     l.operator('native_sculpt.group', text='Face Sets from Loose Parts').op = 'PARTS'
+    l.operator('native_sculpt.group', text='Face Sets by Normals').op = 'NORMALS'
+    l.prop(context.scene.native_sculpt, 'group_angle', slider=True)
     l.separator()
     c = l.column()
     c.enabled = session.current.eng.info['grouped'] > 0
@@ -99,6 +101,7 @@ def draw_face_sets_pie(self, context):
     pie = self.layout.menu_pie()
     pie.operator('native_sculpt.group', text='Face Set from Masked or Visible').op = 'NEW'
     pie.operator('native_sculpt.group', text='Face Sets from Loose Parts').op = 'PARTS'
+    pie.operator('native_sculpt.group', text='Face Sets by Normals').op = 'NORMALS'
     pie.operator('native_sculpt.hide', text='Invert Visible').op = 'INVERT'
     pie.operator('native_sculpt.hide', text='Show All').op = 'SHOW'
 
@@ -301,6 +304,9 @@ class NS_PT_layers(DataPanel, bpy.types.Panel):
                 a = c.row(align=True)
                 a.enabled = some or op == 'ADD'
                 a.operator('native_sculpt.layer', text='', icon=icon).op = op
+        i = wm.native_sculpt_layer_index
+        if 0 <= i < len(wm.native_sculpt_layers):  # in the list, a full slider looks just like the selected row
+            l.prop(wm.native_sculpt_layers[i], 'strength', slider=True)
         rec = session.current.eng.info['recording']
         name = next((i.name for i in wm.native_sculpt_layers if i.uid == rec), None)
         l.label(text=f'Recording into {name}' if name else 'Sculpting the base', icon='REC' if name else 'BLANK1')
