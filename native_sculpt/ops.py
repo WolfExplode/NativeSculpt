@@ -21,7 +21,8 @@ TOOLS = {'builtin.box_mask': ('MASK_RECT', False), 'builtin.lasso_mask': ('MASK_
          'builtin.box_trim': ('TRIM_RECT', True), 'builtin.lasso_trim': ('TRIM_LASSO', True),
          'builtin.line_trim': ('TRIM_LINE', False), 'native_sculpt.ellipse_hide': ('SELECT_ELLIPSE', True),
          'native_sculpt.line_slice': ('SLICE_LINE', False)}
-PASS = ('builtin.cursor', 'builtin.annotate', 'builtin.measure')  # have nothing to do with the mesh
+PASS = ('builtin.cursor', 'builtin.annotate', 'builtin.measure',  # have nothing to do with the mesh
+        'gizmo_plus.')  # works through gizmo.py
 
 
 class NeedsSession:

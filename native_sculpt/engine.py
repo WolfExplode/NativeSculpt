@@ -49,6 +49,8 @@ def lib():
             'ns_falloff': (None, vp),
             'ns_radius_at': (f, vp, f, f, f, f),
             'ns_stroke_begin': (i, vp, vp), 'ns_stroke_sample': (i, vp, f, f, f), 'ns_stroke_end': (i, vp, i),
+            'ns_transform_begin': (i, vp, i, vp), 'ns_transform_to': (i, vp, vp), 'ns_free_center': (i, vp, vp),
+            'ns_edge_at': (i, vp, f, f, f, f, vp),
             'ns_undo': (i, vp), 'ns_redo': (i, vp), 'ns_divide': (i, vp, i), 'ns_cage': (i, vp), 'ns_delete_lower': (i, vp),
             'ns_reconstruct': (i, vp), 'ns_reconstruct_map': (None, vp, vp, vp, vp),
             'ns_morph': (i, vp, i), 'ns_morph_by': (i, vp, f, i),
@@ -72,7 +74,7 @@ def lib():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 18:
+        if d.ns_abi() != 19:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d
@@ -252,6 +254,29 @@ class Engine:
 
     def stroke_end(self, cancel=False):
         return self._check(lib().ns_stroke_end(self.h, cancel))
+
+    # ---- the gizmo. A transform is a stroke: stroke_end finishes or cancels it.
+    def transform_begin(self, pivot, sym=0):
+        """Get ready to move what is visible and not masked. sym as for strokes: the side of the pivot leads, the other
+        one mirrors it. False, and nothing begun, when there is nothing to move."""
+        a = np.array(pivot, np.float32)
+        return bool(self._check(lib().ns_transform_begin(self.h, sym, a.ctypes.data)))
+
+    def transform_to(self, matrix):
+        """Transform from the shape at the beginning, not from the last call."""
+        m = np.array(matrix, np.float32, order='C')[:3].copy()
+        self._check(lib().ns_transform_to(self.h, m.ctypes.data))
+
+    def free_center(self):
+        """The middle of what is visible and not masked, or None."""
+        a = np.empty(3, np.float32)
+        return a if self._check(lib().ns_free_center(self.h, a.ctypes.data)) else None
+
+    def edge_at(self, x, y, pixels, longer):
+        """The ends of the nearest visible edge that is at least `longer` pixels long, or sharp, or a border of the mesh, a
+        polygroup or the mask. None when there is none that near."""
+        a = np.empty(6, np.float32)
+        return a.reshape(2, 3) if self._check(lib().ns_edge_at(self.h, x, y, pixels, longer, a.ctypes.data)) else None
 
     def radius_at(self, point, pixels):
         """Length at a point of the surface that looks this many pixels long."""

@@ -7,6 +7,7 @@
 #include <deque>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 #define API extern "C" __declspec(dllexport)
 Pool *g_pool = nullptr;
@@ -1719,6 +1720,150 @@ struct Session : Stack {
       changedAt(cur);
   }
 
+  // ---------------------------------------------------------------- transform
+  // The gizmo: moves what is visible and not masked, as a stroke that ends with strokeEnd. With symmetry, points on
+  // the other side of a mirror plane than the pivot get the mirrored transform, and those on the plane stay on it.
+  V3 pivot{};
+  bool transformBegin(int sym, V3 at) {
+    BrushParams b{};
+    b.type = B_MOVE;
+    b.sym = sym;
+    strokeBegin(b);
+    pivot = at;
+    Level &B = L();
+    const HideView *H = hidden();
+    int n = (int)B.ch.size();
+    std::vector<uint8_t> use(n, 0);
+    pfor(n, 1, [&](int c) {
+      if (H && H->vs[c] == 2) return;
+      const uint8_t *hd = hiddenIn(c);
+      for (int v = B.ch[c].v0; v < B.ch[c].v1 && !use[c]; v++) use[c] = B.M[v] < 1 && !(hd && hd[v]);
+    });
+    for (int c = 0; c < n; c++) if (use[c]) grabChunks.push_back(c);
+    if (grabChunks.empty()) { strokeEnd(true); return false; }
+    prepareTouch(grabChunks);
+    pfor((int)grabChunks.size(), 1, [&](int i) { saveP(grabChunks[i]); });
+    return true;
+  }
+  // m: 3 rows of 4, from where the points were at the beginning.
+  void transformTo(const float *m) {
+    if (!active) return;
+    Level &B = L();
+    struct Part { V3 x, y, z, t; } part[MIRRORS];
+    for (int q = 0; q < MIRRORS; q++) {
+      V3 f{q & 1 ? -1.0f : 1.0f, q & 2 ? -1.0f : 1.0f, q & 4 ? -1.0f : 1.0f};
+      auto col = [&](int c) { return flip({m[c], m[4 + c], m[8 + c]}, f); };
+      part[q] = {col(0) * f.x, col(1) * f.y, col(2) * f.z, col(3)};
+    }
+    int home = (pivot.x < 0) | (pivot.y < 0) << 1 | (pivot.z < 0) << 2, sym = bp.sym;
+    float mid = B.edgeLen * 1e-3f;
+    pfor((int)grabChunks.size(), 1, [&](int i) {
+      int c = grabChunks[i];
+      Chunk &k = B.ch[c];
+      const uint8_t *hd = hiddenIn(c);
+      const V3 *old = rec.uc[slot[c]].P.p;
+      for (int v = k.v0; v < k.v1; v++) {
+        float w1 = 1 - B.M[v];
+        if (w1 <= 0 || (hd && hd[v])) continue;
+        V3 o = old[v - k.v0];
+        const Part &p = part[(((o.x < 0) | (o.y < 0) << 1 | (o.z < 0) << 2) ^ home) & sym];
+        V3 to = p.x * o.x + p.y * o.y + p.z * o.z + p.t;
+        if (w1 < 1) to = o + (to - o) * w1;
+        if ((sym & 1) && std::fabs(o.x) < mid) to.x = o.x;
+        if ((sym & 2) && std::fabs(o.y) < mid) to.y = o.y;
+        if ((sym & 4) && std::fabs(o.z) < mid) to.z = o.z;
+        B.P[v] = to;
+      }
+    });
+    markDraw(grabChunks);
+  }
+  // The middle of the box around what a transform would move.
+  bool freeCenter(V3 &out) {
+    Level &B = L();
+    const HideView *H = hidden();
+    int n = (int)B.ch.size();
+    const float big = 1e30f;
+    std::vector<Box> box(n, Box{{big, big, big}, {-big, -big, -big}});
+    pfor(n, 1, [&](int c) {
+      if (H && H->vs[c] == 2) return;
+      const uint8_t *hd = hiddenIn(c);
+      Box b = box[c];
+      for (int v = B.ch[c].v0; v < B.ch[c].v1; v++) {
+        if (B.M[v] >= 0.5f || (hd && hd[v])) continue;
+        V3 p = B.P[v];
+        b.lo = {std::min(b.lo.x, p.x), std::min(b.lo.y, p.y), std::min(b.lo.z, p.z)};
+        b.hi = {std::max(b.hi.x, p.x), std::max(b.hi.y, p.y), std::max(b.hi.z, p.z)};
+      }
+      box[c] = b;
+    });
+    V3 lo{big, big, big}, hi{-big, -big, -big};
+    for (auto &b : box) {
+      lo = {std::min(lo.x, b.lo.x), std::min(lo.y, b.lo.y), std::min(lo.z, b.lo.z)};
+      hi = {std::max(hi.x, b.hi.x), std::max(hi.y, b.hi.y), std::max(hi.z, b.hi.z)};
+    }
+    if (lo.x > hi.x) return false;
+    out = (lo + hi) * 0.5f;
+    return true;
+  }
+  // The nearest visible edge within px pixels that means something: at least `longer` pixels long, at an open or hidden
+  // border, sharp, or between polygroups or masked and free parts. Looks only at the faces around the pointer.
+  bool edgeAt(float x, float y, float px, float longer, V3 &ea, V3 &eb) {
+    Level &B = L();
+    const HideView *H = hidden();
+    const uint16_t *g = groups();
+    V3 o, d;
+    std::vector<int> todo;
+    std::unordered_set<int> seen;
+    for (int i = 0; i < 9; i++) {
+      float t = (i - 1) * 0.7853982f, r = i ? px : 0;
+      if (!rayAt(x + r * std::cos(t), y + r * std::sin(t), o, d)) continue;
+      Hit hit = raycast(o, d);
+      if (hit.ok && seen.insert(hit.face).second) todo.push_back(hit.face);
+    }
+    auto normal = [&](int f) {
+      V3 n{0, 0, 0};
+      int a = B.fbeg(f), b = B.fend(f);
+      for (int i = a + 1; i + 1 < b; i++) n += cross(B.P[B.fv[i]] - B.P[B.fv[a]], B.P[B.fv[i + 1]] - B.P[B.fv[a]]);
+      return norm(n);
+    };
+    struct Found { float far, t; int a, b; };
+    std::vector<Found> found;
+    for (size_t at = 0; at < todo.size() && todo.size() < 200000; at++) {
+      int f = todo[at], s = B.fbeg(f), n = B.fend(f) - s;
+      for (int i = 0; i < n; i++) {
+        int a = B.fv[s + i], b = B.fv[s + (i + 1) % n];
+        float wa, wb;
+        V3 p = vp.persp(B.P[a], &wa), q = vp.persp(B.P[b], &wb);
+        if (wa <= 0 || wb <= 0) continue;
+        float ax = (p.x + 1) * w / 2 - x, ay = (p.y + 1) * h / 2 - y, dx = (q.x - p.x) * w / 2, dy = (q.y - p.y) * h / 2;
+        float l2 = dx * dx + dy * dy, t = l2 > 0 ? std::clamp(-(ax * dx + ay * dy) / l2, 0.0f, 1.0f) : 0;
+        float far = std::hypot(ax + dx * t, ay + dy * t);
+        if (far > px) continue;
+        int other = -1;
+        for (int k = B.vfo[a]; k < B.vfo[a + 1] && other < 0; k++) {
+          int e = B.vf[k];
+          if (e == f || (H && H->F[e])) continue;
+          for (int j = B.fbeg(e); j < B.fend(e); j++) if (B.fv[j] == b) other = e;
+        }
+        if (other >= 0 && seen.insert(other).second) todo.push_back(other);
+        if (l2 >= longer * longer || other < 0 || (g && g[f] != g[other]) || (B.M[a] > 0.5f) != (B.M[b] > 0.5f)
+            || dot(normal(f), normal(other)) < 0.766f) found.push_back({far, t, a, b});
+      }
+    }
+    std::sort(found.begin(), found.end(), [](const Found &p, const Found &q) { return p.far < q.far; });
+    if (found.size() > 24) found.resize(24);
+    for (auto &e : found) {
+      V3 c = B.P[e.a] + (B.P[e.b] - B.P[e.a]) * e.t, s = vp.persp(c);
+      if (!rayAt((s.x + 1) * w / 2, (s.y + 1) * h / 2, o, d)) continue;
+      Hit hit = raycast(o, d);
+      if (hit.ok && dot(hit.p - c, d) < -std::max(radiusAt(c, 4), B.edgeLen * 0.01f)) continue;  // something is in front
+      ea = B.P[e.a];
+      eb = B.P[e.b];
+      return true;
+    }
+    return false;
+  }
+
   // ---------------------------------------------------------------- morph target
   bool morphHere() { return mt && mt->level == cur && mt->P.n == (size_t)L().nv; }
   void morphSet(bool store) {
@@ -3282,7 +3427,7 @@ template <class F> static auto guard(F &&f, decltype(f()) bad) -> decltype(f()) 
 }
 #define S(x) (*(Session *)(x))
 
-API int ns_abi() { return 18; }
+API int ns_abi() { return 19; }
 API const char *ns_error() { return g_err.c_str(); }
 API void ns_init() { if (!g_pool) g_pool = new Pool(); }
 API void ns_shutdown() { delete g_pool; g_pool = nullptr; }
@@ -4008,6 +4153,17 @@ API float ns_radius_at(void *h, float x, float y, float z, float px) { return S(
 API int ns_stroke_begin(void *h, const BrushParams *b) { return guard([&] { return (int)S(h).strokeBegin(*b); }, -1); }
 API int ns_stroke_sample(void *h, float x, float y, float p) { return guard([&] { return S(h).strokeSample(x, y, p); }, -1); }
 API int ns_stroke_end(void *h, int cancel) { return guard([&] { return S(h).strokeEnd(cancel != 0); }, -1); }
+API int ns_transform_begin(void *h, int sym, const float *at) { return guard([&] { return (int)S(h).transformBegin(sym, {at[0], at[1], at[2]}); }, -1); }
+API int ns_transform_to(void *h, const float *m) { return guard([&] { S(h).transformTo(m); return 1; }, -1); }
+API int ns_free_center(void *h, float *o) { return guard([&] { V3 c{}; bool r = S(h).freeCenter(c); o[0] = c.x; o[1] = c.y; o[2] = c.z; return (int)r; }, -1); }
+API int ns_edge_at(void *h, float x, float y, float px, float longer, float *o) {
+  return guard([&] {
+    V3 a{}, b{};
+    bool r = S(h).edgeAt(x, y, px, longer, a, b);
+    o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = b.x; o[4] = b.y; o[5] = b.z;
+    return (int)r;
+  }, -1);
+}
 API int ns_undo(void *h) { return guard([&] { return (int)S(h).doUndo(); }, -1); }
 API int ns_redo(void *h) { return guard([&] { return (int)S(h).doRedo(); }, -1); }
 API int ns_divide(void *h, int smooth) { return guard([&] { S(h).divide(smooth != 0); return 1; }, -1); }

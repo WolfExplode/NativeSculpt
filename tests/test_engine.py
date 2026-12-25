@@ -1371,6 +1371,61 @@ def test_wire_lines_of_other_faces():
     assert len(a) == len({frozenset((f[i], f[i - 1])) for f in faces for i in range(len(f))}) == 9
 
 
+def turn(deg, axis=2, at=(0, 0, 0), move=(0, 0, 0), scale=1):
+    """4x4: rotate and scale around a point, then move."""
+    a, m = np.radians(deg), np.eye(4); i, j = [k for k in range(3) if k != axis]
+    m[i, i] = m[j, j] = np.cos(a); m[i, j] = -np.sin(a); m[j, i] = np.sin(a)
+    m[:3, :3] *= scale; m[:3, 3] = np.array(at) - m[:3, :3] @ at + move
+    return m
+
+
+def apply(m, p): return p @ m[:3, :3].T + m[:3, 3]
+
+
+def test_transform():
+    e = fresh(3); p = snap(e); m = turn(30, 1, (.2, 0, 0), (.1, .2, .3), 1.2); undo = e.info['undo']
+    assert e.transform_begin((.2, 0, 0)); e.transform_to(turn(80)); e.refresh(); e.transform_to(m); e.refresh(); assert e.stroke_end() > 0
+    q = snap(e); close(q, apply(m, p), 1e-6); close(e.normals(), ref_normals(e), 2e-3); assert e.info['undo'] == undo + 1
+    e.undo(); assert (snap(e) == p).all(); e.redo(); assert (snap(e) == q).all(); e.undo()
+    e.transform_begin((0, 0, 0)); e.transform_to(m); e.stroke_end(True); assert (snap(e) == p).all() and e.info['undo'] == undo; e.transform_to(m); assert (snap(e) == p).all(), 'only while one runs'
+    # Lower levels follow, and the higher ones keep their detail.
+    e.set_level(1); a = snap(e); e.transform_begin((0, 0, 0)); e.transform_to(m); e.stroke_end(); close(snap(e), apply(m, a), 1e-6); e.set_level(3); close(snap(e), apply(m, p), 2e-3)
+
+
+def test_transform_mask_and_hidden():
+    e = fresh(3); e.mask_shape([(300, 0), (600, 0), (600, 600), (300, 600)]); [e.mask('BLUR') for _ in range(3)]; p, k = snap(e), e.mask_values().copy(); assert ((k > .01) & (k < .99)).any()
+    m = turn(40, 1, move=(-.5, 0, 0)); assert e.transform_begin((-.5, 0, 0)); e.transform_to(m); e.stroke_end(); q = snap(e)
+    close(q, p + (apply(m, p) - p) * (1 - k[:, None]), 1e-6); assert (q[k == 1] == p[k == 1]).all(); e.undo()
+    c = e.free_center(); f = p[k < .5]; close(c, (f.min(0) + f.max(0)) / 2)
+    e.mask('CLEAR'); close(e.free_center(), np.zeros(3), 1e-6); e.hide_shape([(300, 0), (600, 0), (600, 600), (300, 600)], False); assert e.info['hidden']; assert e.free_center()[0] < -.4
+    e.transform_begin((-.5, 0, 0)); e.transform_to(m); e.stroke_end(); moved = np.abs(snap(e) - p).max(1) > 1e-7; assert moved.any() and p[moved][:, 0].max() < .1 and not moved[p[:, 0] > .1].any()
+    e.undo(); e.mask('FILL'); assert not e.transform_begin((0, 0, 0)) and e.free_center() is None; assert (snap(e) == p).all() and e.stroke_end() == 0
+
+
+def test_transform_symmetry():
+    for sym, f in ((1, (-1, 1, 1)), (2, (1, -1, 1)), (4, (1, 1, -1))):
+        e = fresh(2); p = snap(e); ax = sym >> 1 if sym < 4 else 2; m = turn(20, (ax + 1) % 3, move=(.05, .06, .07)); at = np.zeros(3); at[ax] = -.5
+        e.transform_begin(at, sym); e.transform_to(m); e.stroke_end(); q = snap(e); near = p[:, ax] < -1e-3; far = p[:, ax] > 1e-3; mid = ~near & ~far
+        close(q[near], apply(m, p[near]), 1e-6); close(q[far], apply(m, p[far] * f) * f, 1e-6); assert mid.any() and (q[mid, ax] == p[mid, ax]).all()
+
+
+def test_transform_into_a_layer():
+    e = fresh(3); p = snap(e); uid = e.layer_add('A'); e.transform_begin((0, 0, 0)); m = turn(25, 0, move=(0, .2, 0)); e.transform_to(m); e.stroke_end(); q = snap(e); close(q, apply(m, p), 1e-6)
+    e.layer_visible(uid, False); close(snap(e), p, 1e-6); e.layer_visible(uid, True); close(snap(e), q, 2e-6); e.layer_strength(uid, .5); close(snap(e), (p + q) / 2, 2e-6)
+
+
+def test_edge_at():
+    co = np.array([(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], np.float32)
+    e = make(co, [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]); view(e)
+    ends = lambda a: sorted(map(tuple, np.round(a, 3).tolist()))
+    assert ends(e.edge_at(495, 320, 14, 30)) == [(1, -1, 1), (1, 1, 1)] and ends(e.edge_at(505, 320, 14, 30)) == [(1, -1, 1), (1, 1, 1)], 'inside, and just beside it'
+    assert e.edge_at(300, 300, 14, 30) is None and e.edge_at(560, 300, 14, 30) is None
+    # On a dense mesh plain edges do not count, borders do.
+    e = fresh(4, 6); assert e.edge_at(300, 300, 14, 30) is None
+    e.mask_shape([(300, 0), (600, 0), (600, 600), (300, 600)]); a = e.edge_at(306, 340, 14, 30); assert a is not None and np.abs(a[:, 0]).max() < .1 and (a[:, 2] > .8).all(), a
+    e.group_new(); assert not e.has_mask(); a = e.edge_at(306, 340, 14, 30); assert a is not None and np.abs(a[:, 0]).max() < .1; assert e.edge_at(400, 300, 14, 30) is None
+
+
 def main():
     names = [n for n in globals() if n.startswith('test_')]
     pick = sys.argv[1:]

@@ -53,6 +53,11 @@ pressure and texture apply. Afterwards the chosen brush is back. With the BBrush
 With the BBrush shortcuts that brush is Blender's active one as soon as the key is held: the shelf, the cursor and the header show it, and
 it has Blender's own size and strength for it (one for all brushes when they are unified). A brush picked in the shelf with Shift held is the Shift brush from then on.
 
+**Gizmo:** with version 3.3 or later of the separate Gizmo Plus add-on, **Ctrl+T** switches a gizmo on and off that moves, rotates and
+scales what is visible and not masked. Drag on the sculpt to put it there, with X along the drag and Z out of the surface; it
+snaps to borders of polygroups and masks and to sharp edges. Ctrl still masks and Ctrl+Shift still hides meanwhile (BBrush and ZBrush
+shortcuts), and mirroring, layers and subdivision levels work as with a brush.
+
 ### Shortcuts
 
 Choose them in the add-on preferences. **BBrush** (the default) keeps your own keys of Sculpt Mode, whatever your keymap has, and
