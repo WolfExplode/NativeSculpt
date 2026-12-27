@@ -7,7 +7,7 @@ from mathutils import Matrix, Vector
 
 from .engine import lib
 
-_shaders = {}  # (kind, source of the vertices). SCULPT; GROUPS: with polygroup colors; SHADE: all black; WIRE: lines
+_shaders = {}  # (kind, source of the vertices, with booleans). SCULPT; GROUPS: with polygroup colors; SHADE: all black; WIRE: lines
 # Sources. ENGINE: the engine draws. VBO, UBO: this module does, from vertex buffers or from uniform buffers. Python can
 # create vertex buffers but not change them, and on Vulkan the memory for new ones often takes 50 to 190 ms to get.
 # Uniform buffers can be changed, but are slower to draw, so only chunks that were sculpted have those.
@@ -86,6 +86,123 @@ void main()
 }
 '''
 
+# Booleans that are not applied yet. cuts.v: 0 their number; 1 to 3: from the sculpt to its texture; then seven for each: three from the
+# sculpt to the texture of the cutter, the operation (preview.OPS) with the depth of an inset, and three from the cutter to the
+# sculpt. What is drawn is in row0.w, see Renderer.part. in_result: is a point there
+# inside the result, taken a little inside or outside the surface it lies on? Only where both differ is that surface seen.
+MOST_CUTS = 32
+CUTS = f'struct NSCuts {{ vec4 v[{4 + 7 * MOST_CUTS}]; }};'
+CUT = '''
+float cutter_at(int k, vec3 p)
+{
+  int i = 4 + 7 * k;
+  vec3 t = vec3(dot(cuts.v[i], vec4(p, 1.0)), dot(cuts.v[i + 1], vec4(p, 1.0)), dot(cuts.v[i + 2], vec4(p, 1.0)));
+  if (any(lessThan(t, vec3(0.0))) || any(greaterThan(t, vec3(1.0)))) {
+    return 1.0;
+  }
+  ivec3 n = textureSize(field_cuts, 0);
+  float rim = 0.5 / float(n.x);
+  t.z = (clamp(t.z, rim, 1.0 - rim) + float(k)) * float(n.x) / float(n.z);
+  return textureLod(field_cuts, t, 0.0).r;
+}
+float sculpt_at(vec3 p)
+{
+  vec3 t = vec3(dot(cuts.v[1], vec4(p, 1.0)), dot(cuts.v[2], vec4(p, 1.0)), dot(cuts.v[3], vec4(p, 1.0)));
+  if (any(lessThan(t, vec3(0.0))) || any(greaterThan(t, vec3(1.0)))) {
+    return 1e9;
+  }
+  return textureLod(field_sculpt, t, 0.0).r;
+}
+/* Whether the surface at p belongs to the result: 1 when it faces the same way there, -1 when it is turned around, 0 when not.
+   sliced: whether p lies in what a slice cuts off. */
+int in_result(vec3 p, out bool sliced)
+{
+  int part = int(floor(row0.w + 0.5));
+  bool sunk = part < 0;
+  float sink = sunk ? cuts.v[7 - 7 * (part + 1)].y : 0.0;
+  float s = part > 0 ? sculpt_at(p) : 0.0;
+  /* Cutters reach a little past the surface of the sculpt, or pixels between the two stay empty. */
+  float more = cuts.v[0].z;
+  float edge = part > 0 && int(cuts.v[7 * part].x + 0.5) == 0 ? -more : more;
+  bvec2 r = part == 0 ? bvec2(true, false) : sunk ? bvec2(true) : bvec2(s < edge);
+  sliced = false;
+  for (int k = 0; k < int(cuts.v[0].x); k++) {
+    int op = int(cuts.v[7 + 7 * k].x + 0.5);
+    float depth = cuts.v[7 + 7 * k].y;
+    bvec2 c = k == part - 1 ? bvec2(true, false) : bvec2(cutter_at(k, p) < 0.0);
+    if (op == 0) {
+      r = bvec2(r.x || c.x, r.y || c.y);
+    }
+    else if (op == 1) {
+      r = bvec2(r.x && !c.x, r.y && !c.y);
+    }
+    else if (op == 2) {
+      r = bvec2(r.x && c.x, r.y && c.y);
+    }
+    else if (op == 3) {
+      sliced = sliced || c.x;
+    }
+    else {
+      /* Above the floor of the inset: at the floor that is what differs, elsewhere the depth tells. */
+      bvec2 above = k == -part - 1 ? bvec2(false, true) : bvec2((sunk ? -sink : s) > -depth - (sunk ? 0.0 : more));
+      r = bvec2(r.x && !(c.x && above.x), r.y && !(c.y && above.y));
+    }
+  }
+  return int(r.x) - int(r.y);
+}
+'''
+CUT_AWAY = '''  bool sliced;
+  int way = in_result(place, sliced);
+  if (way == 0) {
+    discard;
+  }
+'''
+# The coarse wireframe of a dense cutter: only outside the sculpt, inside it the cut is to be seen.
+CAGE = '''
+void main()
+{
+  if (sculpt_at(place) < 0.0) {
+    discard;
+  }
+  out_color = vec4(color.rgb, color.a * mix(1.0, 0.2, mask));
+}
+'''
+# Its lines as strips of two triangles, which are the same on every graphics card. row1: size of the region, width of the lines, in pixels.
+# row2: the camera, or with w 0 the way to it, from the cutter.
+CAGE_VERT = '''
+void main()
+{
+  int i = 8 + 7 * (int(floor(row0.w + 0.5)) - 1);
+  vec4 p = vec4(pos, 1.0);
+  place = vec3(dot(cuts.v[i], p), dot(cuts.v[i + 1], p), dot(cuts.v[i + 2], p));
+  nor = vec3(0.0);
+  mask = dot(normal, row2.xyz - pos * row2.w) < 0.0 ? 1.0 : 0.0;  // on the far side
+  tone = vec4(1.0);
+  vec4 a = mvp * p, b = mvp * vec4(other, 1.0);
+  vec2 d = (b.xy / max(b.w, 1e-6) - a.xy / max(a.w, 1e-6)) * row1.xy;
+  d = length(d) > 1e-6 ? normalize(d) : vec2(1.0, 0.0);
+  gl_Position = a + vec4(vec2(-d.y, d.x) / row1.xy * row1.z * side * a.w, 0.0, 0.0);
+}
+'''
+# A cutter. row1.w: -1 when it is mirrored, row2.w: when its faces look inwards on the screen, for whichever reason. The rim that
+# reaches past the sculpt is not to be seen from behind.
+FACING = '''  if ((gl_FrontFacing == (row2.w > 0.0)) != (way > 0)) {
+    discard;
+  }
+'''
+CUTTER_VERT = '''
+void main()
+{
+  nor = vec3(dot(row0.xyz, normal), dot(row1.xyz, normal), dot(row2.xyz, normal));
+  mask = 0.0;
+  tone = vec4(1.0);
+  int i = 8 + 7 * (int(floor(row0.w + 0.5)) - 1);
+  vec4 p = vec4(pos, 1.0);
+  place = vec3(dot(cuts.v[i], p), dot(cuts.v[i + 1], p), dot(cuts.v[i + 2], p));
+  gl_Position = mvp * vec4(pos, 1.0);
+}
+'''
+
 
 def lights(shading, material):
     """What the shader needs to light the sculpt as Solid shading does."""
@@ -113,22 +230,35 @@ def points_format():
     return _format
 
 
-def shader(kind='SCULPT', source='VBO'):
-    if (kind, source) not in _shaders:
+def shader(kind='SCULPT', source='VBO', cut=False):
+    """cut: with booleans that are not applied yet. CUTTER: only so, their objects."""
+    if (kind, source, cut) not in _shaders:
         info = gpu.types.GPUShaderCreateInfo()
         info.push_constant('MAT4', 'mvp')
         for r in ('row0', 'row1', 'row2', 'color'):
             info.push_constant('VEC4', r)
         wire, ubo, native = kind == 'WIRE', source == 'UBO', source == 'ENGINE'
-        types = ''
+        types = CUTS if cut else ''
+        cutter = kind in {'CUTTER', 'CAGE'}
         if wire:
             info.push_constant('FLOAT', 'pull')
         if wire and not native:
             info.push_constant('FLOAT', 'gap')
-        if kind in {'SCULPT', 'GROUPS'}:
+        if cut:
+            info.uniform_buf(2 + SLICES, 'NSCuts', 'cuts')
+            info.sampler(0, 'FLOAT_3D', 'field_sculpt')
+            info.sampler(1, 'FLOAT_3D', 'field_cuts')
+        if kind in {'SCULPT', 'GROUPS', 'CUTTER'}:
             types += LIGHTS
             info.uniform_buf(0, 'NSLights', 'light')
-        info.vertex_in(0, *(('FLOAT', 'unused') if ubo else ('VEC4', 'data')))
+        if cutter:
+            info.vertex_in(0, 'VEC3', 'pos')
+            info.vertex_in(1, 'VEC3', 'normal' if kind == 'CUTTER' else 'other')
+            if kind == 'CAGE':
+                info.vertex_in(2, 'FLOAT', 'side')
+                info.vertex_in(3, 'VEC3', 'normal')
+        else:
+            info.vertex_in(0, *(('FLOAT', 'unused') if ubo else ('VEC4', 'data')))
         if ubo:
             types += POINTS
             for i in range(SLICES):
@@ -147,6 +277,8 @@ def shader(kind='SCULPT', source='VBO'):
         io.smooth('VEC3', 'nor')
         io.smooth('FLOAT', 'mask')
         io.smooth('VEC4', 'tone')
+        if cut:
+            io.smooth('VEC3', 'place')
         info.vertex_out(io)
         info.fragment_out(0, 'VEC4', 'out_color')
         vert = VERT.replace('TINT', tone)
@@ -154,10 +286,24 @@ def shader(kind='SCULPT', source='VBO'):
             vert = FETCH + vert.replace('{\n  uint b', '{\n  vec4 data = fetch_point(gl_VertexID);\n  uint b')
         if wire:  # towards the camera, clear of the faces beside the line
             vert = vert.replace('vec4(data.xyz, 1.0);', 'vec4(data.xyz, 1.0);\n  gl_Position.z += pull;\n  tone.y = gl_Position.w;')
+        frag = 'void main()\n{\n  out_color = vec4(color.rgb, 1.0);\n}' if kind == 'SHADE' else WIRE if wire else FRAG
+        if cut:
+            vert = vert.replace('mvp * vec4(data.xyz, 1.0)', 'mvp * vec4(place, 1.0)').replace(
+                '  gl_Position = ', '  int part = int(floor(row0.w + 0.5));\n  place = data.xyz - (part < 0 ? n * cuts.v[7 - 7 * (part + 1)].y : vec3(0.0));\n  gl_Position = ', 1)
+            frag = CUT + frag.replace('{\n', '{\n' + CUT_AWAY, 1).replace(
+                '  vec3 c = base;', '  if (sliced) {\n    base = mix(base, vec3(0.9, 0.35, 0.05), 0.45);\n  }\n  vec3 c = base;')
+        if cutter:
+            vert, frag = (CAGE_VERT, CUT + CAGE) if kind == 'CAGE' else (CUTTER_VERT, frag.replace(CUT_AWAY, CUT_AWAY + FACING).replace('!gl_FrontFacing', 'gl_FrontFacing != (row1.w > 0.0)'))
         info.vertex_source(vert)
-        info.fragment_source('void main() { out_color = vec4(color.rgb, 1.0); }' if kind == 'SHADE' else WIRE if wire else FRAG)
-        _shaders[kind, source] = gpu.shader.create_from_info(info)
-    return _shaders[kind, source]
+        info.fragment_source(frag)
+        _shaders[kind, source, cut] = gpu.shader.create_from_info(info)
+    return _shaders[kind, source, cut]
+
+
+def camera(persp, view):
+    """Where the camera is, or with 0 at the end the way to it, for something that `view` brings into its space."""
+    inv = view.inverted_safe()
+    return (*inv.translation, 1.0) if persp[3][:3] != (0.0, 0.0, 0.0) else (*inv.to_3x3().col[2].normalized(), 0.0)
 
 
 def block(path, size, depth):
@@ -231,6 +377,8 @@ class Renderer:
         self.probe = {}
         self.lit = self.light = None  # values and buffer of the lights
         self.values = {}  # for the shaders, whichever are needed
+        self.preview, self.part = None, 0  # booleans to show. Being drawn: 0 the sculpt, k the k-th cutter, -k the
+        # floor of the k-th one's inset, which is the sculpt sunk that deep
         self.blank = self.nothing = None
         self.reserve = {}  # size: unused uniform buffers
         self.solid = {}  # color: uniform buffer with only that, for all chunks in a single polygroup
@@ -244,11 +392,14 @@ class Renderer:
 
     def use(self, kind, source):
         """Bind a shader and give it the values of this redraw."""
-        sh = shader(kind, source)
+        cut = self.preview is not None and kind != 'SHADE'
+        sh = shader(kind, source, cut)
         sh.bind()
         for k, v in self.values.items():
-            sh.uniform_float(k, v)
-        if kind in {'SCULPT', 'GROUPS'}:
+            sh.uniform_float(k, (*v[:3], self.part) if cut and k == 'row0' else v)
+        if cut:
+            self.preview.bind(sh)
+        if kind in {'SCULPT', 'GROUPS', 'CUTTER'}:
             sh.uniform_block('light', self.light)
         return sh
 
@@ -421,8 +572,7 @@ class Renderer:
         kind = 'GROUPS' if groups else 'SCULPT'
         mvp = persp @ world
         nm = (view.to_3x3() @ world.to_3x3().inverted_safe().transposed())
-        inv = (view @ world).inverted_safe()
-        cam = (*inv.translation, 1.0) if persp[3][:3] != (0.0, 0.0, 0.0) else (*inv.to_3x3().col[2].normalized(), 0.0)
+        cam = camera(persp, view @ world)
         gpu.state.depth_test_set('LESS_EQUAL')
         gpu.state.depth_mask_set(True)
         gpu.state.face_culling_set('NONE')
@@ -431,9 +581,47 @@ class Renderer:
         self.values = {'mvp': mvp, **rows, 'color': (*color, opacity if groups else 0.0)}
         if not (self.native and self.draw_native(kind, mvp, cam, size)):
             self.draw_batches(kind, mvp, cam, size)
+        if self.preview:
+            self.draw_preview(kind, persp, view, world, mvp, cam, size)
         gpu.state.depth_mask_set(False)
         self.lines = self.draw_wire(mvp, rows, cam, size, wire) if wire and wire[3] > 0 else 0
         gpu.state.depth_test_set('NONE')
+
+    def draw_preview(self, kind, persp, view, world, mvp, cam, size):
+        """The rest of what the booleans will leave: floors of insets, and surfaces of the cutters."""
+        values, kept = self.values, (self.uploaded, self.waiting, self.spare)
+        self.spare = 0
+        try:
+            for self.part in self.preview.floors():
+                if not (self.native and self.draw_native(kind, mvp, cam, size)):
+                    self.draw_batches(kind, mvp, cam, size)
+            for k, m, cutter in self.preview.surfaces():
+                nm = view.to_3x3() @ m.to_3x3().inverted_safe().transposed()
+                self.part = k
+                turn = -1.0 if m.determinant() < 0 else 1.0
+                self.values = {'mvp': persp @ m, 'color': (*values['color'][:3], 0.0),
+                               **{f'row{i}': (*nm[i], turn * (cutter.way if i == 2 else 1)) for i in range(3)}}
+                cutter.draw(self.use('CUTTER', 'VBO'))
+        finally:
+            self.values, self.part = values, 0
+            self.uploaded, self.waiting, self.spare = kept
+
+    def draw_cages(self, persp, view, size, width, colors):
+        """colors: gives the one for an object that is to be shown, or None."""
+        gpu.state.depth_test_set('LESS_EQUAL')
+        gpu.state.depth_mask_set(False)
+        gpu.state.blend_set('ALPHA')
+        gpu.state.face_culling_set('NONE')
+        try:
+            for self.part, o, cutter in self.preview.cages():
+                color = colors(o)
+                if color:
+                    self.values = {'mvp': persp @ o.matrix_world, 'color': color, 'row0': (0.0,) * 4, 'row1': (*size, width, 0.0), 'row2': camera(persp, view @ o.matrix_world)}
+                    cutter.draw_cage(self.use('CAGE', 'VBO'))
+        finally:
+            self.part = 0
+            gpu.state.blend_set('NONE')
+            gpu.state.depth_test_set('NONE')
 
     def draw_wire(self, mvp, rows, cam, size, color):
         """Only the lines there is room for, see ns_gl_wire. Uses the vertices that were just drawn."""
@@ -482,8 +670,7 @@ class Renderer:
 
     def silhouette(self, persp, world, view, box, color, back):
         """Draw the sculpt in one color into a part of the region: x, y, width, height."""
-        mvp, inv = persp @ world, (view @ world).inverted_safe()
-        cam = (*inv.translation, 1.0) if persp[3][:3] != (0.0, 0.0, 0.0) else (*inv.to_3x3().col[2].normalized(), 0.0)
+        mvp, cam = persp @ world, camera(persp, view @ world)
         old = gpu.state.viewport_get()
         gpu.state.depth_test_set('NONE')
         gpu.state.depth_mask_set(False)

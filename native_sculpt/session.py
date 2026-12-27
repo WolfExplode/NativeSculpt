@@ -4,6 +4,9 @@
 During a session the object holds a stand-in: a tiny mesh, so that Blender neither draws nor prepares the dense one.
 Its `native_sculpt.real` is the user's mesh. Everything that leaves Sculpt Mode, saves, renders or exports gets that back.
 
+In Object Mode the session goes on while the object has sculpt booleans to apply (see holds and boolean.py). Its mesh is
+always written there, so nothing is lost when the engine has to go.
+
 Undo is Blender's own. Every step stores in the object which state of the engine belongs to it (see Session.tag), and
 the engine follows after an undo. Sessions that ended sleep for a while, so undo can go back into them."""
 import ctypes
@@ -12,18 +15,20 @@ import time
 import traceback
 import uuid
 
-import bmesh
 import bpy
+import gpu
 import numpy as np
 from bpy.app.handlers import persistent
+from mathutils import Color, Matrix
+from gpu_extras.batch import batch_for_shader
 
-from . import brush, draw, meshio
-from .engine import EngineError
+from . import brush, draw, meshio, preview
+from .engine import EngineError, free_memory
 
 current = None          # the running Session, at most one
 chained = None          # the undo or redo that again() asked for last
 asleep = []             # ended sessions that undo can come back to, oldest first
-KEEP = 4e9              # bytes of memory they may use together
+KEEP = 4e9              # bytes of memory they may always use together. More while that leaves as much free
 hold = False            # an undo step was reached where Sculpt Mode had no session yet: wait for the first stroke
 _draw_handle = None
 _syncing = False
@@ -83,6 +88,10 @@ class Session:
         self.stroking = False  # the mouse is busy: no writing back, no other operators
         self.gesture = False
         self.parked = False   # the object has its real mesh for a moment, for a render or an export
+        self.sculpting = True  # or in Object Mode, see holds
+        self.forgot = 0       # undo steps of the engine before this one were given up, see trim
+        self.res = 0          # of the last remesh or boolean
+        self.objects = 0      # how many there were when strays() looked
         self.auto = False     # started by itself, right after Blender's own undo step for entering Sculpt Mode
         self.pushed = ''      # tag of the last undo step
         self.writes = self.written = 0
@@ -92,6 +101,7 @@ class Session:
         self.links, self.unused, self.stand_in = [], set(), 0  # see link, discard and hide
         self.world = obj.matrix_world.copy()
         self.renderer = draw.Renderer(self.eng)
+        self.preview = preview.Preview(self)  # of the sculpt booleans
 
     def _load(self, me):
         d = me.native_sculpt
@@ -237,10 +247,36 @@ class Session:
         if self.bounds is not None and np.allclose(b, self.bounds, atol=float(np.ptp(b)) * 1e-3):
             return
         self.bounds = b
-        co = [[b[i & 1 and 3], b[(i >> 1 & 1) * 3 + 1], b[(i >> 2) * 3 + 2]] for i in range(8)] + [(b[:3] + b[3:]) / 2] * 3
         me = self.obj.data
-        me.vertices.foreach_set('co', np.array(co, np.float32).ravel())
+        me.vertices.foreach_set('co', self.box(b).ravel())
         me.update()
+
+    def box(self, b):
+        """The points of the stand-in."""
+        co = [[b[i & 1 and 3], b[(i >> 1 & 1) * 3 + 1], b[(i >> 2) * 3 + 2]] for i in range(8)] + [(b[:3] + b[3:]) / 2] * 3
+        return np.array(co, np.float32)
+
+    def drift(self):
+        """In Object Mode Blender's tools change the stand-in. None: they did not, a matrix: they moved its points,
+        as Apply Scale and Set Origin do, False: something else."""
+        me = self.obj.data
+        a = self.box(self.eng.bounds())
+        if len(me.vertices) != len(a):
+            return False
+        b = np.empty(a.size, np.float32)
+        me.vertices.foreach_get('co', b)
+        b, size = b.reshape(-1, 3), float(np.ptp(a, axis=0).max())
+        if np.allclose(a, b, rtol=0, atol=size * 1e-5 + 1e-12):
+            return None
+        a4 = np.c_[a - a[8], np.ones(len(a))].astype(np.float64)
+        m, _, rank, _ = np.linalg.lstsq(a4, b.astype(np.float64), rcond=1e-9)
+        if rank < 4 or not np.allclose(a4 @ m, b, rtol=0, atol=float(np.ptp(b, axis=0).max()) * 1e-3 + 1e-12):
+            return False
+        return Matrix((*m.T.tolist(), (0, 0, 0, 1))) @ Matrix.Translation((-a[8]).tolist())
+
+    def fit_again(self):
+        self.bounds = None
+        self.fit()
 
     def show(self):
         o = self.obj
@@ -292,6 +328,17 @@ class Session:
     def memory(self):
         i = self.eng.info
         return i['memory'] + i['undo_memory']
+
+    def wakes(self, o):
+        """Can this ended session go on with the object as it is? Undo may have left it at another step."""
+        tag = o.native_sculpt_step
+        if tag.startswith(self.token + ':') and self.forgot <= int(tag.split(':')[1]) != self.eng.info['state']:
+            self.goto(tag)
+            if not self.unchanged(o.data):
+                return False
+            self.flushed = self.eng.info['version']
+            return True
+        return self.unchanged(o.data)
 
     def unchanged(self, me):
         """Does the mesh still hold what this session wrote last?"""
@@ -492,8 +539,24 @@ class Session:
     def delete_hidden(self):
         return self._cut(self.eng.delete_hidden)
 
+    def delete_visible(self):
+        """Leaves what was hidden, and shows it. One undo step for the user, who gets back what was visible."""
+        i = self.eng.info
+        if not i['hidden']:
+            raise EngineError('Nothing is hidden, so this would delete the whole sculpt: isolate a part first')
+        if i['levels'] > 1:  # before anything changes
+            raise EngineError('Deleting needs a sculpt without subdivision levels: use Keep Highest Level Only first')
+        self.eng.hide_invert()
+        try:
+            return self.delete_hidden()
+        except (EngineError, MemoryError):
+            self.eng.hide_invert()
+            raise
+
     def remesh(self, res, **how):
-        return self._cut(lambda maps: self.eng.remesh(res, maps, **how))
+        r = self._cut(lambda maps: self.eng.remesh(res, maps, **how))
+        self.res = res
+        return r
 
     def stroke_end(self, cancel=False):
         """Returns why Carve could not do its work, or an empty text."""
@@ -512,7 +575,7 @@ class Session:
         return ''
 
     def boolean(self, cutters, op, res, **how):
-        """Remesh together with other objects, as their modifiers show them."""
+        """Remesh together with other objects, as their modifiers show them. res 0: cut exactly, without a remesh."""
         if len(cutters) > 1 and op == 'INTERSECT':
             raise EngineError('Intersect with one object at a time')
         shapes = []
@@ -521,22 +584,20 @@ class Session:
                 shapes.append(self._shape(c))
             me, matrix = shapes[0]
             if len(shapes) > 1:
-                bm = bmesh.new()
-                try:
-                    for m, x in shapes:
-                        m.transform(x)
-                        if x.determinant() < 0:
-                            m.flip_normals()
-                        bm.from_mesh(m)
-                    bm.to_mesh(me)
-                finally:
-                    bm.free()
+                for m, x in shapes:
+                    m.transform(x)
+                    if x.determinant() < 0:
+                        m.flip_normals()
                 matrix = None
-            tool = meshio.create_engine(me)
+                tool = meshio.create_joined([m for m, _ in shapes])
+            else:
+                tool = meshio.create_engine(me, flat=True)
         finally:
             for m, _ in shapes:
                 bpy.data.meshes.remove(m)
         try:
+            if not res:
+                return self._cut(lambda maps: self.eng.exact(tool, op, matrix, maps))
             return self._cut(lambda maps: self.eng.boolean(tool, op, res, matrix, maps, **how))
         finally:
             tool.free()
@@ -639,21 +700,32 @@ def restore(o, keep=False):
     return True
 
 
-def enter(s):
-    """Sculpt Mode with the stand-in."""
+def pending(o):
+    """Has the object sculpt booleans that are not applied yet?"""
+    return o is not None and o.type == 'MESH' and len(o.native_sculpt_booleans) > 0
+
+
+def holds(o):
+    """Does the object want a session in Object Mode?"""
+    return pending(o) and o.mode == 'OBJECT' and bpy.context.scene.native_sculpt.enabled and why_not(o) is None
+
+
+def enter(s, sculpt=True):
+    """Sculpt Mode with the stand-in, or only that."""
     o = s.obj
     s.hide()
-    if o.mode != 'SCULPT':
+    s.sculpting = sculpt
+    if sculpt and o.mode != 'SCULPT':
         bpy.context.view_layer.objects.active = o
         bpy.ops.object.mode_set(mode='SCULPT')
 
 
-def start(obj, auto=False):
+def start(obj, auto=False, sculpt=True, push=True):
     global current, hold
     if current is not None:
         leave()
     restore(obj)
-    s = next((x for x in asleep if x.uid == obj.session_uid and why_not(obj) is None and x.unchanged(obj.data)), None)
+    s = next((x for x in asleep if x.uid == obj.session_uid and why_not(obj) is None and x.wakes(obj)), None)
     if s:
         asleep.remove(s)
         s.renderer = draw.Renderer(s.eng)
@@ -666,10 +738,12 @@ def start(obj, auto=False):
     current = s
     from . import held, ops, tools  # which import this module
     ops.keys()  # to come before those of add-ons enabled later
-    enter(s)
-    tools.show()
+    enter(s, sculpt)
+    if sculpt:
+        tools.show()
     held.rest()  # when the last session ended with a key held
-    s.push('NativeSculpt')
+    if push:
+        s.push('NativeSculpt')
     sync_layers()
     redraw()
     return s
@@ -678,12 +752,20 @@ def start(obj, auto=False):
 def rest(s, keep=False):
     """Put an ended session to sleep. keep: at least this one, however large, since redo needs it."""
     s.renderer.free()
+    s.preview.free()
     asleep.append(s)
     trim(keep)
 
 
 def trim(keep=0):
-    while len(asleep) > keep and sum(x.memory() for x in asleep) > KEEP:
+    # Coming back to a session is a lot faster than to start again, and keeps the lattice that booleans are cut into.
+    def full():
+        return len(asleep) > keep and sum(x.memory() for x in asleep) > max(KEEP, free_memory())
+    for x in asleep[:len(asleep) - keep]:
+        if full() and x.eng.info['undo']:  # what came before is still in the mesh, as it was last written
+            x.forgot = x.eng.info['state']
+            x.eng.forget()
+    while full():
         asleep.pop(0).eng.free()
 
 
@@ -721,14 +803,15 @@ def end(recover=False):
 
 def leave(mode='OBJECT'):
     """End the session and go to another mode, also when Blender is there already."""
-    o = current.obj
+    s = current
+    o = s.obj
     if o is None:
         return end()
     with bpy.context.temp_override(active_object=o, object=o):
         if o.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
         end()
-        bpy.ops.ed.undo_push(message='Leave Sculpt Mode')
+        bpy.ops.ed.undo_push(message='Leave Sculpt Mode' if s.sculpting else 'Leave Sculpt Booleans')
         if mode != 'OBJECT':
             bpy.ops.object.mode_set(mode=mode)
             bpy.ops.ed.undo_push(message='Change Mode')
@@ -841,6 +924,35 @@ def face_set_opacity(overlay):
     return overlay.sculpt_mode_face_sets_opacity if overlay.show_overlays and overlay.show_sculpt_face_sets else 0.0
 
 
+def draw_selected(ctx, o, s):
+    """Blender draws its outline around the stand-in, where there is nothing to see. This is the box around the sculpt."""
+    v = ctx.space_data.overlay
+    if not (v.show_overlays and v.show_outline_selected and o.select_get()):
+        return
+    c = s.box(s.eng.bounds())[:8]
+    lines = [c[i] for k in (1, 2, 4) for i in sum(((i, i | k) for i in range(8) if not i & k), ())]
+    theme = ctx.preferences.themes[0].view_3d
+    sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    with gpu.matrix.push_pop():
+        gpu.matrix.multiply_matrix(s.world)
+        sh.bind()
+        sh.uniform_float('viewportSize', (ctx.region.width, ctx.region.height))
+        sh.uniform_float('lineWidth', 1.5 * ctx.preferences.system.pixel_size)
+        sh.uniform_float('color', (*(theme.object_active if o == ctx.view_layer.objects.active else theme.object_selected), 1.0))
+        gpu.state.depth_test_set('LESS_EQUAL')
+        batch_for_shader(sh, 'LINES', {'pos': [tuple(map(float, p)) for p in lines]}).draw(sh)
+        gpu.state.depth_test_set('NONE')
+
+
+def cage_color(ctx, o):
+    """As Blender draws the wires of the object, or None when it is not shown."""
+    if not ctx.space_data.overlay.show_overlays or o.display_type != 'BOUNDS' or not o.visible_in_viewport_get(ctx.space_data):
+        return None
+    theme = ctx.preferences.themes[0].view_3d
+    c = theme.wire if not o.select_get() else theme.object_active if o == ctx.view_layer.objects.active else theme.object_selected
+    return (*Color(c[:3]).from_srgb_to_scene_linear(), 1.0)
+
+
 def on_draw():
     s = current
     if s is None or s.orphan:
@@ -858,16 +970,21 @@ def on_draw():
     s.renderer.spare = 0 if s.stroking or s.moving() else draw.SPARE
     try:
         st = ctx.scene.native_sculpt
+        s.renderer.preview = s.preview if s.preview.ready() else None
         s.renderer.use_lights(draw.lights(ctx.space_data.shading, o.active_material))
         size = ctx.region.width, ctx.region.height
         path = s.eng.swath() if s.stroking and s.cutting == now else ()
         if len(path):  # what is about to be cut away is gone from this view already
             draw.block(path, size, 0)
         s.renderer.draw(r.perspective_matrix, r.view_matrix, s.world, surface_color(ctx, o), size,
-                        face_set_opacity(ctx.space_data.overlay), wire_color(ctx, o))
+                        face_set_opacity(ctx.space_data.overlay) if o.mode == 'SCULPT' else 0.0, wire_color(ctx, o))
+        if s.renderer.preview:
+            s.renderer.draw_cages(r.perspective_matrix, r.view_matrix, size, 1.5 * ctx.preferences.system.pixel_size, lambda c: cage_color(ctx, c))
+        if o.mode == 'OBJECT':
+            draw_selected(ctx, o, s)
         if len(path):
             draw.block(path, size, 1)
-        if st.silhouette:
+        if st.silhouette and o.mode == 'SCULPT':
             s.renderer.silhouette(r.perspective_matrix, s.world, r.view_matrix, silhouette_box(ctx, st),
                                   (0.0, 0.0, 0.0), (0.8, 0.8, 0.8))
         # Bring the rest to the graphics card while nothing else happens, so turning the view is smooth.
@@ -901,9 +1018,114 @@ def busy():
 
 
 def ready(o):
-    """Can a session start on this object in Sculpt Mode?"""
-    return (o is not None and o.type == 'MESH' and o.mode == 'SCULPT' and bpy.context.scene.native_sculpt.enabled
+    """Can a session start on this object, in Sculpt Mode or for its booleans?"""
+    return holds(o) or (o is not None and o.type == 'MESH' and o.mode == 'SCULPT' and bpy.context.scene.native_sculpt.enabled
             and why_not(o) is None)
+
+
+def rival(s):
+    """Is another object active that needs the session? There is only one."""
+    a = bpy.context.view_layer.objects.active
+    return a is not None and a.session_uid != s.uid and ready(a)
+
+
+def joined():
+    ops = bpy.context.window_manager.operators
+    return len(ops) > 0 and ops[-1].bl_idname == 'OBJECT_OT_join'
+
+
+def refuse(text):
+    """Take back what Blender did to the stand-in, since it would lose the sculpt."""
+    again('UNDO')
+    if not bpy.app.background:
+        wm = bpy.context.window_manager
+        with bpy.context.temp_override(window=wm.windows[0]):
+            wm.popup_menu(lambda m, _: m.layout.label(text=text), title='NativeSculpt', icon='ERROR')
+    print('NativeSculpt:', text)
+
+
+def gone(s):
+    """The object is no longer there in Object Mode. Its mesh was written, and undo brings both back."""
+    global current
+    current = None
+    rest(s, 1)
+    if joined():
+        refuse('Apply or remove the sculpt booleans before joining this object')
+    sync_layers()
+    redraw()
+
+
+def strays(s):
+    """Copies of the object made in Object Mode have its stand-in: give them the sculpt."""
+    if len(bpy.data.objects) == s.objects:
+        return
+    s.objects = len(bpy.data.objects)
+    for o in bpy.data.objects:
+        if o.type == 'MESH' and o.session_uid != s.uid and o.data.native_sculpt.real:
+            shared, real = o.data == s.obj.data, o.data.native_sculpt.real
+            me = o.data
+            o.data = real if shared else real.copy()
+            if not shared and me.users == 0:
+                s.discard(me)
+
+
+def settle_mode(s):
+    """Follow the object between Sculpt Mode and Object Mode, and take over what Blender's tools do to it there.
+    Returns whether something changed."""
+    from . import tools
+    o = s.obj
+    if s.sculpting != (o.mode == 'SCULPT'):
+        s.sculpting = not s.sculpting
+        if s.sculpting:
+            tools.show()
+        else:
+            tools.hide()
+            s.fit_again()  # exactly, for drift()
+            s.flush()
+            s.push('Leave Sculpt Mode')
+        return True
+    if s.sculpting:
+        return False
+    m = s.drift()
+    if m is False:
+        refuse('Apply or remove the sculpt booleans first: this would change the sculpt while the engine holds it')
+        return True
+    if m is not None:
+        end()
+        me = o.data
+        me.transform(m)
+        if m.determinant() < 0:
+            me.flip_normals()
+        me.update()
+        start(o, sculpt=False, push=False).push('Apply Transform')
+        return True
+    strays(s)
+    return False
+
+
+def refresh():
+    """Bring the preview of the booleans up to date."""
+    s = current
+    if s and not s.orphan and not s.stroking and s.obj and pending(s.obj) and s.preview.update():
+        redraw()
+
+
+def soon():
+    refresh()  # as a timer, which must not return anything
+
+
+@persistent
+def on_change(scene, graph):
+    """A cutter got another shape, maybe while something is dragged: do not wait for tick()."""
+    s = current
+    if s is None or not s.preview.known:
+        return
+    changed = {u.id.original.session_uid for u in graph.updates if u.is_updated_geometry and isinstance(u.id, bpy.types.Object)}
+    changed &= s.preview.known.keys()
+    if changed:
+        s.preview.dirty |= changed
+        if not bpy.app.timers.is_registered(soon):
+            bpy.app.timers.register(soon, first_interval=0)
 
 
 def tick():
@@ -911,6 +1133,7 @@ def tick():
     global hold, _wanted
     try:
         s = current
+        refresh()
         if _wanted == 'ASKED':
             _wanted = 'WORKING'
             try:
@@ -924,13 +1147,15 @@ def tick():
             pass
         elif s is None:
             o = bpy.context.view_layer.objects.active
-            if o is None or o.mode != 'SCULPT':
+            if o is None or o.mode != 'SCULPT' and not holds(o):
                 hold = False
             elif not hold and ready(o) and not busy():
-                start(o, auto=True)
+                start(o, auto=True, sculpt=o.mode == 'SCULPT')
         elif not s.stroking:
             o = s.obj
-            if o is None:
+            if o is None and not s.sculpting:
+                gone(s)
+            elif o is None:
                 if not s.orphan:
                     s.orphan = True
                     redraw()
@@ -939,8 +1164,12 @@ def tick():
                     s.orphan = False
                     s.flushed = -1
                     redraw()
-                if o.mode != 'SCULPT':
+                if o.mode != 'SCULPT' and not holds(o):
                     leave(o.mode)
+                elif o.mode == 'OBJECT' and not busy() and rival(s):
+                    leave()
+                elif not s.parked and s.attached() and not busy() and settle_mode(s):
+                    redraw()
                 elif exporting():
                     park()
                 elif s.parked or not s.attached():
@@ -1040,7 +1269,7 @@ def follow(step):
     o = next((o for o in held if s and o.session_uid == s.uid), held[0] if held else None)
     if o:
         tag = o.native_sculpt_step
-        x = next((x for x in ([s] if s else []) + asleep if tag.startswith(x.token + ':')), None)
+        x = next((x for x in ([s] if s else []) + asleep if tag.startswith(x.token + ':') and int(tag.split(':')[1]) >= x.forgot), None)
         if x is not s and s:
             current = None
             rest(s, 1)
@@ -1059,8 +1288,13 @@ def follow(step):
             x.orphan = x.parked = False
             x.goto(tag)
             x.bounds = None
+            x.sculpting = o.mode == 'SCULPT'
+            (tools.show if x.sculpting else tools.hide)()
+            x.objects = 0
+            x.preview.dirty.update(x.preview.known)  # Blender does not tell what the step changed
             # Reached the moment between leaving the mode and the end of the session, or a mere writing back.
-            if o.mode != 'SCULPT' or before != tag and before.rpartition(':')[0] == tag.rpartition(':')[0]:
+            # Or one that tick() would change right away: another object needs the session, or a tool changed the stand-in.
+            if o.mode != 'SCULPT' and (not holds(o) or rival(x) or x.drift() is not None) or before != tag and before.rpartition(':')[0] == tag.rpartition(':')[0]:
                 again(step)
     else:
         if s:
@@ -1110,7 +1344,8 @@ def on_redo_post(*_):
 
 HANDLERS = (('save_pre', on_save_pre), ('save_post', on_save_post), ('save_post_fail', on_save_post),
             ('load_pre', on_load_pre), ('load_post', on_load_post), ('load_post_fail', on_load_post),
-            ('undo_pre', on_undo_pre), ('redo_pre', on_undo_pre), ('undo_post', on_undo_post), ('redo_post', on_redo_post), ('render_init', on_render))
+            ('undo_pre', on_undo_pre), ('redo_pre', on_undo_pre), ('undo_post', on_undo_post), ('redo_post', on_redo_post), ('render_init', on_render),
+            ('depsgraph_update_post', on_change))
 
 
 def register():

@@ -209,7 +209,10 @@ struct Remesher {
     B.buildEdges();
     struct Rim { int a, b, face; };
     std::vector<Rim> r;
-    for (size_t i = 0; i < B.e.size(); i++) {
+    constexpr int64_t PIECE = 65536;
+    std::vector<std::vector<Rim>> piece((B.e.size() + PIECE - 1) / PIECE);
+    pblocks((int64_t)B.e.size(), PIECE, [&](int64_t from, int64_t to) { for (int64_t i = from; i < to; i++) {
+      auto &r = piece[from / PIECE];
       const Edge &e = B.e[i];
       int net = 0, face = e.f0;
       for (int k = B.vfo[e.v0]; k < B.ve(e.v0); k++) {
@@ -222,7 +225,8 @@ struct Remesher {
       }
       for (; net > 0; net--) r.push_back({e.v1, e.v0, face});
       for (; net < 0; net++) r.push_back({e.v0, e.v1, face});
-    }
+    } });
+    for (auto &x : piece) r.insert(r.end(), x.begin(), x.end());
     B.dropEdges();
     if (r.empty()) return;
     // Borders that touch become one: each point takes the place of a nearby one. Never of a chain of them,
@@ -394,6 +398,8 @@ struct Remesher {
     pblocks(B.nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) turned[v] = std::binary_search(turn.begin(), turn.end(), part.root((int)v)); });
   }
 
+  // More faces than there can be, or than there is memory for.
+  static bool tooMany(int64_t faces) { return faces > 60000000 && (faces > 140000000 || freeMemory() < faces * 220); }
   // m: from the space of the tool to that of the sculpt, three rows of four. After flip and h are known.
   void loadTool(Session &from, const float *m, Op o) {
     Remesher c(from, T);
@@ -408,28 +414,42 @@ struct Remesher {
     op = o;
     toolP.resize((size_t)c.B.nv + c.capP.size());
     V3 lo{1e30f, 1e30f, 1e30f}, hi = lo * -1.0f;
-    for (size_t i = 0; i < toolP.size(); i++) {
-      V3 p = c.at3(c.base, (int)i);
-      p = {m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3], m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7], m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]};
-      if (!(std::fabs(p.x * inv) < 2e5f && std::fabs(p.y * inv) < 2e5f && std::fabs(p.z * inv) < 2e5f))  // keeps winding() within 64 bits
-        throw std::runtime_error("the other object is too large or too far away for this resolution");
-      toolP[i] = p;
-      lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
-      hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
-    }
+    std::atomic<bool> far{false};
+    std::mutex mx;
+    pblocks((int64_t)toolP.size(), 65536, [&](int64_t a, int64_t b) {
+      V3 l{1e30f, 1e30f, 1e30f}, g = l * -1.0f;
+      for (int64_t i = a; i < b; i++) {
+        V3 p = c.at3(c.base, (int)i);
+        p = {m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3], m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7], m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]};
+        if (!(std::fabs(p.x * inv) < 2e5f && std::fabs(p.y * inv) < 2e5f && std::fabs(p.z * inv) < 2e5f)) { far = true; return; }  // keeps winding() within 64 bits
+        toolP[i] = p;
+        l = {std::min(l.x, p.x), std::min(l.y, p.y), std::min(l.z, p.z)};
+        g = {std::max(g.x, p.x), std::max(g.y, p.y), std::max(g.z, p.z)};
+      }
+      std::lock_guard<std::mutex> k(mx);
+      lo = {std::min(l.x, lo.x), std::min(l.y, lo.y), std::min(l.z, lo.z)};
+      hi = {std::max(g.x, hi.x), std::max(g.y, hi.y), std::max(g.z, hi.z)};
+    });
+    if (far) throw std::runtime_error("the other object is too large or too far away for this resolution");
     toolT.resize(n * 3);
+    std::vector<std::pair<double, double>> part(n / 65536 + 1, {0, 0});  // added in order: the same result every time
+    pblocks((int64_t)n, 65536, [&](int64_t a, int64_t b) {
+      double vol = 0, sum = 0;
+      for (int64_t t = a; t < b; t++) {
+        int *v = &toolT[t * 3];
+        c.corners((int)t, v);
+        V3 x = (toolP[v[0]] - toolP[0]) * inv, y = (toolP[v[1]] - toolP[0]) * inv, z = (toolP[v[2]] - toolP[0]) * inv, k = cross(y - x, z - x);
+        vol += (double)dot(x, k) / 6;
+        sum += ((double)std::fabs(k.x) + std::fabs(k.y) + std::fabs(k.z)) * 0.5;
+      }
+      part[a / 65536] = {vol, sum};
+    });
     double vol = 0, sum = 0;
-    for (size_t t = 0; t < n; t++) {
-      int *v = &toolT[t * 3];
-      c.corners((int)t, v);
-      V3 x = (toolP[v[0]] - toolP[0]) * inv, y = (toolP[v[1]] - toolP[0]) * inv, z = (toolP[v[2]] - toolP[0]) * inv, k = cross(y - x, z - x);
-      vol += (double)dot(x, k) / 6;
-      sum += ((double)std::fabs(k.x) + std::fabs(k.y) + std::fabs(k.z)) * 0.5;
-    }
+    for (auto &x : part) { vol += x.first; sum += x.second; }
     double size = (double)std::max(hi.x - lo.x, std::max(hi.y - lo.y, hi.z - lo.z)) * inv;
     if (!(std::fabs(vol) > size * size * size * 1e-9)) throw std::runtime_error("the other object has no volume");
-    if (op == UNION && sum > 60000000) throw std::runtime_error("this would make too many faces: choose a lower resolution");
-    if ((vol < 0) != toolTurned()) for (size_t t = 0; t < n; t++) std::swap(toolT[t * 3 + 1], toolT[t * 3 + 2]);
+    if (op == UNION && tooMany((int64_t)std::min(sum, 1e18))) throw std::runtime_error("this would make too many faces: choose a lower resolution");
+    if ((vol < 0) != toolTurned()) pblocks((int64_t)n, 65536, [&](int64_t a, int64_t b) { for (int64_t t = a; t < b; t++) std::swap(toolT[t * 3 + 1], toolT[t * 3 + 2]); });
   }
   bool toolTurned() const { return flip != (op == SUBTRACT); }
 
@@ -564,7 +584,7 @@ struct Remesher {
       D.n[k] = (int)(b - a) + 1;
       all *= D.n[k];
     }
-    if (all > 1.3e8 || std::max({D.n[0], D.n[1], D.n[2]}) > 1000) throw std::runtime_error("this resolution is too high for the size of the sculpt");
+    if (all > 1.8e8 || std::max({D.n[0], D.n[1], D.n[2]}) > 1000) throw std::runtime_error("this resolution is too high for the size of the sculpt");
     Buf<uint8_t> used;
     used.zalloc((size_t)all);
     auto use = [&](int, V3 a, V3 b, V3 c) { blocksAt(a, b, c, MARGIN, [&](size_t i) { mark(used[i]); }); };
@@ -1481,7 +1501,7 @@ struct Remesher {
       });
     };
     if (!old || tool) measure();  // a remeshed level faces outwards, and has about as many faces as it will get
-    if (sum > 60000000) throw std::runtime_error("this would make about " + std::to_string(sum / 1000000) + " million faces: choose a lower resolution");
+    if (tooMany(sum)) throw std::runtime_error("this would make about " + std::to_string(sum / 1000000) + " million faces" + (sum > 140000000 ? "" : ", too many for the free memory") + ": choose a lower resolution");
     flip = !old && vol < 0;
     if (tool) loadTool(*tool, m44, with);
 
@@ -2011,12 +2031,19 @@ static int remesh(Session &s, int res, float gap, float blur, bool polish, bool 
   s.setLevel(s.nl() - 1);  // all detail
   s.freshen();
   Fade fade{s.clock, s.nl() == 1 ? history : 0, blur > 0 ? std::min(blur, 100.0f) : 0.0f, polish};
-  if (!tool && !(gap > 0) && !maps && (s.nl() > 1 || fade.count(s.L()) * 4 < s.L().verts())) {
-    int r = patch(s, std::clamp(res, 8, 4096), T);
+  const bool here = !(gap > 0) && !maps && (s.nl() > 1 || fade.count(s.L()) * 4 < s.L().verts());
+  if (here) {
+    if (tool && mostlyEmpty(s.L())) pack(s);
+    if (tool) fade.clock = ++s.clock;  // a step like a stroke
+    const With with{tool, m, (Remesher::Op)op};
+    int r = -1;
+    try { r = patch(s, std::clamp(res, 8, 4096), T, nullptr, nullptr, tool ? &with : nullptr); }
+    catch (...) { if (tool) s.clock--; if (s.cur != home) s.setLevel(home); throw; }
+    if (tool && r <= 0) s.clock--;
     if (r >= 0) return smoothHere(s, fade, T, r == 2) ? 2 : r;
   }
   pack(s);
-  if (tool) fade.clock = ++s.clock;  // a step like a stroke
+  if (tool) fade.clock = ++s.clock;
   Remesher r(s, T);
   try { return r.make(std::clamp(res, 8, 4096), gap, fade, maps, home, tool, m, (Remesher::Op)op); }
   catch (...) { if (tool) s.clock--; if (s.cur != home) s.setLevel(home); throw; }

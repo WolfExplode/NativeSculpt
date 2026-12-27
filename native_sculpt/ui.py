@@ -5,7 +5,6 @@ with the ".sculpt_mode" context as popovers in the tool header, and the whole ta
 import bpy
 
 from . import brush, held, session, tools
-from .gesture import BOOLEAN_ITEMS, selected_cutters
 from .held import bbrush, ctrl_masks
 from .props import brush_icon
 
@@ -19,14 +18,6 @@ def running():
 
 
 # ---------------------------------------------------------------------- header menus
-
-class NS_MT_boolean(bpy.types.Menu):
-    bl_label = 'Boolean'
-
-    def draw(self, context):
-        for op, name, _ in BOOLEAN_ITEMS:
-            self.layout.operator('native_sculpt.boolean', text=name).op = op
-
 
 class NS_MT_morph(bpy.types.Menu):
     bl_label = 'Morph Target'
@@ -53,6 +44,9 @@ def draw_sculpt(self, context):
     r = c.row()
     r.enabled = i['levels'] == 1
     r.operator('native_sculpt.hide', text='Delete Hidden').op = 'DELETE'
+    r = c.row()
+    r.enabled = i['levels'] == 1
+    r.operator('native_sculpt.hide', text='Delete Visible').op = 'DELETE_VISIBLE'
     l.separator()
     l.operator('native_sculpt.divide', icon='MOD_SUBSURF')
     for delta, name, ok in ((1, 'Higher Level', i['level'] < i['levels'] - 1), (-1, 'Lower Level', i['level'] > 0)):
@@ -62,7 +56,6 @@ def draw_sculpt(self, context):
     l.operator('native_sculpt.single_level')
     l.separator()
     l.operator('native_sculpt.remesh', text='Remesh', icon='MOD_REMESH')
-    l.menu('NS_MT_boolean')
     l.menu('NS_MT_morph')
     l.separator()
     l.operator('native_sculpt.switch', text='Transfer Sculpt Mode')
@@ -339,17 +332,6 @@ def draw_remesh(self, context):
         l.label(text='Show everything before remeshing', icon='INFO')
     elif i['levels'] > 1:
         l.label(text='Replaces the subdivision levels', icon='INFO')
-    l.separator()
-    picked = selected_cutters()
-    if picked:
-        l.label(text=f'Boolean with {picked[0].name if len(picked) == 1 else f"{len(picked)} selected objects"}',
-                icon='OBJECT_DATA')
-    else:
-        l.prop(st, 'cutter', text='Boolean with')
-    r = l.row(align=True)
-    for op, name, _ in BOOLEAN_ITEMS:
-        r.operator('native_sculpt.boolean', text=name).op = op
-    l.prop(st, 'cutter_hide')
 
 
 class NS_PT_morph(ModePanel, bpy.types.Panel):
@@ -446,7 +428,7 @@ class NSPreferences(bpy.types.AddonPreferences):
         self.layout.prop(self, 'write_back_minutes')
 
 
-CLASSES = (NS_MT_boolean, NS_MT_morph, NS_PT_keys, NS_PT_levels, NS_UL_layers, NS_PT_layers, NS_PT_morph, NSPreferences)
+CLASSES = (NS_MT_morph, NS_PT_keys, NS_PT_levels, NS_UL_layers, NS_PT_layers, NS_PT_morph, NSPreferences)
 ADDED = (('VIEW3D_MT_editor_menus', draw_menus), ('VIEW3D_PT_overlay_sculpt', draw_overlays),
          ('VIEW3D_PT_tools_brush_texture', draw_alpha))
 

@@ -9,6 +9,7 @@
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
+#include <unordered_set>
 
 #define API extern "C" __declspec(dllexport)
 Pool *g_pool = nullptr;
@@ -126,9 +127,10 @@ struct Patch {
   std::vector<Ch> ch;
   std::vector<Bl> bl;
   std::vector<Top> top;
+  Buf<int> num;  // Level::origV when that was mixed
   int id = 0;  // of the stack
   size_t bytes() const {
-    size_t s = bl.size() * sizeof(Bl) + top.size() * sizeof(Top);
+    size_t s = bl.size() * sizeof(Bl) + top.size() * sizeof(Top) + num.bytes();
     for (auto &k : ch) s += k.fv.bytes() + k.vfo.bytes() + k.vf.bytes() + k.vn.bytes() + k.vk.bytes() + k.P.bytes() + k.was.bytes() + k.cell.bytes() + k.M.bytes() + k.G.bytes() + k.H.bytes();
     for (auto &k : bl) s += k.first.bytes() + k.id.size() * 4;
     return s;
@@ -3587,6 +3589,8 @@ static void reconstruct(Session &s) {
 
 #include "cut.h"
 #include "remesh.h"
+#include "field.h"
+#include "exact.h"
 
 // -------------------------------------------------------------------- serialization
 
@@ -3760,7 +3764,8 @@ template <class F> static auto guard(F &&f, decltype(f()) bad) -> decltype(f()) 
 }
 #define S(x) (*(Session *)(x))
 
-API int ns_abi() { return 23; }
+API int ns_abi() { return 26; }
+API int64_t ns_free_memory() { return freeMemory(); }
 API const char *ns_error() { return g_err.c_str(); }
 API void ns_init() { if (!g_pool) g_pool = new Pool(); }
 API void ns_shutdown() { delete g_pool; g_pool = nullptr; }
@@ -3801,6 +3806,8 @@ API void ns_info(void *h, int64_t *o) {
                  s.id, s.mt ? s.mt->level : -1, s.hidden() ? s.hv.faces : 0, s.grp ? 1 : 0, s.state()};
   std::memcpy(o, v, sizeof v);
 }
+// Gives up all steps that could be undone.
+API void ns_forget(void *h) { Session &s = S(h); s.floor = s.state(); s.undo.clear(); }
 API void ns_set_undo_limit(void *h, int64_t b) { S(h).undoLimit = (size_t)b; }
 API void ns_chunk_sizes(void *h, int *nvert) {
   Level &B = S(h).L();
@@ -4652,7 +4659,43 @@ API int ns_boolean(void *h, void *tool, const float *m, int op, int res, float g
     return remesh(S(h), res, gap, blur, polish != 0, maps != 0, &S(tool), m, op, history);
   }, -1);
 }
-API int ns_delete_hidden(void *h, int maps) { return guard([&] { pack(S(h)); return (int)deleteHidden(S(h), maps != 0); }, -1); }
+// The same without a remesh: both surfaces stay as they are, and faces are split only where they meet. See exact.h.
+API int ns_exact(void *h, void *tool, const float *m, int op, int maps) {
+  return guard([&] {
+    if (op < 0 || op > 2 || !tool || tool == h) throw std::runtime_error("bad argument");
+    return exact(S(h), S(tool), m, op, maps != 0);
+  }, -1);
+}
+// Edges of the lowest level that are to look sharp, as pairs of Blender's vertices.
+API void ns_set_sharp(void *h, const int *e, int n) {
+  Level &B = *S(h).lv[0];
+  Buf<int> to(B.nv);
+  for (int v = 0; v < B.nv; v++) to[B.origV[v]] = v;
+  B.sharp.clear();
+  for (int i = 0; i < n; i++) { int a = to[e[2 * i]], b = to[e[2 * i + 1]]; B.sharp.push_back({std::min(a, b), std::max(a, b)}); }
+}
+// One value per edge as numbered by ns_get_base. Returns how many are sharp, also without out.
+API int ns_get_sharp(void *h, uint8_t *out) {
+  Level &B = *S(h).lv[0];
+  if (!out || B.sharp.empty()) return (int)B.sharp.size();
+  if (B.eo.empty()) B.buildEdgeOffsets();
+  std::sort(B.sharp.begin(), B.sharp.end());
+  pblocks(B.nv, 65536, [&](int64_t a, int64_t b) {
+    auto x = std::lower_bound(B.sharp.begin(), B.sharp.end(), std::make_pair((int)a, 0));
+    for (int v = (int)a; v < b; v++) {
+      auto y = x;
+      while (y != B.sharp.end() && y->first == v) ++y;
+      size_t i = B.eo[v];
+      B.eachNb(v, [&](int w) { if (w > v) out[i++] = std::binary_search(x, y, std::make_pair(v, w)); });
+      x = y;
+    }
+  });
+  if (S(h).nl() == 1) B.dropEdges();
+  return (int)B.sharp.size();
+}
+// See distanceField(). It is that of the level that is shown.
+API int ns_field(void *h, int n, const float *box, float *out, float *at) { return guard([&] { distanceField(S(h), n, box, out, at); return 1; }, -1); }
+API int ns_delete_hidden(void *h, int maps) { return guard([&] { pack(S(h)); checkCut(S(h)); return (int)(deletePieces(S(h), maps != 0) || deleteHidden(S(h), maps != 0)); }, -1); }
 // op: 0 store, 1 delete, 2 switch
 API int ns_morph(void *h, int op) {
   return guard([&] { if (!op) pack(S(h)); if (op == 2) S(h).morphBy(1, true, 0); else S(h).morphSet(op == 0); return 1; }, -1);

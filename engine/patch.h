@@ -94,6 +94,8 @@ static void swapPatch(Session &s, Patch &p) {
   Level &B = *s.lv[0];
   Dyna &D = *B.dyn;
   fitPlaces(s);
+  Buf<int> num;
+  if (B.mixed) { num = std::move(B.origV); B.mixed = false; }
   std::vector<uint8_t> hit(B.ch.size(), 0);
   B.hist.resize(B.ch.size());
   pfor((int)p.ch.size(), 1, [&](int i) {
@@ -127,6 +129,12 @@ static void swapPatch(Session &s, Patch &p) {
   for (auto &t : p.top) std::swap(t.to, D.top[((size_t)(t.p[2] - D.o[2]) * D.n[1] + (t.p[1] - D.o[1])) * D.n[0] + (t.p[0] - D.o[0])]);
   std::swap(s.id, p.id);
   countLive(s);
+  if (!p.num.empty()) {
+    B.number();
+    pcopy(B.origV.p, p.num.p, p.num.bytes());  // later places are empty
+    B.mixed = true;
+  }
+  p.num = std::move(num);
   if (s.grp && s.gv.src == s.grp) for (auto &k : p.ch) s.gv.repaint(k.c);
   B.surfaceChanged(hit, true);
   s.version++;
@@ -154,6 +162,7 @@ static std::unique_ptr<Session> packed(Session &s, bool lattice) {
   pblocks(B.nv, 65536, [&](int64_t a, int64_t b) {
     for (int64_t v = a; v < b; v++) if (int o = B.origV[v]; o >= 0) { int w = m[o]; X.P[w] = B.P[v]; X.M[w] = B.M[v]; X.origV[w] = o; }
   });
+  X.mixed = true;
   X.allNormals();
   if (!B.hist.empty()) {
     Buf<uint32_t> h;
@@ -384,6 +393,10 @@ struct Patcher : Remesher {
   // False when the sculpt would get too large for the lattice.
   bool fitGrid() {
     V3 lo{1e30f, 1e30f, 1e30f}, hi = lo * -1.0f;
+    if (op == UNION) for (V3 p : toolP) {
+      lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+      hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+    }
     for (int v : flagged) for (V3 p : {B.P[v], D.P[v]}) {
       if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
       lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
@@ -392,17 +405,22 @@ struct Patcher : Remesher {
     int o[3], n[3];
     double all = 1;
     bool fits = true;
-    for (int k = 0; k < 3; k++) {
-      double a = std::floor(((double)(&lo.x)[k] * inv - 5) / 8), b = std::floor(((double)(&hi.x)[k] * inv + 5) / 8) + 1;
-      if (!(std::fabs(a) < 1e6 && std::fabs(b) < 1e6)) return false;
-      int e = D.o[k] + D.n[k], more = std::max(2, D.n[k] / 8);
-      o[k] = a < D.o[k] ? (int)a - more : D.o[k];
-      n[k] = (b > e ? (int)b + more : e) - o[k];
-      fits = fits && o[k] == D.o[k] && n[k] == D.n[k];
-      all *= n[k];
+    for (int room = 1; room >= 0; room--) {  // with room to grow further, if there can be
+      all = 1;
+      for (int k = 0; k < 3; k++) {
+        double a = std::floor(((double)(&lo.x)[k] * inv - 5) / 8), b = std::floor(((double)(&hi.x)[k] * inv + 5) / 8) + 1;
+        if (!(std::fabs(a) < 1e6 && std::fabs(b) < 1e6)) return false;
+        int e = D.o[k] + D.n[k], more = room ? std::max(2, D.n[k] / 8) : 2;
+        o[k] = a < D.o[k] ? (int)a - more : D.o[k];
+        n[k] = (b > e ? (int)b + more : e) - o[k];
+        fits = fits && o[k] == D.o[k] && n[k] == D.n[k];
+        all *= n[k];
+      }
+      if (fits) return true;
+      if (all <= 1.8e8 && std::max({n[0], n[1], n[2]}) <= 1000) break;
+      if (!room) return false;
+      fits = true;
     }
-    if (fits) return true;
-    if (all > 1.3e8 || std::max({n[0], n[1], n[2]}) > 1000) return false;
     Buf<int> top((size_t)all);
     pfor(n[2], 1, [&](int z) {
       for (int y = 0; y < n[1]; y++) {
@@ -426,7 +444,10 @@ struct Patcher : Remesher {
     D.nb += (int)n;
     D.S.grow((size_t)D.nb * 8); D.first.grow((size_t)D.nb * 512);
     for (Buf<int> *q : {&D.at, &D.start, &D.cnt, &D.room, &D.loc, &D.loc2}) q->grow(D.nb);
-    for (size_t i = 0; i < n; i++) added.push_back({ps[i], D.top[ps[i]]});
+    std::unordered_map<int, int> was;  // of places that changed sides before: they go back to that
+    for (auto &t : flips) was.insert(t);
+    for (size_t i = 0; i < n; i++) { auto f = was.find(ps[i]); added.push_back({ps[i], f == was.end() ? D.top[ps[i]] : f->second}); if (f != was.end()) f->second = 0; }
+    if (!was.empty()) std::erase_if(flips, [&](auto &t) { return was[t.first] == 0; });
     pblocks((int64_t)n, 512, [&](int64_t x, int64_t y) {
       for (int64_t i = x; i < y; i++) {
         const int b = b0 + (int)i, p = ps[i];
@@ -664,6 +685,146 @@ struct Patcher : Remesher {
     for (auto &f : flip) set(f[0], f[1], f[2] != 0);
   }
 
+  // Puts places without a block on one side.
+  void flipTo(const std::vector<int> &ps, int to) {
+    if (ps.empty()) return;
+    std::unordered_set<int> was;  // what they were first is known already
+    for (auto &t : flips) was.insert(t.first);
+    for (int p : ps) { if (!was.count(p)) flips.push_back({p, D.top[p]}); D.top[p] = to; }
+  }
+  int toolTris() const { return (int)(toolT.size() / 3); }
+  // Combines the lattice with the loaded tool. Looks only at what is near the surface of the tool, and at what lies whole on
+  // the side of it that changes. Returns whether something does. As Remesher::winding and combine.
+  bool much = false;  // so much that doing all is as fast, and nothing was done
+  bool join() {
+    const int n0 = D.n[0], n1 = D.n[1], n2 = D.n[2], nx = n0 * 8, ny = n1 * 8, nz = n2 * 8;
+    const size_t nc = (size_t)n0 * n1;
+    Buf<int> num;             // place -> 1 + its number in close
+    num.zalloc(D.top.n);
+    std::vector<int> close;   // places near the surface of the tool
+    std::mutex m;
+    pblocks(toolTris(), 8192, [&](int64_t a, int64_t b) {
+      std::vector<int> l;
+      for (int64_t t = a + own(); t < b + own(); t++) {
+        int v[3];
+        corners0(base, (int)t, v);
+        blocksAt(grid(at3(base, v[0])), grid(at3(base, v[1])), grid(at3(base, v[2])), MARGIN, [&](size_t p) { if (!num[p] && !_InterlockedExchange((long *)&num[p], 1)) l.push_back((int)p); });
+      }
+      std::lock_guard<std::mutex> k(m);
+      close.insert(close.end(), l.begin(), l.end());
+    });
+    std::sort(close.begin(), close.end());  // the same result every time
+    pblocks((int64_t)close.size(), 16384, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) num[close[i]] = (int)i + 1; });
+    Buf<int8_t> under, step;  // passes below the grid, 64 per column. Passes at each point of the close places
+    under.zalloc((size_t)nx * ny);
+    step.alloc(close.size() * 512);
+    pcopyZero(step.p, step.bytes());
+    std::vector<uint8_t> hit(nc, 0);
+    const bool turn = toolTurned();
+    eachTri(base, nullptr, own(), tris(), [&](int, V3 a, V3 b, V3 c) {
+      constexpr int64_t ONE = (int64_t)FINE * 2;
+      auto fix = [](float x) { return (int64_t)std::floor((double)x * FINE) * 2 + 1; };
+      int64_t ax = fix(a.x), ay = fix(a.y), bx = fix(b.x), by = fix(b.y), cx = fix(c.x), cy = fix(c.y);
+      if (std::max(ax, std::max(bx, cx)) < 0 || std::max(ay, std::max(by, cy)) < 0) return;
+      int x0 = (int)(std::min(ax, std::min(bx, cx)) / ONE) + 1, x1 = std::min(nx - 1, (int)(std::max(ax, std::max(bx, cx)) / ONE));
+      int y0 = (int)(std::min(ay, std::min(by, cy)) / ONE) + 1, y1 = std::min(ny - 1, (int)(std::max(ay, std::max(by, cy)) / ONE));
+      if (std::min(ax, std::min(bx, cx)) < 0) x0 = 0;
+      if (std::min(ay, std::min(by, cy)) < 0) y0 = 0;
+      if (x0 > x1 || y0 > y1) return;
+      int64_t A = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+      if (!A) return;
+      int8_t w = (A > 0) == turn ? 1 : -1;
+      if (A < 0) { std::swap(bx, cx); std::swap(by, cy); std::swap(b.z, c.z); A = -A; }
+      auto side = [](int64_t px, int64_t py, int64_t qx, int64_t qy, int64_t x, int64_t y, int64_t &e) {
+        int64_t dx = qx - px, dy = qy - py;
+        e = dx * (y - py) - dy * (x - px);
+        return e > 0 || (e == 0 && (dy > 0 || (dy == 0 && dx < 0)));
+      };
+      for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++) {
+          int64_t u, v, t;
+          if (!side(bx, by, cx, cy, x * ONE, y * ONE, u) || !side(cx, cy, ax, ay, x * ONE, y * ONE, v) || !side(ax, ay, bx, by, x * ONE, y * ONE, t)) continue;
+          double z = ((double)u * a.z + (double)v * b.z + (double)t * c.z) / (double)A;
+          int k = std::max(0, (int)std::ceil(z));
+          if (k >= nz) continue;
+          const size_t q = (size_t)(y >> 3) * n0 + (x >> 3), e = (y & 7) * 8 + (x & 7);
+          Remesher::mark(hit[q]);
+          if (!k) { _InterlockedExchangeAdd8((char *)&under[q * 64 + e], w); continue; }
+          int i = num[place(x >> 3, y >> 3, k >> 3)];
+          if (i) _InterlockedExchangeAdd8((char *)&step[(size_t)(i - 1) * 512 + (k & 7) * 64 + e], w);
+        }
+    });
+    std::vector<Bits> in(close.size(), Bits{});  // the tool there
+    std::vector<int> whole;                      // the other places that change
+    std::atomic<bool> both{false};
+    auto some = [&](int p) { int b = D.top[p]; if (b < 0) return b == -2; const uint64_t *S = points(b); uint64_t any = 0; for (int k = 0; k < 8; k++) any |= S[k]; return any != 0; };
+    pfor((int)nc, 64, [&](int c) {
+      if (!hit[c] && op != INTERSECT) return;
+      std::vector<int> l;
+      __m256i zero = _mm256_setzero_si256(), lo = _mm256_loadu_si256((const __m256i *)&under[(size_t)c * 64]), hi = _mm256_loadu_si256((const __m256i *)&under[(size_t)c * 64 + 32]);
+      auto bits = [&] { return (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(lo, zero)) | (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(hi, zero)) << 32; };
+      for (int z = 0; z < n2; z++) {
+        const int p = (int)((size_t)z * nc + c), i = num[p] - 1;
+        if (i < 0) {
+          const bool is = bits() == ~0ull;
+          if (is && !both && op != UNION && some(p)) both = true;
+          if (is != (op == INTERSECT) && D.top[p] != (op == UNION ? -2 : -1)) l.push_back(p);
+          continue;
+        }
+        for (int k = 0; k < 8; k++) {
+          const int8_t *q = step.p + (size_t)i * 512 + k * 64;
+          lo = _mm256_adds_epi8(lo, _mm256_loadu_si256((const __m256i *)q));
+          hi = _mm256_adds_epi8(hi, _mm256_loadu_si256((const __m256i *)(q + 32)));
+          in[i][k] = bits();
+        }
+      }
+      if (l.empty()) return;
+      std::lock_guard<std::mutex> g(m);
+      whole.insert(whole.end(), l.begin(), l.end());
+    });
+    step.clear(); under.clear(); num.clear();
+    std::sort(whole.begin(), whole.end());
+    std::vector<int> add, turned;
+    const int solid = op == UNION ? -1 : -2;  // places the surface of the tool runs through, and those that go to the other side
+    for (int p : close) if (D.top[p] == solid) add.push_back(p);
+    for (int p : whole) if (D.top[p] == solid) turned.push_back(p);
+    if (!add.empty()) addBlocks(add.data(), add.size());
+    std::vector<uint8_t> use(close.size(), 0);
+    pblocks((int64_t)close.size(), 1024, [&](int64_t a, int64_t b) {
+      for (int64_t i = a; i < b; i++) {
+        const int q = D.top[close[i]];
+        if (q < 0) continue;
+        const uint64_t *S = points(q);
+        uint64_t x = 0, any = 0;
+        for (int k = 0; k < 8; k++) {
+          const uint64_t t = in[i][k], to = op == UNION ? S[k] | t : op == SUBTRACT ? S[k] & ~t : S[k] & t;
+          any |= S[k] & t;
+          x |= to ^ S[k];
+          in[i][k] = to;
+        }
+        use[i] = x != 0;
+        if (any) both = true;
+      }
+    });
+    if (!both && op != UNION) throw std::runtime_error("the two objects do not overlap");
+    int64_t gone = 0;  // vertices in the blocks that change
+    for (size_t i = 0; i < close.size(); i++) if (use[i]) gone += D.cnt[D.top[close[i]]];
+    for (int p : whole) if (D.top[p] >= 0) gone += D.cnt[D.top[p]];
+    if (gone * 5 > (int64_t)B.verts() * 2) { much = true; return true; }
+    bool any = !turned.empty();
+    auto put = [&](int b, auto &&to) { any = true; int l = touchBlock(b); for (int k = 0; k < 8; k++) { uint64_t t = to(k); LQ[l][k] |= t ^ LS[l][k]; LS[l][k] = t; } };
+    for (size_t i = 0; i < close.size(); i++) if (use[i]) put(D.top[close[i]], [&](int k) { return in[i][k]; });
+    const uint64_t all = op == UNION ? ~0ull : 0;
+    for (int p : whole) {
+      const int b = D.top[p];
+      if (b < 0) continue;
+      const uint64_t *S = points(b);
+      if (std::any_of(S, S + 8, [&](uint64_t x) { return x != all; })) put(b, [&](int) { return all; });
+    }
+    flipTo(turned, op == UNION ? -2 : -1);
+    return any;
+  }
+
   // Takes away everything under the path of a brush. Returns whether there was something.
   const Swath *cut = nullptr;
   bool erase() {
@@ -698,13 +859,7 @@ struct Patcher : Remesher {
     std::sort(add.begin(), add.end());
     if (!add.empty()) addBlocks(add.data(), add.size());
     for (int p : add) some.push_back(D.top[p]);
-    std::unordered_map<int, size_t> was;  // a place changes sides only once
-    if (!drop.empty()) for (size_t i = 0; i < flips.size(); i++) was[flips[i].first] = i;
-    for (int p : drop) {
-      auto i = was.find(p);
-      if (i != was.end()) flips[i->second].second = -1; else flips.push_back({p, -2});
-      D.top[p] = -1;
-    }
+    flipTo(drop, -1);
     std::vector<Bits> gone(some.size());
     pfor((int)some.size(), 16, [&](int i) {
       gone[i] = {};
@@ -729,6 +884,137 @@ struct Patcher : Remesher {
     for (size_t i = 0; i < some.size(); i++) clear(some[i], &gone[i]);
     return any;
   }
+  // Each face stands between two neighboring points of the lattice, one inside and one outside. When they are neighbors along
+  // x, this gives the first of them. 1: that, 0: along another axis, -1: the face is something else.
+  int alongX(int f, int &b, int &q) const {
+    const int *v = B.fv.p + (size_t)f * 4;
+    int lo[3], hi[3], top = -1;
+    for (int j = 0; j < 4; j++) {
+      const int bj = (int)(D.cell[v[j]] / 512), qj = (int)(D.cell[v[j]] % 512), p = D.at[bj];
+      const int x[3] = {p % D.n[0] * 8 + (qj & 7), p / D.n[0] % D.n[1] * 8 + (qj >> 3 & 7), p / D.n[0] / D.n[1] * 8 + (qj >> 6)};
+      for (int a = 0; a < 3; a++) { if (!j || x[a] < lo[a]) lo[a] = x[a]; if (!j || x[a] > hi[a]) hi[a] = x[a]; }
+      if (x[0] + x[1] + x[2] > top) { top = x[0] + x[1] + x[2]; b = bj; q = qj; }
+    }
+    return lo[0] != hi[0] ? 0 : hi[1] == lo[1] + 1 && hi[2] == lo[2] + 1 ? 1 : -1;
+  }
+  bool inside(int b, int q) const { return D.S[(size_t)b * 8 + (q >> 6)] >> (q & 63) & 1; }  // before
+  // Takes away what the hidden faces enclose, also around a hollow in there that is not hidden, and fills up hidden hollows.
+  // False when they are not whole pieces of their own.
+  bool drop(const HideView &H) {
+    Buf<uint64_t> turn;  // as D.S: the hidden surface runs between this point and the next one along x
+    turn.zalloc((size_t)D.nb * 8);
+    std::vector<uint8_t> row((size_t)D.n[1] * D.n[2], 0);
+    std::atomic<bool> bad{false};
+    pfor((int)B.ch.size(), 1, [&](int c) {
+      const Chunk &k = B.ch[c];
+      if (!H.fs[c] || bad) return;
+      for (int f = k.f0; f < k.f1; f++) {
+        if (!H.F[f] || B.dead(f)) continue;
+        for (int j = 0; j < 4; j++) if (!H.V[B.fv[(size_t)f * 4 + j]]) { bad = true; return; }
+        int b, q, r = alongX(f, b, q);
+        if (!r) continue;
+        if (r < 0) { bad = true; return; }
+        _InterlockedXor64((volatile long long *)&turn[(size_t)b * 8 + (q >> 6)], 1ll << (q & 63));
+        std::atomic_ref<uint8_t>(row[D.at[b] / D.n[0]]).store(1, std::memory_order_relaxed);
+      }
+    });
+    if (bad) return false;
+    struct Got { std::vector<std::pair<int, Bits>> in; std::vector<int> all; };
+    std::vector<Got> got(row.size());
+    pfor((int)row.size(), 4, [&](int r) {
+      if (!row[r] || bad) return;
+      int8_t in[64] = {};  // per row of points: in how many hidden pieces, less the hidden hollows
+      auto same = [&](int8_t x) { return std::all_of(in, in + 64, [&](int8_t y) { return y == x; }); };
+      for (int x = 0; x < D.n[0]; x++) {
+        const int p = r * D.n[0] + x, b = D.top[p];
+        if (b < 0) {
+          if (same(0)) continue;
+          const bool some = b == -2 ? std::any_of(in, in + 64, [](int8_t y) { return y > 0; }) : std::any_of(in, in + 64, [](int8_t y) { return y < 0; });
+          if (!some) continue;
+          if (!std::all_of(in, in + 64, [&](int8_t y) { return b == -2 ? y > 0 : y < 0; })) { bad = true; return; }
+          got[r].all.push_back(p);
+          continue;
+        }
+        const uint64_t *S = D.S.p + (size_t)b * 8, *t = turn.p + (size_t)b * 8;
+        Bits m{};  // changes
+        uint64_t any = 0;
+        for (int k = 0; k < 64; k++) {
+          const int z = k >> 3, sh = (k & 7) * 8;
+          const uint32_t tk = t[z] >> sh & 255, sk = S[z] >> sh & 255;
+          uint32_t out = 0;
+          if (!tk) out = in[k] > 0 ? sk : in[k] < 0 ? ~sk & 255 : 0;
+          else for (int i = 0; i < 8; i++) {
+            const bool is = sk >> i & 1;
+            if (in[k] > 0 ? is : in[k] < 0 && !is) out |= 1u << i;
+            if (tk >> i & 1) in[k] += is ? -1 : 1;
+          }
+          m[z] |= (uint64_t)out << sh;
+          any |= out;
+        }
+        if (any) got[r].in.push_back({b, m});
+      }
+      if (!same(0)) bad = true;
+    });
+    if (bad) return false;
+    for (auto &g : got) {
+      for (int p : g.all) { flips.push_back({p, D.top[p]}); D.top[p] = -3 - D.top[p]; }
+      for (auto &[b, m] : g.in) { int l = touchBlock(b); for (int z = 0; z < 8; z++) { LS[l][z] ^= m[z]; LQ[l][z] |= m[z]; } }
+    }
+    return true;
+  }
+  // After findPlaces(): what is kept has to come out as it was. Only cells that both have something in are made anew, and
+  // their vertices take the place and the data of the old ones. The rest of what goes has to be hollows. False when not.
+  bool keepRest(const HideView &H) {
+    std::unordered_map<uint32_t, std::vector<int>> old;
+    int64_t hidden = 0;
+    for (int v : removed) if (H.V[v]) hidden++; else old[D.cell[v]].push_back(v);
+    int64_t all = 0;
+    for (auto &k : B.ch) for (int v = k.v0; v < k.v1; v++) all += H.V[v] && !B.gone(v);
+    if (hidden != all) return false;
+    was.resize(nw.size());
+    for (size_t i = 0; i < nw.size(); i++) {
+      auto o = old.find((uint32_t)cb[nw[i].b] * 512 + nw[i].cell);
+      if (o == old.end() || o->second.empty()) return false;
+      auto &l = o->second;
+      size_t best = 0;
+      for (size_t k = 1; k < l.size(); k++) if (len2(B.P[l[k]] - np[i]) < len2(B.P[l[best]] - np[i])) best = k;
+      const int v = l[best];
+      l.erase(l.begin() + best);
+      np[i] = B.P[v];
+      was[i] = D.P[v];
+      ns[i] = Src();
+      for (int t = B.vf[B.vfo[v]] * 2, e = t + 2; t < e; t++) {
+        int c[3];
+        corners(t, c);
+        for (int k = 0; k < 3; k++) if (c[k] == v) { ns[i].tri = t; for (int j = 0; j < 3; j++) ns[i].w[j] = j == k ? 1.0f : 0.0f; }
+      }
+    }
+    std::unordered_set<int> left;
+    for (auto &o : old) left.insert(o.second.begin(), o.second.end());
+    std::unordered_set<int> todo = left;
+    while (!todo.empty()) {  // a piece of them. Its first face along x tells whether it is a hollow
+      std::vector<int> l{*todo.begin()};
+      todo.erase(todo.begin());
+      int first = INT_MAX;
+      bool hollow = false;
+      for (size_t i = 0; i < l.size(); i++)
+        for (int k = B.vfo[l[i]]; k < B.ve(l[i]); k++) {
+          const int f = B.vf[k];
+          for (int j = 0; j < 4; j++) {
+            const int w = B.fv[(size_t)f * 4 + j];
+            if (!left.count(w)) return false;
+            if (todo.erase(w)) l.push_back(w);
+          }
+          int b, q;
+          if (alongX(f, b, q) <= 0) continue;
+          const int x = D.at[b] % D.n[0] * 8 + (q & 7);
+          if (x < first) { first = x; hollow = inside(b, q); }
+        }
+      if (!hollow) return false;
+    }
+    return true;
+  }
+  std::vector<V3> was;  // where new vertices were after the last remesh, when not where they are
   // Onto the wall of the cut, when that is closer than the old surface.
   V3 ontoCut(V3 p, V3 n, V3 to, Src &src, const std::vector<Swath::Seg> &sg) const {
     V3 g, q = p;
@@ -1003,7 +1289,16 @@ struct Patcher : Remesher {
     });
     std::vector<int> cs;
     for (int c = 0; c < (int)use.size(); c++) if (use[c]) cs.push_back(c);
-    std::vector<std::vector<std::pair<int, int>>> got(cs.size());  // block, face or -1 - triangle
+    constexpr int PART = 8192;  // triangles of the tool
+    std::vector<std::vector<std::pair<int, int>>> got(cs.size() + (toolTris() + PART - 1) / PART);  // block, face or -1 - triangle
+    pblocks(toolTris(), PART, [&](int64_t a, int64_t b) {
+      auto &l = got[cs.size() + a / PART];
+      for (int64_t t = a + own(); t < b + own(); t++) {
+        int v[3];
+        corners0(base, (int)t, v);
+        blocksAt(grid(at3(base, v[0])), grid(at3(base, v[1])), grid(at3(base, v[2])), 1.5f, [&](size_t p) { int j = wanted(p); if (j >= 0) l.push_back({j, -1 - (int)t}); });
+      }
+    });
     const V3 off = grid({0, 0, 0});
     pfor((int)cs.size(), 1, [&](int i) {
       Chunk &k = B.ch[cs[i]];
@@ -1168,6 +1463,21 @@ struct Patcher : Remesher {
       std::sort(border.begin(), border.end());  // the same result every time
     }
 
+    // What is on the tool counts as just made. The seam has two sides: some of what is around it belongs to it.
+    std::vector<uint8_t> fresh(op == NONE ? 0 : nw.size(), 0);
+    std::unordered_set<int> freshOld;
+    if (op != NONE) {
+      for (size_t i = 0; i < nw.size(); i++) fresh[i] = ns[i].tri >= own();
+      auto is = [&](int v) { return v < 0 ? fresh[-1 - v] != 0 : freshOld.count(v) != 0; };
+      std::vector<int> l;
+      for (int k = 0; k < 4; k++) {
+        std::vector<int> next;
+        for (auto &f : nf) { bool x[4]; int n = 0; for (int j = 0; j < 4; j++) n += x[j] = is(f[j]); if (n && n < 4) for (int j = 0; j < 4; j++) if (!x[j] && (x[(j + 1) & 3] || x[(j + 3) & 3])) next.push_back(f[j]); }
+        for (int v : l) B.eachNb(v, [&](int w) { if (!(D.flag[w] & REMOVED) && !freshOld.count(w)) next.push_back(w); });
+        for (int v : next) if (v < 0) fresh[-1 - v] = 1; else if (freshOld.insert(v).second) l.push_back(v);
+      }
+    }
+
     // Free places per chunk. Those of a chunk are used from the lowest on.
     if (!B.loose) { B.loose = true; B.liveV = B.nv; B.liveF = B.nf; }
     struct Room { std::vector<int> f, v; size_t nf = 0, nv = 0; };
@@ -1182,6 +1492,7 @@ struct Patcher : Remesher {
       for (int f : oldF) { int k = chunkF(f); room[k].f.push_back(f); }
       for (int v : removed) { int k = chunkV(v); room[k].v.push_back(v); }
       for (int v : border) chunkV(v);
+      for (int v : freshOld) chunkV(v);
     }
     pfor((int)tc.size(), 1, [&](int i) {
       Chunk &k = B.ch[tc[i]];
@@ -1256,15 +1567,23 @@ struct Patcher : Remesher {
     const uint32_t now = (uint32_t)s.clock << 8;
     pblocks((int64_t)nw.size(), 4096, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) nh[i] = ns[i].tri < 0 ? now : histOf(ns[i]); });
     if (cut) for (auto &f : nf) { bool wall = false; for (int v : f) wall = wall || (v < 0 && ns[-1 - v].tri < 0); if (wall) for (int v : f) if (v < 0) nh[-1 - v] = now; }
+    for (size_t i = 0; i < fresh.size(); i++) if (fresh[i]) nh[i] = now;
     std::vector<uint16_t> ng(s.grp ? nf.size() : 0, 1);
+    int own1 = 0;  // polygroup of the faces on the tool
+    if (s.grp && op != NONE) {
+      std::mutex m;
+      pblocks((int64_t)s.grp->F.n, 1 << 18, [&](int64_t a, int64_t b) { int x = *std::max_element(s.grp->F.p + a, s.grp->F.p + b); std::lock_guard<std::mutex> k(m); own1 = std::max(own1, x); });
+      own1 = std::min(own1 + 1, 65535);
+    }
     pblocks((int64_t)nw.size(), 4096, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) nm[i] = maskOf(ns[i]); });
     if (s.grp) pblocks((int64_t)nf.size(), 4096, [&](int64_t a, int64_t b) {
       const uint16_t *g = s.grp->F.p;
       for (int64_t i = a; i < b; i++) {
         int of[4], n = 0, best = 0, votes = 0;
-        for (int v : nf[i]) { if (v >= 0) of[n++] = B.vf[B.vfo[v]]; else if (ns[-1 - v].tri >= 0) of[n++] = ns[-1 - v].tri >> 1; }
-        for (int x = 0; x < n; x++) { int c = 0; for (int y = 0; y < n; y++) c += g[of[x]] == g[of[y]]; if (c > votes) { votes = c; best = x; } }
-        if (n) ng[i] = g[of[best]];
+        for (int v : nf[i]) { if (v >= 0) of[n++] = B.vf[B.vfo[v]]; else if (ns[-1 - v].tri >= 0) of[n++] = ns[-1 - v].tri >= own() ? -1 : ns[-1 - v].tri >> 1; }
+        for (int &x : of) if (&x < of + n) x = x < 0 ? own1 : g[x];
+        for (int x = 0; x < n; x++) { int c = 0; for (int y = 0; y < n; y++) c += of[x] == of[y]; if (c > votes) { votes = c; best = x; } }
+        if (n) ng[i] = (uint16_t)of[best];
       }
     });
     // Rows of the vertices around: what is left of the old one, and the new faces.
@@ -1297,7 +1616,7 @@ struct Patcher : Remesher {
     pblocks((int64_t)removed.size(), 16384, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) { int v = removed[i]; B.vn[v] = B.vk[v] = 0; B.P[v] = D.P[v] = NOWHERE; B.M[v] = 0; } });
     pblocks((int64_t)nf.size(), 8192, [&](int64_t a, int64_t b) { for (int64_t i = a; i < b; i++) { for (int k = 0; k < 4; k++) B.fv[(size_t)faceAt[i] * 4 + k] = real(nf[i][k]); if (s.grp) s.grp->F[faceAt[i]] = ng[i]; } });
     pblocks((int64_t)nw.size(), 8192, [&](int64_t a, int64_t b) {
-      for (int64_t i = a; i < b; i++) { int v = vertAt[i]; B.P[v] = D.P[v] = np[i]; B.M[v] = nm[i]; D.cell[v] = (uint32_t)cb[nw[i].b] * 512 + nw[i].cell; }
+      for (int64_t i = a; i < b; i++) { int v = vertAt[i]; B.P[v] = np[i]; D.P[v] = was.empty() ? np[i] : was[i]; B.M[v] = nm[i]; D.cell[v] = (uint32_t)cb[nw[i].b] * 512 + nw[i].cell; }
     });
     if (!B.hist.empty() || std::any_of(nh.begin(), nh.end(), [](uint32_t x) { return x != 0; })) {
       B.hist.resize(B.ch.size());
@@ -1305,6 +1624,7 @@ struct Patcher : Remesher {
       auto put = [&](int v, uint32_t x) { if (!B.ch[c].owns(v)) c = B.chunkOf(v); if (x || !B.hist[c].empty()) B.histOf(c)[v - B.ch[c].v0] = x; };
       for (int v : removed) put(v, 0);
       for (size_t i = 0; i < nw.size(); i++) put(vertAt[i], nh[i]);
+      for (int v : freshOld) put(v, now);
     }
     std::vector<Buf<int>> vf(tc.size());
     std::vector<int> need(tc.size(), 0);
@@ -1377,6 +1697,7 @@ struct Patcher : Remesher {
     auto top = [&](int p, int was) { rec->top.push_back({{p % D.n[0] + D.o[0], p / D.n[0] % D.n[1] + D.o[1], p / D.n[0] / D.n[1] + D.o[2]}, was}); };
     for (auto &t : added) top(t.first, t.second);
     for (auto &t : flips) top(t.first, t.second);
+    if (B.mixed) { rec->num = std::move(B.origV); B.mixed = false; }
     done = true;
 
     pfor((int)tc.size(), 1, [&](int i) {
@@ -1389,40 +1710,9 @@ struct Patcher : Remesher {
   }
 };
 
-// Returns 0: nothing changed, 2: done, -1: this has to be done the other way.
-// cut: takes that away as well. hole: where a stroke came out on the far side. Then also when so much has changed that doing all would be as fast.
-static int patch(Session &s, int res, const CellTable &T, const std::vector<V3> *hole = nullptr, const Swath *cut = nullptr) {
-  if (s.nl() != 1 || s.mt || s.hide || !s.ls.layers.empty()) return -1;
-  Level &B = s.L();
-  if (!B.dyn || !B.dyn->live || B.dyn->res != res || !B.closed || !B.quads) return -1;
-  size_t n = B.ch.size(), hit = 0;
-  for (uint8_t x : B.since) hit += x;
-  if (!hole && n > 16 && hit * 2 > n) return -1;  // so much that doing all is as fast
-  if (B.loose && B.nf / 2 > B.liveF + 4 * CHUNK_FACES) return -1;  // mostly empty places
-  if (B.nf > 190000000 || B.vf.n > 1900000000) return -1;
-  fitPlaces(s);
-  Patcher p(s, T);
-  p.cut = cut;
-  bool moves = p.findMoves();
-  if (!moves && !cut) { std::fill(B.since.begin(), B.since.end(), 0); return 0; }
-  if (moves) {
-    if (!p.fitGrid()) return -1;
-    p.mark();
-    if (!p.wind()) return -1;
-    if (hole && !cut) p.trimSkins(*hole);
-  }
-  if (cut && !p.erase() && !moves) return 0;
-  p.specks();
-  if (!p.makeCellsHere() || !p.build()) return -1;
-  if (p.nf.empty() && p.removed.size() >= (size_t)B.verts()) return -1;  // nothing would be left
-  p.findPlaces();
-  auto rec = p.commit();
-  std::fill(B.since.begin(), B.since.end(), 0);
-  B.dyn->gap = 0;
+static void finishPatch(Session &s, std::unique_ptr<Patch> rec) {
   countLive(s);
-  if (s.grp) {
-    if (s.gv.src == s.grp && s.gv.lv == s.lv[0]) { s.gv.F = s.grp->F.p; for (auto &k : rec->ch) s.gv.repaint(k.c); }
-  }
+  if (s.grp && s.gv.src == s.grp && s.gv.lv == s.lv[0]) { s.gv.F = s.grp->F.p; for (auto &k : rec->ch) s.gv.repaint(k.c); }
   s.recV.clear(); s.recC.clear(); s.recF.clear(); s.mixV.clear(); s.mixC.clear();
   s.id = s.nextStack++;
   Undo u;
@@ -1430,7 +1720,84 @@ static int patch(Session &s, int res, const CellTable &T, const std::vector<V3> 
   u.patch = std::move(rec);
   s.push(std::move(u));
   s.version++;
+}
+
+static bool mostlyEmpty(const Level &B) { return B.loose && B.nf / 2 > B.liveF + 4 * CHUNK_FACES; }  // places, not vertices
+struct With { Session *tool; const float *m; Remesher::Op op; };  // see Remesher::loadTool()
+// Returns 0: nothing changed, 2: done, -1: this has to be done the other way.
+// cut: takes that away as well. with: another object to combine it with. hole: where a stroke came out on the far side. Then also when so much has changed that doing all would be as fast.
+static int patch(Session &s, int res, const CellTable &T, const std::vector<V3> *hole = nullptr, const Swath *cut = nullptr, const With *with = nullptr) {
+  if (s.nl() != 1 || s.mt || s.hide || !s.ls.layers.empty()) return -1;
+  Level &B = s.L();
+  if (!B.dyn || !B.dyn->live || B.dyn->res != res || !B.closed || !B.quads) return -1;
+  size_t n = B.ch.size(), hit = 0;
+  for (uint8_t x : B.since) hit += x;
+  if (!hole && !with && n > 16 && hit * 2 > n) return -1;  // so much that doing all is as fast
+  if (mostlyEmpty(B)) return -1;
+  if (B.nf > 190000000 || B.vf.n > 1900000000) return -1;
+  fitPlaces(s);
+  Patcher p(s, T);
+  p.cut = cut;
+  bool moves = p.findMoves();
+  if (with && p.flagged.size() * 2 > (size_t)B.verts()) return -1;
+  if (!moves && !cut && !with) { std::fill(B.since.begin(), B.since.end(), 0); return 0; }
+  if (with) p.loadTool(*with->tool, with->m, with->op);
+  if ((moves || p.op == Remesher::UNION) && !p.fitGrid()) return -1;
+  if (moves) {
+    p.mark();
+    if (!p.wind()) return -1;
+    if (hole && !cut) p.trimSkins(*hole);
+  }
+  if (cut && !p.erase() && !moves) return 0;
+  if (with && !p.join() && !moves) return 0;
+  if (p.much) return -1;
+  p.specks();
+  if (!p.makeCellsHere() || !p.build()) return -1;
+  if (p.nf.empty() && p.removed.size() >= (size_t)B.verts()) return -1;  // nothing would be left
+  p.findPlaces();
+  auto rec = p.commit();
+  std::fill(B.since.begin(), B.since.end(), 0);
+  B.dyn->gap = 0;
+  finishPatch(s, std::move(rec));
   return 2;
+}
+
+// Deletes the hidden faces where they are, when they are whole pieces of a remeshed sculpt. The rest stays as it is, and
+// can be remeshed in places and carved right away. maps: tells where the rest was in the mesh before.
+static bool deletePieces(Session &s, bool maps) {
+  if (s.nl() != 1 || s.mt || !s.hide || !s.ls.layers.empty()) return false;
+  Level &B = s.L();
+  if (!B.dyn || !B.dyn->live || !B.closed || !B.quads || B.nf > 190000000 || B.vf.n > 1900000000) return false;
+  const HideView *H = s.hidden();
+  static const CellTable T;
+  fitPlaces(s);
+  Patcher p(s, T);
+  if (!H || !p.drop(*H) || !p.makeCellsHere() || !p.build()) return false;
+  if (p.removed.size() >= (size_t)B.verts()) return false;
+  p.findPlaces();
+  if (!p.keepRest(*H) || (maps && !p.nw.empty())) return false;
+  std::vector<int> ov, of;
+  if (maps) {
+    B.number();
+    ov.assign(B.origV.p, B.origV.p + B.nv);
+    of.assign(B.origF.p, B.origF.p + B.nf);
+  }
+  s.setHide(nullptr);
+  H = nullptr;
+  const bool pending = std::any_of(B.since.begin(), B.since.end(), [](uint8_t x) { return x != 0; });
+  std::unique_ptr<Patch> rec;
+  try { rec = p.commit(); }
+  catch (...) { if (!p.done) { s.doUndo(); s.redo.clear(); } throw; }
+  if (pending) for (auto &k : rec->ch) B.since[k.c] = 1;
+  finishPatch(s, std::move(rec));
+  s.undo.back().chain = true;  // with showing the rest
+  if (maps) {
+    B.number();
+    s.recV.resize(B.liveV); s.recF.resize(B.liveF); s.recC.resize((size_t)B.liveF * 4);
+    pblocks(B.nv, 65536, [&](int64_t a, int64_t b) { for (int64_t v = a; v < b; v++) if (B.origV[v] >= 0) s.recV[B.origV[v]] = ov[v]; });
+    pblocks(B.nf, 65536, [&](int64_t a, int64_t b) { for (int64_t f = a; f < b; f++) if (int o = B.origF[f]; o >= 0) { s.recF[o] = of[f]; for (int k = 0; k < 4; k++) s.recC[(size_t)o * 4 + k] = of[f] * 4 + k; } });
+  }
+  return true;
 }
 
 // For tests.

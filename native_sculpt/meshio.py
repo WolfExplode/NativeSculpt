@@ -61,16 +61,77 @@ def tag_positions(me):
     me.update()
 
 
-def create_engine(me):
+def _triangles(me):
+    me.calc_loop_triangles()
+    n = len(me.loop_triangles)
+    tris, faces = np.empty(n * 3, np.int32), np.empty(n, np.int32)
+    me.loop_triangles.foreach_get('vertices', tris)
+    me.loop_triangles.foreach_get('polygon_index', faces)
+    return tris, faces
+
+
+def _flags(me, name, domain):
+    a = me.attributes.get(name)
+    if a is None or a.domain != domain or a.data_type != 'BOOLEAN' or not len(a.data):
+        return None
+    x = np.empty(len(a.data), bool)
+    a.data.foreach_get('value', x)
+    return x if x.any() else None
+
+
+def sharp_edges(me, flat=False):
+    """Edges that are marked sharp, as pairs of vertices, or None. flat: also those of flat faces."""
+    x = _flags(me, 'sharp_edge', 'EDGE')
+    f = _flags(me, 'sharp_face', 'FACE') if flat and len(me.polygons) < 4000000 else None
+    if f is not None:
+        e = np.empty(len(me.loops), np.int32)
+        me.loops.foreach_get('edge_index', e)
+        x = np.zeros(len(me.edges), bool) if x is None else x
+        x[e[np.repeat(f, np.diff(face_offsets(me)))]] = True
+    if x is None:
+        return None
+    v = np.empty(len(me.edges) * 2, np.int32)
+    me.edges.foreach_get('vertices', v)
+    return v.reshape(-1, 2)[x]
+
+
+def create_engine(me, flat=False):
     off = face_offsets(me)
     tris = faces = None
     if (np.diff(off) > 4).any():
-        me.calc_loop_triangles()
-        n = len(me.loop_triangles)
-        tris, faces = np.empty(n * 3, np.int32), np.empty(n, np.int32)
-        me.loop_triangles.foreach_get('vertices', tris)
-        me.loop_triangles.foreach_get('polygon_index', faces)
-    return E.Engine.create(positions(me), len(me.vertices), corner_verts(me), off, len(me.polygons), tris, faces)
+        tris, faces = _triangles(me)
+    eng = E.Engine.create(positions(me), len(me.vertices), corner_verts(me), off, len(me.polygons), tris, faces)
+    sharp = sharp_edges(me, flat)
+    if sharp is not None:
+        eng.set_sharp(sharp)
+    return eng
+
+
+def create_joined(meshes):
+    """One engine for several meshes, which are used as tools."""
+    co, cv, off, tris, faces, sharp = [], [], [np.zeros(1, np.int32)], [], [], []
+    nv = nc = nf = 0
+    many = any((np.diff(face_offsets(me)) > 4).any() for me in meshes)
+    for me in meshes:
+        a, b = np.empty(len(me.vertices) * 3, np.float32), np.empty(len(me.loops), np.int32)
+        me.vertices.foreach_get('co', a)
+        me.loops.foreach_get('vertex_index', b)
+        co.append(a)
+        cv.append(b + nv)
+        off.append(face_offsets(me)[1:] + nc)
+        if many:
+            t, f = _triangles(me)
+            tris.append(t + nv)
+            faces.append(f + nf)
+        e = sharp_edges(me, True)
+        if e is not None:
+            sharp.append(e + nv)
+        nv, nc, nf = nv + len(me.vertices), nc + len(me.loops), nf + len(me.polygons)
+    join = lambda x: np.concatenate(x).astype(x[0].dtype) if x else None
+    eng = E.Engine.create(join(co), nv, join(cv), join(off), nf, join(tris), join(faces))
+    if sharp:
+        eng.set_sharp(join(sharp))
+    return eng
 
 
 def write_positions(eng, me):
@@ -113,6 +174,8 @@ def write_base_topology(eng, me):
     eng.fill_base(corner_verts(me), off, address(me.attributes['.corner_edge'].data), address(me.attributes['.edge_verts'].data))
     if starts is None:
         me.polygons.foreach_set('loop_start', off[:-1])
+    if eng.get_sharp():  # an exact boolean left a seam
+        eng.get_sharp(address(me.attributes.new('sharp_edge', 'BOOLEAN', 'EDGE').data))
     me.update()
 
 

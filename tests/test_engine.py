@@ -1437,6 +1437,56 @@ def test_carve_through():
     e = wall(100, 1); dig(e, 'DRAW', 5, carve=3, invert=False); assert euler(e) == 2 and ordered(e)[:, 2].max() > 1.05
 
 
+def test_undo_keeps_the_numbers():
+    """Blender's mesh is only made again for another set of levels, so with the same number all vertices have to be the same."""
+    e = fresh(4); e.remesh(100); view(e); known = {}
+    def look():
+        now = ordered(e), e.base_topology()[0]; was = known.setdefault(e.info['stack'], now); assert (was[1] == now[1]).all()
+        return now[0]
+    def step(f): f(); e.check(); states.append((e.info['undo'], look()))
+    states = [(e.info['undo'], look())]
+    for k in range(3):
+        step(lambda: stroke(e, 'DRAW', ((300 + 20 * k, 250), (330, 300 + 20 * k)))); step(lambda: e.remesh(100))
+        step(lambda: e.hide_shape([(300, 0), (600, 0), (600, 600), (300, 600)])); step(e.show_all); step(lambda: stroke(e, 'CLAY')); step(lambda: e.remesh(100, blur=30, history=3))
+    e.stroke_begin('DRAW', size=5, invert=True, carve=3); [e.stroke_sample(380, y) for y in np.linspace(20, 580, 20)]; step(e.stroke_end); step(lambda: e.hide_click(420, 300)); step(e.delete_hidden); step(lambda: stroke(e, 'DRAW', ((420, 300), (425, 320)))); step(lambda: e.remesh(100))
+    for turn in range(2):
+        for f, order in ((e.undo, states[-2::-1]), (e.redo, states[1:])):
+            for u, p in order:
+                while e.info['undo'] != u: assert f()
+                e.check(); assert (look() == p).all()
+
+
+def test_delete_pieces_in_place():
+    """Whole pieces go without a trace: the rest stays as it is, and can be carved again without a remesh."""
+    S, Q = cube_sphere(16); rows = lambda a: {x.tobytes() for x in np.ascontiguousarray(a)}
+    def slit(e, x, size, n=20): e.stroke_begin('DRAW', size=size, invert=True, carve=3); [e.stroke_sample(x, y) for y in np.linspace(20, 580, n)]; e.stroke_end(); return e.carved()
+    def start(size=6, res=100, x=380): e = fresh(4); e.remesh(res); view(e); assert slit(e, x, size) == ''; return e
+    def go(e, **k):  # deletes, and checks undo
+        a, n, u, hid = surface(e), shown(e), e.info['undo'], e.info['hidden']; assert hid and e.delete_hidden(**k); e.check(); b = surface(e); assert not e.info['hidden'] and rows(b) <= rows(a); solid(e)
+        while e.info['undo'] > u: e.undo()
+        e.check(); assert (surface(e) == a).all() and e.info['hidden'] == hid
+        while e.redo(): pass
+        e.check(); assert (surface(e) == b).all() and not e.info['hidden']; return n - len(b)
+    for size in (6, 1.5):  # the thin one leaves cells that both sides have something in
+        for flip in (False, True):
+            for when in ('', 'before', 'between'):
+                e = fresh(4); e.remesh(100); view(e)
+                if when == 'before': stroke(e, 'DRAW')
+                assert slit(e, 380, size) == ''
+                if when == 'between': stroke(e, 'DRAW', ((350, 300), (372, 310)), size=30)
+                e.hide_click(420, 300)
+                if flip: e.hide_invert()
+                assert go(e) == 0; assert when or e.remesh(100) == 0; view(e); assert slit(e, 420 if not flip else 300, 6) == '' and parts(*(lambda s: (s[0], len(s[1])))(solid(e))) == 2, 'cut once more'; e.remesh(100); e.check(); solid(e)
+    # A hollow goes with what is around it, and one that is deleted by itself is filled up. Part of a surface leaves a border.
+    small = np.diag([.3, .3, .3, 1.]); small[0, 3] = -.5; e = fresh(4); e.remesh(100); e.boolean(make(S, Q), 'SUBTRACT', 100, small); view(e); assert slit(e, 380, 6) == ''
+    e.hide_click(300, 300); e.hide_invert(); assert go(e) > 100 and solid(e)[2] < 1; assert slit(e, 420, 6) == ''
+    e = fresh(4); e.remesh(100); e.boolean(make(S, Q), 'SUBTRACT', 100, small); view(e); e.hide_click(300, 300); w = solid(e)[2]; assert go(e) == 0 and solid(e)[2] > w + .08; assert slit(e, 380, 6) == ''
+    e = start(); e.hide_shape([(300, 0), (600, 0), (600, 600), (300, 600)]); assert e.delete_hidden() and slit(e, 420, 6) == 'HELD'
+    # Mask, polygroups and the numbers in the mesh before.
+    e = start(1.5); e.mask_shape([(0, 0), (600, 0), (600, 300), (0, 300)]); m = {x.tobytes(): y for x, y in zip(snap(e), e.mask_values().tolist())}; e.hide_click(420, 300); c0, p0 = e.base_topology()[0], ordered(e); assert go(e, maps=True) == 0
+    e.undo(); e.undo() if not e.info['hidden'] else None; e.delete_hidden(maps=True); p = ordered(e); v, c, f = e.reconstruct_map(); assert (p0[v] == p).all() and (v[e.base_topology()[0]] == c0[c]).all() and (c.reshape(-1, 4) // 4 == f[:, None]).all(); assert all(m[x.tobytes()] == y for x, y in zip(snap(e), e.mask_values().tolist()))
+
+
 def test_remesh_carries_mask_groups_levels():
     e = fresh(3); shape = [(300, 0), (600, 0), (600, 600), (300, 600)]; e.mask_shape(shape); e.group_new(); e.mask_shape(shape); top = snap(e); a = e.layer_add('A'); e.morph_store(); e.set_level(1); n = e.info['faces']; assert e.remesh(100) == 1
     q, p, v = solid(e); m = e.mask_values(); g = e.groups(); c = p[q].mean(1)[:, 0]; i = e.info; assert i['levels'] == 1 and i['layers'] == 0 and i['morph_level'] < 0
@@ -1450,7 +1500,10 @@ def test_remesh_carries_mask_groups_levels():
 
 def test_remesh_refuses():
     e = fresh(2); p = snap(e); view(e); e.hide_shape(RECT); assert fails(e.remesh, 64); e.show_all(); e.stroke_begin('DRAW'); assert fails(e.remesh, 64); e.stroke_end()
-    e = fresh(2); e.set_level(1); assert fails(e.remesh, 4096 * 4) or solid(e); f = make(np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], np.float32), [[0, 1, 2, 3]]); assert fails(f.remesh, 64) and f.info['faces'] == 1, 'a flat sheet has no volume'
+    e = fresh(2); e.set_level(1); C, K = np.array(CUBE[0], np.float32), np.array(CUBE[1]); many = make(np.concatenate([C * [1, 1, .05] + [0, 0, k / 4] for k in range(-3, 4)]).astype(np.float32), np.concatenate([K + 8 * k for k in range(7)]))
+    try: many.remesh(4096); assert False
+    except E.EngineError as x: assert 'million faces' in str(x) and many.info['faces'] == 42
+    f = make(np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], np.float32), [[0, 1, 2, 3]]); assert fails(f.remesh, 64) and f.info['faces'] == 1, 'a flat sheet has no volume'
 
 
 def lens(r, d): return np.pi * (1 + r - d) ** 2 * (d * d + 2 * d * r - 3 * r * r + 2 * d + 6 * r - 3) / (12 * d)  # what two balls share
@@ -1459,6 +1512,21 @@ def lens(r, d): return np.pi * (1 + r - d) ** 2 * (d * d + 2 * d * r - 3 * r * r
 def ball_with(op, r, at, flip=False, scale=1):
     S, Q = cube_sphere(48); e = make(S, Q[:, ::-1] if flip == 'sculpt' else Q); f = make(S, Q[:, ::-1] if flip is True else Q); m = np.eye(4); m[:3, :3] *= r; m[0, 0] *= scale; m[:3, 3] = at
     assert e.boolean(f, op, 120, m) == 1; q, p, v = solid(e); return q, p, abs(v) if flip == 'sculpt' else v
+
+
+def test_field():
+    """Distances to the surface, for the preview of booleans: of coarse, dense, open, mirrored, turned and just carved meshes."""
+    def check(e, want, near, far, n=96):
+        a, at, h = e.field(n); z, y, x = np.mgrid[:n, :n, :n]; d = want(np.stack([x, y, z], -1) * h + at) / h; k = np.abs(d) < 1.2; off = np.abs(a - d)
+        assert off[k].max() < near and off.max() < far, (off[k].max(), off.max()); k = np.abs(d) > near; assert ((a < 0) == (d < 0))[k].all()
+    ball = lambda p: np.linalg.norm(p, axis=-1) - 1
+    def box(p): q = np.abs(p) - 1; return np.linalg.norm(np.maximum(q, 0), axis=-1) + np.minimum(q.max(-1), 0)
+    S, Q = cube_sphere(48); C, K = np.array(CUBE[0]), np.array(CUBE[1]); check(make(S, Q), ball, .1, 1); check(make(S, Q[:, ::-1]), ball, .1, 1); check(make(C, K), box, .05, 1)
+    e = make(*cube_sphere(12)); [e.divide() for _ in range(5)]; p = e.positions(); r = np.linalg.norm(p, axis=1).mean(); check(e, lambda q: np.linalg.norm(q, axis=-1) - r, .25, 1.1)
+    c = S[Q].mean(1); check(make(S, Q[c[:, 2] < .9]), lambda p: np.maximum(ball(p), p[..., 2] - .9), .9, 1.6)
+    two = make(np.concatenate([S, S + [3, 0, 0]]).astype(np.float32), np.concatenate([Q, Q[:, ::-1] + len(S)])); check(two, lambda p: np.minimum(ball(p), ball(p - [3, 0, 0])), .15, 1)
+    e = fresh(4); assert e.remesh(100) == 1; a = e.field(64)[0]; view(e); stroke(e, 'CLAY', strength=1); assert e.remesh(100) == 2; b, at, h = e.field(64); assert np.isfinite(b).all() and b.min() < -20 and b.max() < 200 and np.abs(a - b).max() < 12
+    assert fails(e.field, 4)
 
 
 def test_boolean_volumes(): boolean_volumes(.8, .9)
@@ -1502,6 +1570,135 @@ def test_boolean_again():
         except E.EngineError as x: assert 'overlap' in str(x); continue
         now = solid(e)[2]; assert (now > before - .02) if op == 'UNION' else (now < before + .02)
     m = np.eye(4); m[0, 3] = 1; before = solid(e)[2]; assert e.boolean(f, 'INTERSECT', 64, m) == 2; q, p, v = solid(e); assert 0 < v < before and np.linalg.norm(p - [1, 0, 0], axis=1).max() < 1.05
+
+
+def test_boolean_in_place():
+    """Only what is around the cut is made anew, and comes out as if all of it was. Also with strokes before, mask, polygroups and history."""
+    S, Q = cube_sphere(24); ball, box = make(S, Q), make(*CUBE); r = np.random.default_rng(4); D = np.array([.5377, .6181, .5734])
+    def same(a, b):  # a few points on the seam have two equally near places to go to
+        p, q = (x[np.argsort(x @ D)] for x in (ordered(a), ordered(b))); assert len(p) == len(q) and a.info['faces'] == b.info['faces']; i = np.searchsorted(q @ D, p @ D); d = np.full(len(p), 9.)
+        for k in range(-60, 60): d = np.minimum(d, np.linalg.norm(p - q[np.clip(i + k, 0, len(q) - 1)], axis=1))
+        far = p[d > 2e-3]; assert len(far) < 150 and all(np.linalg.norm(q - x, axis=1).min() < .02 for x in far), len(far); assert abs(solid(a)[2] - solid(b)[2]) < 2e-3
+        g, h = a.groups(), b.groups(); assert (g is None) == (h is None)
+        if g is not None: assert (np.bincount(g, minlength=9) - np.bincount(h, minlength=9)).max() <= .02 * len(g) and set(np.unique(g)) == set(np.unique(h)); assert abs(a.mask_values().sum() - b.mask_values().sum()) < .01 * len(p)
+    for k in range(9):
+        op = ('SUBTRACT', 'UNION', 'INTERSECT')[k % 3]; m = np.eye(4); m[:3, :3] = np.linalg.qr(r.normal(size=(3, 3)))[0] * r.uniform(.1, .8, 3); d = r.normal(size=3); m[:3, 3] = d / np.linalg.norm(d); two = []
+        for maps in (True, False):  # with data to carry over it is done the other way
+            e = fresh(4); e.remesh(100); view(e)
+            if k > 2: e.mask_shape(HALF); e.group_new(); e.mask_shape(HALF)
+            if k > 5: stroke(e, 'HOOK', ((350, 350), (520, 420)), size=30, strength=1); stroke(e, 'CLAY')
+            old, n = surface(e), e.info['undo']; assert e.boolean(box if k % 2 else ball, op, 100, m, maps=maps) == 2 and e.info['undo'] == n + 1; e.check(); new = surface(e)
+            assert e.undo(); e.check(); assert (surface(e) == old).all(); assert e.redo(); e.check(); assert (surface(e) == new).all(); two.append(e)
+        same(*two); moved = []
+        for e in two:  # smoothing what was just made: the walls and a little around them
+            a = {x.tobytes() for x in ordered(e)}; e.remesh(100, blur=20, history=1); e.check(); moved.append(sum(x.tobytes() not in a for x in ordered(e)))
+        assert 0 < moved[0] < e.info['verts'] and abs(moved[0] - moved[1]) < .03 * moved[0] + 20, moved
+
+
+def test_boolean_in_place_blocks():
+    S, Q = cube_sphere(24); ball, box = make(S, Q), make(*CUBE); b = make(S, Q); b.remesh(200); V = solid(b)[2]  # Whole blocks inside and outside, and a cutter that reaches far out on every side.
+    for op, size, at, v in (('SUBTRACT', .5, 0, lambda w: w - V / 8), ('UNION', .5, 3, lambda w: w + V / 8), ('UNION', 1.7, 0, lambda w: 1.7 ** 3 * V), ('INTERSECT', .5, 0, lambda w: V / 8), ('SUBTRACT', 500, 500, lambda w: w / 2), ('INTERSECT', 500, 500, lambda w: w / 2)):
+        m = np.eye(4); m[:3, :3] *= size; m[2, 3] = at; e = fresh(5); e.remesh(200); old = surface(e); w = solid(e)[2]; assert e.boolean(box if size == 500 else ball, op, 200, m) == 2; e.check(); assert abs(solid(e)[2] - v(w)) < .004 * max(w, v(w)), (op, size, solid(e)[2], v(w)); e.undo(); e.check(); assert (surface(e) == old).all()
+        e.redo(); e.check(); view(e); stroke(e, 'CLAY'); e.remesh(200); e.check(); solid(e)
+    # What cannot be done changes nothing, and what makes no difference is no step.
+    e = fresh(4); e.remesh(100); view(e); stroke(e, 'CLAY'); a, i = surface(e), e.info; far = np.eye(4); far[0, 3] = 5
+    for op, m, why in (('SUBTRACT', far, 'overlap'), ('INTERSECT', far, 'overlap'), ('SUBTRACT', np.diag([3, 3, 3, 1.]), 'left')):
+        try: e.boolean(ball, op, 100, m); assert False
+        except E.EngineError as x: assert why in str(x)
+        e.check(); assert (surface(e) == a).all() and e.info['undo'] == i['undo']
+    e.remesh(100); a, n = surface(e), e.info['undo']; assert e.boolean(ball, 'UNION', 100, np.diag([.3, .3, .3, 1.])) == 0 and e.info['undo'] == n and (surface(e) == a).all()
+    # A hollow that is filled again and opened again, with blocks that change sides more than once.
+    m = np.diag([.45, .45, .45, 1.]); states = [surface(e)]
+    for op in ('SUBTRACT', 'UNION', 'SUBTRACT', 'UNION'): assert e.boolean(ball, op, 100, m) == 2; e.check(); states.append(surface(e))
+    for f, l in ((e.undo, states[-2::-1]), (e.redo, states[1:])) * 2:
+        for x in l: assert f(); e.check(); assert (surface(e) == x).all()
+
+
+def whole(e, bent=False):
+    """Checks any closed mesh: every edge once each way. Returns volume, places and corners per face."""
+    cv, off = e.base_topology(); n = np.diff(off); f = np.repeat(np.arange(len(n)), n); x = np.arange(len(cv)) + 1; x[off[1:] - 1] = off[:-1]; N = e.info['verts']; a, b = cv.astype(np.int64), cv[x].astype(np.int64); assert (a != b).all()
+    d = np.sort(a * N + b); assert (d == np.sort(b * N + a)).all(), 'open'; assert len(np.unique(d)) == len(d), 'an edge twice'; e.check()
+    p = ordered(e).astype(float); assert np.isfinite(p).all(); i = np.nonzero((np.arange(len(cv)) > off[f]) & (np.arange(len(cv)) + 1 < off[f + 1]))[0]; return np.einsum('ij,ij->i', p[cv[off[f][i]]], np.cross(p[cv[i]], p[cv[i + 1]])).sum() / 6, p, n
+
+
+def at(size=1, place=(0, 0, 0), rot=None): m = np.eye(4); m[:3, :3] = (np.eye(3) if rot is None else rot) @ np.diag(np.broadcast_to(size, 3)); m[:3, 3] = place; return m
+def flat_ball(n=16, s=1, place=(0, 0, 0)): S, Q = cube_sphere(n); f = np.concatenate([Q[:, :3], Q[:, [0, 2, 3]]]); return (S * s + np.array(place)).astype(np.float32), f
+def several(*m): o = np.cumsum([0] + [len(p) for p, _ in m]); return make(np.concatenate([p for p, _ in m]).astype(np.float32), [list(np.array(f) + k) for (_, q), k in zip(m, o) for f in q])
+
+
+def test_exact_flat_against_flat():
+    """Boxes that share sides, edges and corners: volumes are exact, and nothing without thickness is left."""
+    box = lambda: make(*CUBE)
+    for m, both in ((at(.5, (0, 0, .5)), 1), (at((.5, .5, 1)), 2), (at(.5, (.5, .5, .5)), 1), (at(1, (1, 0, 0)), 4), (at(1, (0, 0, 2)), 0), (at(1, (2, 2, 0)), 0), (at(.5, (.25, .25, .25)), 1), (at(1), 8), (at((1, 1, .5)), 4), (at((-1, .5, .5), (0, .5, .5)), 2)):
+        tool = 8 * abs(np.linalg.det(m[:3, :3]))
+        for op, want in (('SUBTRACT', 8 - both), ('UNION', 8 + tool - both), ('INTERSECT', both)):
+            e = box(); n = e.info['undo']
+            try: r = e.exact(box(), op, m)
+            except E.EngineError as x: assert op != 'UNION' and (want == 0 or both == 0), (op, str(x)); assert e.info['undo'] == n and whole(e)[0] == 8; continue
+            v, p, _ = whole(e); assert abs(v - want) < 1e-5, (op, v, want); assert np.abs(p).max() < 3.001 and e.info['undo'] == n + r
+
+
+def test_exact_keeps_both_surfaces():
+    """Points away from the seam are those of the sculpt and of the tool, bit by bit. Undo and redo give back the same."""
+    S, Q = cube_sphere(100); e = fresh(4); e.remesh(150); a = surface(e); old = {x.tobytes() for x in ordered(e)}; m = at(.5, (.9, 0, 0)); assert e.exact(make(S, Q), 'SUBTRACT', m) == 1; v, p, n = whole(e)
+    T = (S * .5 + np.array([.9, 0, 0], np.float32)).astype(np.float32); T = S.astype(np.float32) * np.float32(.5) + np.array([.9, 0, 0], np.float32); tool = {x.tobytes() for x in T}; now = {x.tobytes() for x in ordered(e)}
+    deep = np.linalg.norm(T, axis=1) < .97; far = np.linalg.norm(ordered(make(S, Q)) * 0 + 0, axis=1); assert deep.sum() > 1000 and len({x.tobytes() for x in T[deep]} & now) > .999 * deep.sum(); assert len(old & now) > .6 * len(old); rest = [np.frombuffer(x, np.float32) for x in now - old - tool]; assert len(rest) and max(min(abs(np.linalg.norm(x - [.9, 0, 0]) - .5), 1) for x in rest) < 1e-3, 'all others are on the seam'
+    b = surface_any(e); assert e.undo() and (surface(e) == a).all() and e.redo() and (surface_any(e) == b).all(); view(e); stroke(e, 'CLAY'); e.check(); assert e.remesh(150) and solid(e)[2] < v + .1
+
+
+def surface_any(e): cv, off = e.base_topology(); return np.c_[ordered(e)[cv], np.repeat(np.diff(off), np.diff(off))]
+
+
+def test_exact_random():
+    """Balls and boxes at any place: what is taken away and what is left add up. Many cuts in a row stay closed."""
+    r = np.random.default_rng(1); turn_ = lambda: np.linalg.qr(r.normal(size=(3, 3)))[0]; P, F = flat_ball(); ball, box = lambda: make(P, F), lambda: make(CUBE[0], [t for q in CUBE[1] for t in (q[:3], [q[0], q[2], q[3]])]); V = {ball: whole(ball())[0], box: 8}
+    for k in range(40):
+        a, b = (ball, box)[k % 2], (ball, box)[k // 2 % 2]; m = at(r.uniform(.2, 1, 3), r.uniform(-.8, .8, 3), turn_()); v = {}
+        for op in ('UNION', 'SUBTRACT', 'INTERSECT'): e = a(); e.exact(b(), op, m); v[op] = whole(e)[0]
+        assert abs(v['SUBTRACT'] + v['INTERSECT'] - V[a]) < 1e-5 and abs(v['UNION'] + v['INTERSECT'] - V[a] - V[b] * abs(np.linalg.det(m[:3, :3]))) < 1e-5, k
+    e = make(*cube_sphere(24))
+    for k in range(40): d = r.normal(size=3); e.exact((ball, box)[k % 2](), ('SUBTRACT', 'UNION')[k // 2 % 2], at(r.uniform(.1, .4, 3), d / np.linalg.norm(d), turn_())); whole(e)
+
+
+def test_exact_fills_crowded_faces():
+    """A flat side with many points nearly on one circle: filling it once went on forever."""
+    e = make(*cube_sphere(19)); e.remesh(47); m = np.array([[0, .75, 0, .75], [1, 0, 0, -.125], [0, 0, .875, .375], [0, 0, 0, 1]])
+    a = whole(e)[0]; assert e.exact(make(*CUBE), 'UNION', m) == 1; v = whole(e)[0]; assert max(a, 5.25) < v < a + 5.25
+
+
+def test_exact_on_a_lattice():
+    """Remeshed sculpts have their points in rows: tools that run along them, between them, and the same sculpt again."""
+    def grid(at_=60): e = make(*CUBE); e.remesh(at_); return e
+    w = whole(grid())[0]
+    for tool, m in ((make(*CUBE), at(.5, (0, 0, .5))), (make(*CUBE), at(.5, (1 / 60, 1 / 30, .5))), (grid(), at(1, (1 / 30, 1 / 15, .1))), (grid(), at(1, (.013, 0, 0))), (grid(40), at(1)), (grid(), at((1, 1, .5), (0, 0, 1)))):
+        v = {}
+        for op in ('SUBTRACT', 'INTERSECT', 'UNION'): e = grid(); e.exact(tool, op, m); v[op] = whole(e)[0]
+        assert abs(v['SUBTRACT'] + v['INTERSECT'] - w) < 2e-4 and abs(v['UNION'] - v['SUBTRACT'] - whole(tool)[0] * abs(np.linalg.det(m[:3, :3]))) < 2e-4, v
+    e = grid(); assert fails(e.exact, grid(), 'SUBTRACT') and e.exact(grid(), 'INTERSECT') in (0, 1)
+
+
+def test_exact_tools_of_all_kinds():
+    """Parts that reach into each other, hollows, open, mirrored and inside out tools, ngons, and one that crosses itself."""
+    box = lambda: make(*CUBE); P, F = flat_ball(24); V = whole(make(P, F))[0]; m = at(.5); cut = lambda t, m=m: (lambda e: (e.exact(t, 'SUBTRACT', m), 8 - whole(e)[0])[1])(box())
+    assert abs(cut(make(P, F)) - V / 8) < 1e-5 and abs(cut(make(P, F[:, ::-1])) - V / 8) < 1e-5 and abs(cut(make(P, F), at((-.5, .5, .5))) - V / 8) < 1e-5; assert abs(cut(several((P, F), flat_ball(8, .3))) - V / 8) < 1e-5, 'one within the other'
+    eyes = several((P, F), flat_ball(10, .3, (.4, .3, .9)), flat_ball(10, .3, (-.4, .3, .9))); one = make(P, F); one.exact(make(*flat_ball(10, .3, (.4, .3, .9))), 'UNION'); one.exact(make(*flat_ball(10, .3, (-.4, .3, .9))), 'UNION'); assert abs(cut(eyes) - whole(one)[0] / 8) < 1e-5
+    p, q = flat_ball(8, .5); assert abs(cut(several((P, F), (p, q[:, ::-1]))) - V / 8 + whole(make(p, q))[0] / 8) < 1e-5, 'a hollow'
+    z = P[F].mean(1)[:, 2]; a = cut(make(P, F[z < .8]), at(.5, (0, 0, 1))); assert abs(a - V / 16) < 1e-4, 'the open side is away'; assert .9 < cut(make(P, F[z < .8])) / (V / 8) < 1
+    ring = np.array([[np.cos(t), np.sin(t), z] for z in (-1, 1) for t in np.arange(6) * np.pi / 3], np.float32); ngon = lambda: make(ring, [[5, 4, 3, 2, 1, 0], [6, 7, 8, 9, 10, 11]] + [[i, (i + 1) % 6, (i + 1) % 6 + 6, i + 6] for i in range(6)]); assert abs(cut(ngon(), at((.5, .5, 1))) - .5 * 2.598076) < 1e-5
+    e = ngon(); e.exact(make(*CUBE), 'SUBTRACT', at(.3, (0, 0, 1))); assert abs(whole(e)[0] - 2 * 2.598076 + .3 ** 3 * 4) < 1e-5
+    t = np.arange(40) / 40 * 2 * np.pi; c = np.c_[np.sin(t), np.sin(2 * t), 0 * t]; d = np.gradient(c, axis=0); d /= np.linalg.norm(d, axis=1)[:, None]; s = np.cross(d, [0, 0, 1]); tube = np.concatenate([c + .15 * (s * np.cos(u) + np.array([0, 0, 1]) * np.sin(u)) for u in np.arange(8) * np.pi / 4]).astype(np.float32)
+    knot = make(tube, [[j * 40 + i, j * 40 + (i + 1) % 40, (j + 1) % 8 * 40 + (i + 1) % 40, (j + 1) % 8 * 40 + i] for j in range(8) for i in range(40)]); e = box(); n = e.info['undo']
+    try: e.exact(knot, 'SUBTRACT', at(.8, (0, 0, 1))); assert False
+    except E.EngineError as x: assert 'crosses itself' in str(x) and e.info['undo'] == n
+
+
+def test_exact_carries():
+    """Mask, polygroups, the numbers of the old mesh, values between them, and the sharp seam. Levels become one."""
+    S, Q = cube_sphere(24); ball = make(S, Q); e = fresh(3); e.mask_shape(HALF); e.group_new(); e.mask_shape(HALF); old = e.positions().copy(); c0 = e.base_topology()[0]; assert e.exact(ball, 'SUBTRACT', at(.4, (0, 0, 1)), maps=True) == 1 and e.info['levels'] == 1; whole(e)
+    g = e.groups(); assert set(np.unique(g)) == {1, 2, 3}; k = e.mask_values(); assert k.min() == 0 and k.max() == 1; assert e.undo() and e.info['levels'] == 4; assert (e.positions() == old).all()
+    p0, q0 = cube_sphere(20); e = make(p0, q0); p0, c0 = ordered(e), e.base_topology()[0]; e.exact(ball, 'SUBTRACT', at(.4, (0, 0, 1)), maps=True); p = ordered(e); v, c, f = e.reconstruct_map(); to, ids, w = e.cut_mix(0); plain = np.ones(len(p), bool); plain[to] = False; plain &= v >= 0; assert (p0[v[plain]] == p[plain]).all() and (v < 0).sum() > 100 and (f < 0).sum() > 100
+    mix = sum(p0[ids[:, i]] * np.where(ids[:, i] < 0, 0, w[:, i])[:, None] for i in range(3)); assert len(to) > 20 and np.abs(mix - p[to]).max() < 1e-5; cv = e.base_topology()[0]; to, ids, w = e.cut_mix(1); mix = sum(p0[c0[ids[:, i]]] * np.where(ids[:, i] < 0, 0, w[:, i])[:, None] for i in range(3)); assert np.abs(mix - p[cv[to]]).max() < 1e-5
+    whole_ = c >= 0; whole_[to] = False; assert (p0[c0[c[whole_]]] == p[cv[whole_]]).all(); n = e.get_sharp(); assert n > 20; e.set_sharp(np.array([[0, 1]])); assert e.get_sharp() == 1
 
 
 def test_boolean_carries_and_refuses():

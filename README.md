@@ -31,7 +31,7 @@ Everything is where Blender's Sculpt Mode has it, and is Blender's own unless no
 | Brush shelf, tool header, right click | Blender's brushes with their size, strength, direction, pen pressure, spacing, falloff (also custom curves) and Stabilize Stroke. An **Alpha** for all brushes is in the Texture popover, because Blender's own brushes cannot take a texture from your file |
 | Toolbar | Box, Lasso and Line for **Mask**, **Hide** and **Trim**. Added: **Ellipse Hide**, **Line Slice** |
 | Header menus | **Sculpt**, **Mask** and **Face Sets** list what NativeSculpt does |
-| Tool header, right, and the sidebar (N) | Mirror X, Y and Z. **Remesh** is DynaMesh with booleans. Added: Held Keys, Morph Target |
+| Tool header, right, and the sidebar (N) | Mirror X, Y and Z. **Remesh** is DynaMesh. Added: Held Keys, Morph Target |
 | Properties editor, Object Data tab | Added while sculpting: **Subdivision** and **Sculpt Layers** |
 | Viewport Overlays | **Wireframe** and its opacity, drawn by NativeSculpt while sculpting (see below) |
 | Sculpt Mode Overlays | Face set colors (these are the polygroups) and their opacity, silhouette |
@@ -71,6 +71,7 @@ adds those of the BBrush add-on:
 | Ctrl + click on the sculpt, with Alt | Blur, sharpen mask |
 | Ctrl+Shift + drag | The chosen hide or trim tool. Trim Box and Lasso cut the inside away |
 | Ctrl+Shift + click on the sculpt, beside it | Isolate or hide the polygroup; show everything |
+| X | Delete what is visible, like an isolated polygroup, and show the rest. Does nothing while nothing is hidden |
 | Ctrl+W | New face set from the mask, which is cleared, or from what is visible |
 | Ctrl + plus / minus | Grow / shrink the polygroup under the pointer; beside the sculpt, the mask |
 | F, Shift+F, Ctrl+F | Drag sideways for the size, up or down for the strength: of the brush, of the Shift brush, of the mask brush. The first direction counts. Ctrl snaps to tens of the size, tenths of the strength. Type a number to set the size, or after moving up or down the strength. Click or Enter to confirm, right click or Esc to cancel. When your keymap has another key for the size, that one |
@@ -110,8 +111,6 @@ adds those of the BBrush add-on:
 | Ctrl+Shift + drag / click on empty space | Invert what is hidden / show everything |
 | Ctrl+Shift + click on the sculpt | Isolate that polygroup, or hide it when something is hidden already |
 | Ctrl+Shift+A, Ctrl+Shift+I | Show everything, invert what is hidden |
-| Ctrl+Shift + numpad plus, minus, * | Union, subtract, intersect with the selected objects. Without Shift too while an object is selected |
-| Ctrl+Shift+B | Boolean menu |
 | D, Shift+D, Ctrl+D | Higher level, lower level, divide |
 | S, U | Brush size, strength |
 | Shift + wheel; Ctrl + wheel, Ctrl + right drag | Size of the Shift brush; of the mask brush |
@@ -152,7 +151,9 @@ Ctrl+Shift works as in ZBrush, so a box or lasso keeps the inside there:
 - **Trim Line** cuts off the red side of a line; **Alt** changes the side. **Trim Box / Trim Lasso** keep the inside,
   with **Alt** they cut it away. Cuts go all the way through and are closed with faces as dense as the mesh.
 - **Slice Line** cuts the sculpt into two closed parts. Ctrl+Shift+click then isolates one of them.
-- **Delete Hidden** (Sculpt menu) deletes the hidden parts and leaves the border open.
+- **Delete Hidden** (Sculpt menu) deletes the hidden parts and leaves the border open. **Delete Visible** (X with the BBrush shortcuts)
+  deletes the visible ones instead and shows the rest: Ctrl+Shift+click a polygroup, then X. Deleting whole pieces of a DynaMesh,
+  like one you cut off, leaves the rest exactly as it is, and Carve goes on without a new Remesh.
 - Cutting needs a sculpt without subdivision levels, as in ZBrush. **Keep Highest Level Only** gets you there, and undo
   brings the levels back. Layers, mask, morph target, UVs and materials are kept; the new faces have no UVs.
 - With **X Symmetry**, hiding also uses the mirrored shape. Trimming cuts the half you draw on and mirrors that cut.
@@ -163,10 +164,12 @@ It has two modes:
 - **Dig** works like the brush until that gets to the far side. The far side stays where it is instead of being pushed out, and a
   hole opens there while you go on.
 - **Cut Through** is an eraser: everything under the brush goes, right through the sculpt along the view, whatever the strength and
-  falloff. You see it at once, and the mesh is cut when you release the button. The mask does not protect from it, and with
+  falloff. The stroke can start beside the sculpt, and the edge of the brush is enough to cut. With the ZBrush shortcuts this
+  takes the place of turning the view by dragging beside the sculpt, for strokes that cut. You see it at once, and the mesh is cut when you release the button. The mask does not protect from it, and with
   mirroring, parts that are cut from another direction only show then.
 
-- Holes need a sculpt made with DynaMesh: press **Remesh** once, also after opening the file again. On other meshes, and with
+- Holes need a sculpt made with DynaMesh: press **Remesh** once, also after opening the file again, trimming, or
+  deleting part of a connected surface. On other meshes, and with
   subdivision levels, layers, a morph target or hidden parts, the brush stops at the far side and tells you why.
 - Only the place around the stroke is remeshed. A hole and its stroke are one step for undo.
 - In Dig mode with UVs, colors or vertex groups, and with Layer, the hole opens when you release the button.
@@ -205,18 +208,52 @@ Blender's Multires modifier is not used.
   where they are. After changing the resolution, or opening the file again, the whole sculpt is rebuilt once.
 - After a stroke the new faces are put into the mesh where the old ones were, so the time follows from the size of the stroke: at
   18.8M faces 8 to 70 ms, against 1.6 s for the whole sculpt. Blur and Polish add 40 to 130 ms at 8M.
-  The mesh is still made anew (about 0.5 s at 11M) with Weld Nearby Parts or booleans, with levels, layers, a morph
+  Booleans work the same way. The mesh is still made anew (about 0.5 s at 11M) with Weld Nearby Parts, with levels, layers, a morph
   target or hidden parts, when the mesh has UVs, colors or vertex groups, and when much of it changed or is to be smoothed.
+- More than about 60 million faces are made only when there is enough free memory, and never more than 140 million.
 - Subdivision levels, layers and the morph target become part of the new mesh; undo brings them back. Mask, polygroups,
   materials, vertex groups and point colors are carried over, UVs are not. Sculpts with subdivision levels keep only
   mask, polygroups and materials.
-- **Union, Subtract and Intersect** combine the sculpt with other objects, for building a shape with booleans. Place them in
-  Object Mode, then pick one in the Remesh panel or select them in the Outliner. Modifiers count, and an object may be larger
-  than the sculpt. Objects are not changed, only hidden afterwards (**Hide Object After**). Intersect takes one at a time.
-- Bool Tool's Slice has no counterpart here, and there are no live booleans: Ctrl and Ctrl+Shift both apply at once.
-- Booleans use the same Resolution and remesh the sculpt, with the same rules: at the same resolution, points away from
-  the object stay exactly where they are. New faces get the first material, and a polygroup of their own if the
-  sculpt has polygroups.
+
+**Sculpt Booleans:** combine a sculpt with other objects in Object Mode. They work like Boolean modifiers, but the engine does them, so they
+are made for dense sculpts. Select the other objects, then the sculpt, and press a key. They wait in the **Modifiers tab** until you apply them,
+and the view shows the result meanwhile.
+
+| Key | |
+|---|---|
+| Ctrl + = | Union |
+| Ctrl + - | Difference |
+| Ctrl + 8 | Intersect |
+| Ctrl + / | Slash: cuts the object out and keeps what was cut out as a new object |
+| Ctrl+Shift + / | Inset: presses the object into the surface, to an even depth |
+
+- With **Hard Ops**, its keys for these are used, whatever you set them to. On everything that is not a sculpt they still do what Hard
+  Ops does. To have that on a sculpt too, turn off **Boolean Keys for the Sculpt** in the panel.
+- The other objects turn into wireframes, dense ones (over 5000 faces) into a coarse cage outside the sculpt while the cut keeps all their detail. You can move and change them until you apply. Their modifiers count. With only such an
+  object selected, another key changes its operation.
+- The **preview** follows while you move the other objects, at any density of the sculpt, since no mesh is made for it. It cannot show details
+  finer than about 1/190 of the sculpt where surfaces meet. Slash shows the piece that comes off in orange. The first 32 booleans are shown.
+  In Sculpt Mode the preview stays, but brushes still work on the sculpt as it was: apply first to sculpt on what was cut.
+- **Apply** does the selected boolean, **Apply All** all that are turned on, from top to bottom. It is also in Object > Apply. The other objects
+  are hidden afterwards. One undo step brings everything back.
+- **Method** (per object): **Remeshed** makes new even faces around the cut, best when you want to keep sculpting there. **Exact** keeps the
+  points and faces of both objects and puts the cutter's own surface into the sculpt, with a sharp edge where they meet: best for the
+  imprint of a detailed object, and for hard edges. It works on any closed sculpt, without a Remesh first.
+- After an exact cut the faces are as large as they were in each object, with small triangles along the edge. Remesh before
+  sculpting across that edge. It needs surfaces that do not run through themselves, and says so if one does: use Remeshed then.
+  Separate parts of the cutter may overlap. An exact Apply at 39M vertices takes 2 to 2.6 s.
+- **Resolution** is that of DynaMesh, for Remeshed. Auto makes the faces as large as those of the sculpt, but at least 128 along the longest side.
+- **The first Apply** with Remeshed, on a sculpt that was not remeshed at that resolution makes the whole mesh anew: 4.7 s at 39M vertices. After that only what is around
+  the cut is made: a cutter a third as wide as the sculpt takes 0.3 s there. Handing the mesh to Blender adds 0.6 s, and its first redraw of it about 2.5 s.
+  This holds until the file is opened again. The engine keeps a sculpt in memory for it after the last boolean, while it uses no more than what is left free.
+  Intersect, very large cutters, and meshes with UVs, colors or vertex groups still take the whole time.
+- Exact keeps UVs, mask and polygroups. Levels and layers become part of the new mesh.
+- Remeshed follows the same rules as DynaMesh: levels and layers become part of the new mesh, UVs are lost, and points away from
+  the object stay where they are when the resolution is the same. New faces get the first material, and a polygroup of their own
+  if the sculpt has polygroups.
+- While booleans wait, the engine keeps the sculpt and draws it, also in Object Mode, so Blender does not have to handle the dense mesh. A box shows that
+  it is selected. Click it to select it; box select does not find it. Apply Transform, Set Origin and Duplicate work. Join is taken back: apply first.
+- **Take Over Boolean Modifiers** makes sculpt booleans of those that are on the object already.
 
 **Dense sculpts:** set **Blender Level** (Subdivision panel, Object Data tab) to a lower level from about 40M vertices up. Blender's
 mesh then stops at that level, while the full sculpt is stored in the .blend file and opens again in Sculpt Mode. Without it Blender keeps and draws its own copy of the whole mesh, which at 100M vertices can use up
@@ -267,7 +304,7 @@ mesh then stops at that level, while the full sculpt is stored in the .blend fil
 - Dense meshes imported without subdivision levels draw slower when far away. Reconstruct Lower Level fixes that
   where it applies.
 - Meshes with shape keys, or with a Multires modifier, are refused. Apply the modifier first.
-- Booleans have no live preview, and their edges are only as sharp as the DynaMesh resolution allows. New faces have no
+- Renders and exports show sculpt booleans only after applying them. With Remeshed, their edges are only as sharp as the DynaMesh resolution allows. New faces have no
   vertex colors (black) or vertex groups. Unapplied Boolean modifiers on the sculpted object itself do nothing during
   a session: apply them before.
 - From BBrush, polyline shapes and Line Project are missing.

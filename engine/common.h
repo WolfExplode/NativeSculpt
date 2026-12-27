@@ -27,6 +27,13 @@
 #undef near
 #undef far
 
+// Bytes of memory that nothing uses.
+static int64_t freeMemory() {
+  MEMORYSTATUSEX m;
+  m.dwLength = sizeof(m);
+  return GlobalMemoryStatusEx(&m) ? (int64_t)std::min(m.ullAvailPhys, m.ullAvailPageFile) : 0;
+}
+
 struct V3 {
   float x, y, z;
 };

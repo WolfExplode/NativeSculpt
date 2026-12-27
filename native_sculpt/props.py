@@ -29,6 +29,14 @@ BRUSH_ITEMS = [
     ('FACE_SET', 'Face Set Paint', 'Paint a new face set. Inverted: go on with the one where the stroke begins'),
 ]
 
+BOOLEAN_ITEMS = [
+    ('UNION', 'Union', 'Add the object to the sculpt', 'SELECT_EXTEND', 0),
+    ('SUBTRACT', 'Difference', 'Cut the object out of the sculpt', 'SELECT_SUBTRACT', 1),
+    ('INTERSECT', 'Intersect', 'Keep only what is inside both', 'SELECT_INTERSECT', 2),
+    ('SLICE', 'Slash', 'Cut the object out of the sculpt, and keep what was cut out as a new object', 'SELECT_DIFFERENCE', 3),
+    ('INSET', 'Inset', 'Press the object into the surface, to an even depth', 'MOD_SOLIDIFY', 4),
+]
+
 CUT_ITEMS = [
     ('SELECT_RECT', 'Isolate Box', 'Show only what the rectangle touches. Alt hides what is inside'),
     ('SELECT_LASSO', 'Isolate Lasso', 'Show only what the lasso touches. Alt hides what is inside'),
@@ -79,10 +87,6 @@ def _alpha_ok(self, image):
     return image.type != 'RENDER_RESULT'
 
 
-def _cutter_ok(self, o):
-    return o.type == 'MESH' and not (session.current and session.current.obj == o)
-
-
 def _shift(self, _):
     self.shift_asset = ''
 
@@ -126,7 +130,7 @@ class NSSettings(bpy.types.PropertyGroup):
     carve_mode: EnumProperty(name='Carve Mode', items=[
         ('DIG', 'Dig', 'Work like the brush, and open a hole where it gets to the far side'),
         ('CUT', 'Cut Through', 'Take away everything under the brush, right through the sculpt along the view. '
-         'Strength and falloff do not matter')])
+         'Strength and falloff do not matter, and the stroke can start beside the sculpt')])
     divide_smooth: BoolProperty(name='Smooth', default=True,
                                 description='Smooth the surface when dividing. Off: divide without changing the shape')
     remesh_res: IntProperty(name='Resolution', default=128, min=8, max=4096, soft_min=16, soft_max=1024,
@@ -146,12 +150,28 @@ class NSSettings(bpy.types.PropertyGroup):
     remesh_gap: FloatProperty(name='Merge Distance', description='Largest gap to bridge between two parts, as a part of the '
                               'longest side of the sculpt. Exact to about one face',
                               default=2, min=0.01, max=50, soft_min=0.1, soft_max=10, precision=2, step=10, subtype='PERCENTAGE')
-    cutter: PointerProperty(type=bpy.types.Object, name='Object', poll=_cutter_ok,
-                            description='Object to add to the sculpt, subtract from it or intersect it with. '
-                            'Its modifiers count. Selected objects are used instead')
-    cutter_hide: BoolProperty(name='Hide Object After', default=True,
-                              description='Hide the other object afterwards, so that it does not cover the result')
     cut_tool: EnumProperty(name='Ctrl+Shift', description='What Ctrl+Shift+drag does', items=CUT_ITEMS, update=tools.choose)
+
+
+def _shown(self, _):
+    session.redraw()
+
+
+def _sculptless(self, o):
+    return o.type == 'MESH' and o != self.id_data
+
+
+class NSBoolean(bpy.types.PropertyGroup):
+    """A boolean that waits to be applied to the object it belongs to."""
+    object: PointerProperty(type=bpy.types.Object, name='Object', poll=_sculptless, description='Its modifiers count')
+    op: EnumProperty(name='Operation', items=BOOLEAN_ITEMS, default='SUBTRACT', update=_shown)
+    show: BoolProperty(name='Use', default=True, update=_shown,
+                       description='Show it, and apply it with Apply All. Off: it is left out and stays in the list')
+    depth: FloatProperty(name='Depth', description='How deep Inset goes into the surface', default=0.1, min=1e-5,
+                         subtype='DISTANCE', update=_shown)
+    # How the object was shown before
+    display: StringProperty()
+    render: BoolProperty()
 
 
 class NSMeshData(bpy.types.PropertyGroup):
@@ -236,7 +256,7 @@ class NSLayer(bpy.types.PropertyGroup):
     visible: BoolProperty(name='Visible', update=_visible)
 
 
-CLASSES = (NSSettings, NSMeshData, NSLayer)
+CLASSES = (NSSettings, NSBoolean, NSMeshData, NSLayer)
 
 
 def register():
@@ -252,6 +272,18 @@ def register():
         name='Blender Level', min=0, max=16, update=_write_level,
         description='Highest subdivision level given to the Blender mesh. A lower one saves memory and time on '
                     'dense sculpts; the full sculpt is still stored in the file. 0: the level being sculpted')
+    bpy.types.Object.native_sculpt_booleans = CollectionProperty(type=NSBoolean)
+    bpy.types.Object.native_sculpt_boolean = IntProperty()  # the selected one
+    bpy.types.Object.native_sculpt_boolean_res = IntProperty(
+        name='Resolution', min=0, max=4096, description='Number of faces along the longest side after a boolean. 0: as dense as the sculpt is')
+    bpy.types.Object.native_sculpt_boolean_method = EnumProperty(
+        name='Method', items=(
+            ('REMESH', 'Remeshed', 'Even quads all over, as from DynaMesh: good to sculpt on. Detail and edges are as fine as the resolution'),
+            ('EXACT', 'Exact', 'Keep both surfaces as they are, with all points and all detail, and split faces only along the seam, which stays sharp')),
+        description='How the sculpt booleans of this object are applied')
+    bpy.types.Object.native_sculpt_boolean_keys = BoolProperty(
+        name='Boolean Keys for the Sculpt', default=True,
+        description='The boolean shortcuts of Object Mode make sculpt booleans on this object. Off: they do what they do on other objects')
     bpy.types.WindowManager.native_sculpt_layers = CollectionProperty(type=NSLayer)
     bpy.types.WindowManager.native_sculpt_layer_index = IntProperty()
     bpy.types.WindowManager.native_sculpt_level = IntProperty(
@@ -265,6 +297,8 @@ def unregister():
     global _previews
     del bpy.types.Scene.native_sculpt, bpy.types.Mesh.native_sculpt, bpy.types.Object.native_sculpt_active
     del bpy.types.Object.native_sculpt_write_level, bpy.types.Object.native_sculpt_step
+    del bpy.types.Object.native_sculpt_booleans, bpy.types.Object.native_sculpt_boolean
+    del bpy.types.Object.native_sculpt_boolean_method, bpy.types.Object.native_sculpt_boolean_res, bpy.types.Object.native_sculpt_boolean_keys
     del bpy.types.WindowManager.native_sculpt_layers, bpy.types.WindowManager.native_sculpt_layer_index
     del bpy.types.WindowManager.native_sculpt_level, bpy.types.WindowManager.native_sculpt_morph
     for c in reversed(CLASSES):

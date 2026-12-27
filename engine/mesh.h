@@ -54,6 +54,7 @@ struct Level {
   int liveV = 0, liveF = 0;       // only when loose
   int vfEnd = 0;                  // end of the rows in vf
   bool numbered = true;           // orig* are up to date. Of a loose level: the number without the empty places, or -1
+  bool mixed = false;             // the vertices have other numbers than by place, which Blender's mesh may have already
   std::vector<uint8_t> since;     // per chunk: something may have moved since the last remesh
   std::vector<uint8_t> topo;      // per chunk: other faces than when it was last drawn with OpenGL
   int ve(int v) const { return vn.empty() ? vfo[v + 1] : vfo[v] + vn[v]; }
@@ -94,6 +95,7 @@ struct Level {
   Buf<int> origC;     // level 0: corner -> Blender corner
   std::vector<int> tri;  // level 0 ngons: triangle corners, by face
   std::vector<int> trio;
+  std::vector<std::pair<int, int>> sharp;  // level 0: edges that are to look sharp in Blender, lower vertex first
 
   Buf<V3> P, N, D, inj;
   Buf<float> M;

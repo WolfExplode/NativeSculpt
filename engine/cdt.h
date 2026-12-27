@@ -63,7 +63,12 @@ struct Cdt {
     X.push_back(x);
     Y.push_back(y);
     int i = last;
+    size_t steps = 0;
     for (bool go = true; go;) {
+      if (++steps > t.size() + 64) {  // going in circles: look at all of them
+        for (i = 0; i < (int)t.size(); i++) if (orient(t[i].v[0], t[i].v[1], p) >= 0 && orient(t[i].v[1], t[i].v[2], p) >= 0 && orient(t[i].v[2], t[i].v[0], p) >= 0) break;
+        if (i == (int)t.size() || steps > t.size() + 66) throw std::runtime_error("the cut could not be filled");
+      }
       go = false;
       int zeros = 0;
       for (int k = 0; k < 3; k++) {
@@ -95,6 +100,8 @@ struct Cdt {
       int a = t[c].v[(k + 1) % 3], b = t[c].v[(k + 2) % 3];
       // A point on an edge leaves a flat triangle there, which has to go.
       if (orient(a, b, p) && !inCircle(a, b, p, t[u].v[m])) continue;
+      // Rounding can ask for a swap that would turn a triangle over.
+      if (orient(p, a, t[u].v[m]) <= 0 || orient(p, t[u].v[m], b) <= 0) continue;
       flip(c, k);
       st.push_back(c);
       st.push_back(u);

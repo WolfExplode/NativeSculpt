@@ -34,10 +34,10 @@ def lib():
         d = C.CDLL(path)
         vp, i, f, i64 = C.c_void_p, C.c_int, C.c_float, C.c_int64
         sigs = {
-            'ns_abi': (i,), 'ns_error': (C.c_char_p,), 'ns_init': (None,), 'ns_shutdown': (None,),
+            'ns_abi': (i,), 'ns_free_memory': (i64,), 'ns_error': (C.c_char_p,), 'ns_init': (None,), 'ns_shutdown': (None,),
             'ns_create': (vp, vp, i, vp, vp, i, vp, i, vp), 'ns_free': (None, vp),
             'ns_serialize': (i64, vp, vp), 'ns_deserialize': (vp, vp, i64),
-            'ns_info': (None, vp, vp), 'ns_set_undo_limit': (None, vp, i64),
+            'ns_info': (None, vp, vp), 'ns_set_undo_limit': (None, vp, i64), 'ns_forget': (None, vp),
             'ns_chunk_sizes': (None, vp, vp), 'ns_lod_build': (i, vp, i, vp), 'ns_lod_copy': (None, vp), 'ns_lods': (i, vp),
             'ns_gl_draw': (i, vp, vp, vp, f, f, i, i, vp), 'ns_gl_wire': (i, vp, vp, vp, f, f), 'ns_gl_free': (None,), 'ns_gl_release': (None,),
             'ns_update_draw': (i, vp, vp), 'ns_fill_verts': (None, vp, vp, i, vp, vp),
@@ -59,7 +59,7 @@ def lib():
             'ns_delete_higher': (i, vp), 'ns_mask_op': (i, vp, i),
             'ns_hide': (i, vp, i, vp, i, i), 'ns_hide_state': (i, vp, vp), 'ns_hide_tris': (i, vp, i, vp),
             'ns_cut': (i, vp, vp, i, i, i, i), 'ns_delete_hidden': (i, vp, i), 'ns_remesh': (i, vp, i, f, f, i, i, i),
-            'ns_boolean': (i, vp, vp, vp, i, i, f, f, i, i, i), 'ns_dense': (i, vp, i, vp), 'ns_check': (i, vp), 'ns_cut_mix': (i, vp, i, vp),
+            'ns_boolean': (i, vp, vp, vp, i, i, f, f, i, i, i), 'ns_dense': (i, vp, i, vp), 'ns_exact': (i, vp, vp, vp, i, i), 'ns_set_sharp': (None, vp, vp, i), 'ns_get_sharp': (i, vp, vp), 'ns_field': (i, vp, i, vp, vp, vp), 'ns_check': (i, vp), 'ns_cut_mix': (i, vp, i, vp),
             'ns_layer_add': (i, vp, C.c_char_p), 'ns_layer_op': (i, vp, i, i, f),
             'ns_layer_rename': (i, vp, i, C.c_char_p), 'ns_layer_get': (i, vp, i, vp, vp, vp, i),
             'ns_get_positions': (None, vp, vp), 'ns_sync_positions': (i64, vp, vp, f),
@@ -74,7 +74,7 @@ def lib():
             fn = getattr(d, name)
             fn.restype = res
             fn.argtypes = args
-        if d.ns_abi() != 23:
+        if d.ns_abi() != 26:
             raise EngineError('ns_engine.dll does not match this add-on version')
         d.ns_init()
         _lib = d
@@ -301,6 +301,10 @@ class Engine:
     def undo(self):
         return bool(self._check(lib().ns_undo(self.h)))
 
+    def forget(self):
+        """Give up all steps that could be undone, for memory."""
+        lib().ns_forget(self.h)
+
     def redo(self):
         return bool(self._check(lib().ns_redo(self.h)))
 
@@ -467,6 +471,27 @@ class Engine:
         return self._check(lib().ns_boolean(self.h, tool.h, m.ctypes.data, ('UNION', 'SUBTRACT', 'INTERSECT').index(op),
                                             res, merge * res, blur, polish, history, maps))
 
+    def exact(self, tool, op, matrix=None, maps=False):
+        """Like boolean(), but both surfaces stay as they are, and only faces on the seam are split. Returns 0 when that changes nothing."""
+        m = np.array(np.eye(4) if matrix is None else matrix, np.float32)[:3].ravel()
+        return self._check(lib().ns_exact(self.h, tool.h, m.ctypes.data, ('UNION', 'SUBTRACT', 'INTERSECT').index(op), maps))
+
+    def set_sharp(self, edges):
+        """Edges of the lowest level to show as sharp in Blender: pairs of vertices."""
+        e = np.ascontiguousarray(edges, np.int32)
+        lib().ns_set_sharp(self.h, e.ctypes.data, len(e))
+
+    def get_sharp(self, out=None):
+        """How many there are. Writes a bool per edge of the base mesh, after fill_base."""
+        return lib().ns_get_sharp(self.h, _p(out) if out is not None else None)
+
+    def field(self, n):
+        """Distances of a lattice of n points a side from the surface, in its steps and negative inside, as an array of
+        z, y, x. Also the place of its first point, and the length of a step."""
+        a, at, box = np.empty((n, n, n), np.float32), np.empty(4, np.float32), self.bounds()
+        self._check(lib().ns_field(self.h, n, box.ctypes.data, a.ctypes.data, at.ctypes.data))
+        return a, at[:3], float(at[3])
+
     def cut_mix(self, kind):
         """For vertices (0) or corners (1) between old ones: new index, three old indices or -1, weights."""
         n = lib().ns_cut_mix(self.h, kind, None)
@@ -555,6 +580,11 @@ class Engine:
 
 def copy(dst, src, nbytes):
     lib().ns_copy(_p(dst), _p(src), nbytes)
+
+
+def free_memory():
+    """Bytes of memory that nothing uses."""
+    return lib().ns_free_memory()
 
 
 def hash_bytes(address, nbytes):

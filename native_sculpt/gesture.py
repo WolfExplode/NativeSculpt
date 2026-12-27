@@ -33,12 +33,12 @@ def how(st):
             'history': st.remesh_history}
 
 
-def remesh(op, context, run=None, after=None):
+def remesh(op, context):
     s, st = session.current, context.scene.native_sculpt
     before = s.eng.info
     context.window.cursor_set('WAIT')
     try:
-        r = run(s) if run else s.remesh(st.remesh_res, **how(st))
+        r = s.remesh(st.remesh_res, **how(st))
     except (EngineError, MemoryError) as x:
         op.report({'WARNING'}, str(x) or 'Not enough memory')
         return {'CANCELLED'}
@@ -55,8 +55,6 @@ def remesh(op, context, run=None, after=None):
     if lost:
         text = ' and '.join(lost)
         op.report({'INFO'}, f'{text[0].upper()}{text[1:]} became part of the new mesh. Undo brings them back')
-    if after:
-        after()
     done(s, op.bl_label)
     return {'FINISHED'}
 
@@ -72,57 +70,6 @@ class NS_OT_remesh(NeedsSession, bpy.types.Operator):
     def execute(self, context):
         context.scene.native_sculpt.remesh_drag = True
         return remesh(self, context)
-
-
-BOOLEAN_ITEMS = [('UNION', 'Union', 'Add the other object to the sculpt'),
-                 ('SUBTRACT', 'Subtract', 'Cut the other object out of the sculpt'),
-                 ('INTERSECT', 'Intersect', 'Keep only what is inside both')]
-
-
-def selected_cutters():
-    return [o for o in session.current.others() if o.type == 'MESH']
-
-
-def cutters(context):
-    """Objects for a boolean: the selected ones, or else the one picked in the panel."""
-    c = context.scene.native_sculpt.cutter
-    return selected_cutters() or ([c] if c else [])
-
-
-class NS_OT_boolean(NeedsSession, bpy.types.Operator):
-    bl_idname = 'native_sculpt.boolean'
-    bl_label = 'DynaMesh Boolean'
-    op: EnumProperty(items=BOOLEAN_ITEMS)
-    selected: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})  # without a selected object the key is for the mask
-
-    @classmethod
-    def description(cls, context, p):
-        return (next(x[2] for x in BOOLEAN_ITEMS if x[0] == p.op)
-                + ', and rebuild it from even faces as DynaMesh does. The other object itself is not changed')
-
-    @classmethod
-    def poll(cls, context):
-        return super().poll(context) and bool(cutters(context))
-
-    def invoke(self, context, event):
-        if self.selected and not selected_cutters():
-            return {'PASS_THROUGH'}
-        return self.execute(context)
-
-    def execute(self, context):
-        st, objects = context.scene.native_sculpt, cutters(context)
-        def hide():
-            for o in objects if st.cutter_hide else ():
-                o.hide_set(True)
-        return remesh(self, context, lambda s: s.boolean(objects, self.op, st.remesh_res, **how(st)), hide)
-
-
-class NS_OT_boolean_menu(NeedsSession, bpy.types.Operator):
-    bl_idname = 'native_sculpt.boolean_menu'
-    bl_label = 'Boolean Menu'
-
-    def execute(self, context):
-        return bpy.ops.wm.call_menu(name='NS_MT_boolean')
 
 
 class NS_OT_gesture(NeedsSession, bpy.types.Operator):
@@ -345,7 +292,8 @@ class NS_OT_hide(NeedsSession, bpy.types.Operator):
     op: EnumProperty(items=[
         ('SHOW', 'Show All', 'Show the whole sculpt'),
         ('INVERT', 'Invert', 'Exchange hidden and visible parts'),
-        ('DELETE', 'Delete Hidden', 'Delete the hidden parts. Needs a sculpt without subdivision levels')])
+        ('DELETE', 'Delete Hidden', 'Delete the hidden parts. Needs a sculpt without subdivision levels'),
+        ('DELETE_VISIBLE', 'Delete Visible', 'Delete what is visible and show the rest. Needs a sculpt without subdivision levels')])
 
     @classmethod
     def description(cls, context, p):
@@ -353,9 +301,9 @@ class NS_OT_hide(NeedsSession, bpy.types.Operator):
 
     def execute(self, context):
         s = session.current
-        if self.op == 'DELETE':
+        if self.op in {'DELETE', 'DELETE_VISIBLE'}:
             try:
-                if not s.delete_hidden():
+                if not (s.delete_hidden() if self.op == 'DELETE' else s.delete_visible()):
                     return {'CANCELLED'}
             except (EngineError, MemoryError) as x:
                 self.report({'WARNING'}, str(x) or 'Not enough memory')
@@ -435,7 +383,7 @@ class NS_OT_cut_tool(NeedsSession, bpy.types.Operator):
         return {'FINISHED'}
 
 
-CLASSES = (NS_OT_gesture, NS_OT_remesh, NS_OT_boolean, NS_OT_boolean_menu, NS_OT_hide, NS_OT_hide_part, NS_OT_single_level, NS_OT_cut_tool)
+CLASSES = (NS_OT_gesture, NS_OT_remesh, NS_OT_hide, NS_OT_hide_part, NS_OT_single_level, NS_OT_cut_tool)
 
 
 def register():

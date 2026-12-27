@@ -754,6 +754,7 @@ def test_layer_panel():
     W = bpy.context.window_manager; W.native_sculpt_layer_index = 0; op('layer', op='UP'); assert [l.name for l in L] == ['Layer 2', 'Pores']; close(pos(), two)
     W.native_sculpt_layer_index = 1; op('layer', op='MERGE'); assert len(L) == 1; close(pos(), two)
     op('layer', op='DELETE'); assert len(L) == 0; close(pos(), base, 4e-6); op('undo'); assert len(L) == 1; close(pos(), two, 4e-6)
+    v['space_data'].show_region_ui = False  # it covers a part of the view that other tests draw in
     n = cur().eng.info['recording']; op('layer', op='RECORD'); assert cur().eng.info['recording'] != n
     cur().eng.set_level(1); op('delete_higher'); op('undo'); redraw(); assert cur().eng.info['level'] == 1; cur().eng.set_level(3); close(pos(), two, 4e-6)
 
@@ -1033,6 +1034,20 @@ def test_carve():
     for q in path[1:]: ui.move(*q, alt=True); yield
     assert cur().stroking and cur().eng.info['faces'] == n and len(cur().eng.swath()); a = pixels('carve_cut'); ui.ev('LEFTMOUSE', 'RELEASE', alt=True); yield; yield; assert cur().eng.info['faces'] != n; b = pixels('carve_cut_done'); d = np.abs(a - b).max(-1); assert (d > .1).mean() < 3e-3, "only the rim"
     op('undo'); assert st().carve_mode == 'CUT' and cur().eng.info['faces'] == n; op('redo'); S().end(); valid(mesh(o)); assert closed(mesh(o)) and euler(mesh(o)) == 0
+    # It cuts from beside the sculpt too, where only the edge of the brush gets to it. Dig and strokes that raise do not start there.
+    fresh(24, 0, slab); front_view(); st().carve = True; st().carve_mode = 'CUT'; st().size = 80; st().remesh_res = 150; op('remesh'); redraw(2); e = cur().eng; sculpt_view(e, cur().obj); x, y = center(); right = x
+    while e.raycast(right, y) is not None: right += 2
+    beside = [(right + 40, y - 40 + 10 * i) for i in range(9)]; assert all(e.raycast(*q) is None for q in beside); n = e.info['undo']; old = pos().copy()
+    st().carve_mode = 'DIG'; yield from ui.drag(beside, alt=True); front_view(); yield; assert e.info['undo'] == n
+    st().carve_mode = 'CUT'; yield from ui.drag(beside); front_view(); yield; assert e.info['undo'] == n, 'without Alt it raises'
+    yield from ui.drag(beside, alt=True); yield; assert e.info['undo'] == n + 1 and pos()[:, 0].max() < old[:, 0].max() - .01; op('undo'); assert np.abs(pos() - old).max() < 1e-6
+    B = mod('brush'); o = B.owner(bpy.context, B.active(bpy.context), 'use_unified_size'); was = o.use_locked_size, o.unprojected_size  # a size in scene units, before anything was hit
+    try:
+        cur().last_hit = None; one = e.radius_at(np.zeros(3, np.float32), 1.0); o.use_locked_size = 'SCENE'; o.unprojected_size = 160 * one
+        yield from ui.drag(beside, alt=True); yield; assert e.info['undo'] == n + 1; op('undo')
+    finally: o.use_locked_size, o.unprojected_size = was
+    yield from ui.drag([(right + 200, y), (right + 210, y)], alt=True); yield; assert e.info['undo'] == n, 'nothing under it'
+    yield from ui.drag([(right + 200, y), (x, y)], alt=True); yield; assert e.info['undo'] == n + 1, 'into the sculpt'
     fresh(24, 0, slab); st().carve = False; st().carve_mode = 'DIG'; yield
 
 
@@ -1120,23 +1135,228 @@ def test_remesh_carries_data():
         w = np.array([sum(g.weight for g in v.groups) for v in me.vertices]); assert w[x > .2].min() > .99 and w[x < -.2].max() < .01
 
 
+def pick(*objs):
+    """Select these, the last one active."""
+    for x in bpy.context.view_layer.objects: x.select_set(False)
+    for x in objs: (x.it if isinstance(x, Ref) else x).select_set(True)
+    activate(objs[-1])
+
+
+def settled(n=4):
+    """Let the timer of the add-on run a few times."""
+    for _ in range(n): follow_up(); S().tick()
+
+
+def look():
+    front_view(8); v = view3d()['region_data']; v.view_location = (1, 2, 3); v.update(); redraw()
+
+
+def boolean_scene():
+    c = cube_sphere(8, 'Cutter'); c.data.materials.append(bpy.data.materials.new('c')); m = c.modifiers.new('a', 'ARRAY'); m.count = 2; m.use_relative_offset = False; m.use_constant_offset = True; m.constant_offset_displace = (0, 0, 2)
+    c.location = (3, 2, 2); c.scale = (.4, .4, .4); c.rotation_euler = (0, 0, 1); o = cube_sphere(12); o.data.materials.append(bpy.data.materials.new('a')); o.location = (1, 2, 3); o.scale = (2, 2, 2); return o
+
+
 def test_boolean():
+    o = fresh(levels=2, obj=boolean_scene); c = Ref(bpy.data.objects['Cutter']); look(); stroke('CLAY'); before = pos(); assert not bpy.ops.native_sculpt.boolean.poll(), 'only in Object Mode'
+    S().leave(); assert cur() is None and mod('boolean').is_sculpt(o.it) and not mod('boolean').is_sculpt(c.it); world = lambda: coords(o) * 2 + np.array([1, 2, 3])
+    pick(o); assert not bpy.ops.native_sculpt.boolean.poll(); pick(o, c); assert not bpy.ops.native_sculpt.boolean.poll(), 'left to Hard Ops'; o.native_sculpt_boolean_keys = False; pick(c, o); assert not bpy.ops.native_sculpt.boolean.poll(); o.native_sculpt_boolean_keys = True; bpy.ops.ed.undo_push(message='select')
+    assert op('boolean', op='UNION') == {'FINISHED'}; s = cur(); assert s and not s.sculpting and s.attached() and o.mode == 'OBJECT' and len(o.data.vertices) == 11; close(pos(), before)
+    assert c.display_type == 'WIRE' and c.hide_render and bpy.context.active_object == c.it and not o.select_get(); look(); shot('boolean_pending')
+    assert op('boolean', op='SUBTRACT') == {'FINISHED'} and [b.op for b in o.native_sculpt_booleans] == ['SUBTRACT'], 'a cutter alone gets the other operation'; settled(); assert cur() is s
+    # Moving the cutter is all Blender's. Both copies of its modifier count.
+    c.location = (3, 2, 2.1); bpy.ops.ed.undo_push(message='move'); o.native_sculpt_boolean_res = 90; bpy.ops.ed.undo_push(message='res'); assert op('boolean_apply') == {'FINISHED'} and cur() is None and not len(o.native_sculpt_booleans) and c.hide_get() and c.display_type == 'TEXTURED' and not c.hide_render
+    p = world(); assert o.data.native_sculpt.real is None; valid(o.data); assert closed(o.data)
+    for z in (2.1, 2.9): assert np.linalg.norm(p - [3, 2, z], axis=1).min() > .37
+    op('undo'); assert cur() and not cur().sculpting and len(o.native_sculpt_booleans) == 1 and cur().eng.info['levels'] == 3 and not c.hide_get(); close(pos(), before); settled(); assert cur()
+    op('redo'); assert cur() is None; close(world(), p, 0); op('undo'); settled(); op('undo'); op('undo'); assert abs(c.location.z - 2) < 1e-6; op('undo'); assert o.native_sculpt_booleans[0].op == 'UNION'; op('undo'); settled(); assert cur() is None and not len(o.native_sculpt_booleans) and c.display_type == 'TEXTURED' and o.data.native_sculpt.real is None
+    op('redo'); settled(); assert cur() and o.native_sculpt_booleans[0].op == 'UNION' and op('boolean_remove', index=0) == {'FINISHED'} and cur() is None and c.display_type == 'TEXTURED' and not c.hide_get()
+
+
+def test_boolean_apply_again():
+    """After the first one, booleans change only what is around the cut, also after the session ended. Undo works when old steps were given up for memory."""
     def scene():
-        c = cube_sphere(8, 'Cutter'); c.data.materials.append(bpy.data.materials.new('c')); m = c.modifiers.new('a', 'ARRAY'); m.count = 2; m.use_relative_offset = False; m.use_constant_offset = True; m.constant_offset_displace = (0, 0, 2)
-        c.location = (1, 2, 2); c.scale = (.4, .4, .4); c.rotation_euler = (0, 0, 1); o = cube_sphere(12); mesh(o).materials.append(bpy.data.materials.new('a')); o.location = (1, 2, 3); o.scale = (2, 2, 2); return o
-    o = fresh(levels=2, obj=scene); c = Ref(bpy.data.objects['Cutter']); e = cur().eng; before = pos(); B = lambda k: op('boolean', op=k); world = lambda: pos() * 2 + np.array([1, 2, 3]); st().remesh_res = 90
-    st().cutter = None; assert not bpy.ops.native_sculpt.boolean.poll(); st().cutter = c.it; bpy.ops.ed.undo_push(message='cutter'); assert bpy.ops.native_sculpt.boolean.poll()
-    assert 'Cut' in mod('gesture').NS_OT_boolean.description(bpy.context, type('P', (), {'op': 'SUBTRACT'}))
-    view3d()['space_data'].show_region_ui = True; redraw()
-    next(r for r in view3d()['area'].regions if r.type == 'UI').active_panel_category = 'Tool'; redraw()  # draws the panel
-    # The balls of the array lie at z 2 and 2.8: inside the sculpt (radius 2 around z 3), then moved to its side.
-    c.location = (3, 2, 2); bpy.ops.ed.undo_push(message='move'); assert B('SUBTRACT') == {'FINISHED'} and c.hide_get() and e.info['levels'] == 1; p = world()
-    for z in (2, 2.8): assert np.linalg.norm(p - [3, 2, z], axis=1).min() > .37, 'both copies of the modifier cut'
-    assert (np.abs(np.linalg.norm(p - [3, 2, 2.8], axis=1) - .4) < .02).sum() > 20; front_view(9); shot('boolean'); view3d()['space_data'].show_region_ui = False; cur().flush(); valid(mesh(o)); assert closed(mesh(o)); close(coords(o), pos(), 0)
-    n = len(bpy.data.meshes); op('undo'); assert e.info['levels'] == 3; close(pos(), before); assert B('SUBTRACT') == {'FINISHED'}, 'hidden objects work too'; assert c.hide_get(); close(world(), p, 0); op('undo'); assert len(bpy.data.meshes) <= n, [m.name for m in bpy.data.meshes]
-    st().cutter_hide = False; c.hide_set(False); assert B('UNION') == {'FINISHED'} and not c.hide_get() and world()[:, 0].max() > 3.3; op('undo'); assert B('INTERSECT') == {'FINISHED'} and np.minimum(*[np.linalg.norm(world() - [3, 2, z], axis=1) for z in (2, 2.8)]).max() < .42; op('undo')
-    k = e.info['undo']; c.location = (30, 0, 0); assert B('SUBTRACT') == {'CANCELLED'}; st().cutter = o.it; assert B('UNION') == {'CANCELLED'}; st().cutter = c.it; bpy.ops.ed.undo_push(message='cutter'); bpy.context.scene.collection.objects.unlink(c.it); assert B('UNION') == {'CANCELLED'} and e.info['undo'] == k; st().cutter = None; st().cutter_hide = True
-    S().end(); assert o.data.native_sculpt.real is None
+        for i, at in enumerate(((1, 0, 0), (0, 1, 0), (0, 0, 1), (-.95, 0, .3))):
+            c = cube_sphere(6, f'Cutter{i}'); c.location = at; c.scale = (.3 * (1 - 2 * (i == 1)), .3, .3)
+        return cube_sphere(24)
+    o = fresh(levels=2, obj=scene); S().leave(); S().forget(); C = [Ref(bpy.data.objects[f'Cutter{i}']) for i in range(4)]; bpy.ops.ed.undo_push(message='start'); start = coords(o).copy(); E = mod('engine').Engine; ways, real = [], E.boolean; states = []
+    def spy(e, *a, **k): r = real(e, *a, **k); ways.append((e.info['undo_memory'], e.info['memory'])); return r
+    def cut(*cs, kind='SUBTRACT'): pick(*cs, o); assert op('boolean', op=kind) == {'FINISHED'}; s = cur(); assert op('boolean_apply') == {'FINISHED'} and cur() is None; valid(o.data); assert closed(o.data); states.append(coords(o).copy()); return s
+    E.boolean = spy
+    try:
+        s = cut(C[0]); assert S().asleep == [s] and s.res; k = ways[-1][0]; assert cut(C[1]) is s and ways[-1][0] - k < .3 * ways[-1][1], 'in place'
+        old = {x.tobytes() for x in states[0]}; new = np.array([x.tobytes() not in old for x in states[1]]); assert 0 < new.sum() < .2 * len(new) and np.linalg.norm(states[1][new] - [0, 1, 0], axis=1).max() < .4
+        assert cut(C[2], C[3]) is s, 'two at once'; p = states[2]; assert all(np.linalg.norm(p - at, axis=1).min() > .28 for at in ((1, 0, 0), (0, 1, 0), (0, 0, 1), (-.95, 0, .3)))
+    finally: E.boolean = real
+    for want in (states[1], states[0], start): op('undo'); settled(); assert cur() is s; op('undo'); settled(); assert cur() is None and len(o.data.vertices) == len(want); close(coords(o), want, 0)
+    for want in states: op('redo'); settled(); op('redo'); settled(); assert cur() is None; close(coords(o), want, 0)
+    # Too little memory: first the undo steps of the engine go, then the engine. Blender's own steps still have the mesh.
+    keep, free = S().KEEP, S().free_memory; assert s in S().asleep and s.eng.info['undo']
+    try:
+        S().free_memory = lambda: 0; S().KEEP = s.eng.info['memory'] + 1; S().trim(1); assert s.eng.info['undo'], 'the last one is spared on request'
+        S().trim(); assert S().asleep == [s] and not s.eng.info['undo'] and s.forgot; C[0].hide_set(False); bpy.ops.ed.undo_push(message='show'); assert cut(C[0], kind='UNION') is s, 'still has the lattice'
+        for want in (states[2], states[1]): op('undo'); settled(); op('undo'); settled(); assert len(mesh(o).vertices) == len(want); close(coords(type('M', (), {'data': mesh(o)})), want, 0)
+        op('redo'); settled(); op('redo'); settled(); close(coords(type('M', (), {'data': mesh(o)})), states[2], 0)
+        S().KEEP = 0; S().trim(); assert not S().asleep
+    finally: S().KEEP, S().free_memory = keep, free
+
+
+def test_boolean_exact():
+    """The surface of the cutter goes into the sculpt point by point, the rest of the sculpt stays, and the seam is sharp."""
+    def scene():
+        c = cube_sphere(40, 'Face'); c.scale = (.5, .5, .5); c.location = (.1, .2, 1); n = len(c.data.vertices) * 3; p = np.empty(n, np.float32); c.data.vertices.foreach_get('co', p); p = p.reshape(-1, 3); c.data.vertices.foreach_set('co', (p * (1 + .05 * np.sin(p[:, :1] * 20) * np.cos(p[:, 1:2] * 17))).ravel())
+        bpy.ops.mesh.primitive_cube_add(size=1, location=(-1, -1, 0)); k = bpy.context.active_object; k.name = 'Flush'  # reaches from z -.5 to .5
+        bpy.ops.mesh.primitive_cube_add(size=2); o = bpy.context.active_object; o.name = 'Block'; o.data.attributes.new('keep', 'FLOAT', 'POINT').data[0].value = 7; return o
+    vol = lambda m: (lambda bm: (bm.from_mesh(m), bm.calc_volume(signed=True), bm.free())[1])(bmesh.new())
+    o = fresh(levels=0, obj=scene); S().leave(); face, flush = Ref(bpy.data.objects['Face']), Ref(bpy.data.objects['Flush']); o.native_sculpt_boolean_method = 'EXACT'; bpy.ops.ed.undo_push(message='start'); uv0 = {tuple(np.round(o.data.vertices[l.vertex_index].co, 4)): None for l in o.data.loops}; before = coords(o).copy()
+    pts = coords(face) * .5 + np.array([.1, .2, 1]); inside = pts[pts[:, 2] < .999]
+    pick(face, o); assert op('boolean', op='SUBTRACT') == {'FINISHED'}; look(); settled(); assert cur().renderer.preview; assert op('boolean_apply') == {'FINISHED'} and cur() is None; valid(o.data); assert closed(o.data); p = coords(o)
+    near = lambda q, p: np.array([np.abs(p - x).max(1).min() for x in q]); assert near(inside[::7], p).max() < 1e-6, 'all points of the face are there'; assert near(before, p).max() == 0, 'and the corners of the block'
+    seam = np.empty(len(o.data.edges), bool); o.data.attributes['sharp_edge'].data.foreach_get('value', seam); e = np.empty(len(seam) * 2, np.int32); o.data.edges.foreach_get('vertices', e); q = p[e.reshape(-1, 2)[seam]].reshape(-1, 3); rim = np.abs(q[:, 2] - 1) < 1e-6; assert rim.sum() > 100
+    assert o.data.uv_layers and o.data.attributes['keep'].data[0].value is not None; uv = np.empty(len(o.data.loops) * 2, np.float32); o.data.uv_layers.active.uv.foreach_get('vector', uv); uv = uv.reshape(-1, 2)
+    top = [t for t in o.data.polygons if all(abs(o.data.vertices[v].co.z - 1) < 1e-6 for v in t.vertices)]; a = lambda t, x: abs(np.cross(x[t.loop_indices[1]] - x[t.loop_indices[0]], x[t.loop_indices[2]] - x[t.loop_indices[0]])) / 2; got = sum(a(t, np.c_[uv, uv[:, :1] * 0]) for t in top); assert abs(got[2] - .0625 * sum(t.area for t in top) / 4) < 1e-4, 'UVs are carried over to split faces'
+    states = [vol(o.data)]; assert states[0] < 8
+    # Again, and flush with nothing in between: a cube that shares no face, then exactly on the sides of the block.
+    pick(flush, o); op('boolean', op='SUBTRACT'); op('boolean_apply'); assert abs(states[0] - vol(o.data) - .25) < 1e-5; assert closed(o.data); states.append(vol(o.data))
+    for want in (states[0], 8): op('undo'); settled(); op('undo'); settled(); assert cur() is None and abs(vol(o.data) - want) < 1e-5
+    for want in states: op('redo'); settled(); op('redo'); settled(); assert abs(vol(o.data) - want) < 1e-5
+    # Slash and inset, and both cutters at once.
+    for k in (face, flush): k.hide_set(False)
+    for _ in range(4): op('undo'); settled()
+    assert abs(vol(o.data) - 8) < 1e-5; names = set(bpy.data.objects.keys()); pick(flush, o); op('boolean', op='SLICE'); op('boolean_apply'); new = bpy.data.objects[(set(bpy.data.objects.keys()) - names).pop()]; assert abs(vol(o.data) - 7.75) < 1e-5 and abs(vol(new.data) - .25) < 1e-5 and closed(new.data)
+    op('undo'); settled(); op('undo'); settled(); pick(flush, o); op('boolean', op='INSET'); o.native_sculpt_booleans[0].depth = .1; assert op('boolean_apply') == {'FINISHED'}; assert abs(8 - vol(o.data) - (.25 - .16)) < 1e-4, vol(o.data)
+    op('undo'); settled(); op('undo'); settled(); face.hide_set(False); flush.hide_set(False); pick(face, flush, o); op('boolean', op='SUBTRACT'); op('boolean_apply'); assert abs(vol(o.data) - states[1]) < 1e-5
+    # With levels they become one, sculpting goes on, and what cannot be done changes nothing.
+    S().start(o.it); front_view(6); stroke('INFLATE', size=600); cur().eng.check(); S().leave(); n = len(o.data.polygons); assert closed(o.data), 'after sculpting'
+    face.hide_set(False); face.location = (9, 9, 9); pick(face, o); op('boolean', op='SUBTRACT')
+    assert op('boolean_apply') == {'CANCELLED'}, 'too far away'
+    op('boolean_remove', index=0); assert len(o.data.polygons) == n, (len(o.data.polygons), n)
+    o = fresh(levels=2, obj=lambda: (setattr(cube_sphere(12, 'Cutter'), 'location', (1, 0, 0)), cube_sphere(12))[1]); S().leave(); o.native_sculpt_boolean_method = 'EXACT'; n = len(o.data.vertices); pick(bpy.data.objects['Cutter'], o); op('boolean', op='UNION'); assert op('boolean_apply') == {'FINISHED'} and closed(o.data) and len(o.data.vertices) > n * .7; op('undo'); settled(); assert cur().eng.info['levels'] == 3
+
+
+def test_boolean_operations():
+    ball = 4 / 3 * np.pi
+    def scene():
+        for i, x in enumerate((1, -1)): c = cube_sphere(16, f'Cutter{i}'); c.location.x = x; c.scale = (.4 * (1 - 2 * i), .4, .4)  # the second one is mirrored
+        return cube_sphere(24)
+    def volume(o):
+        bm = bmesh.new(); bm.from_mesh(o.data); v = bm.calc_volume(signed=True); bm.free(); return v
+    o = fresh(levels=0, obj=scene); S().leave(); A, B = (Ref(bpy.data.objects[f'Cutter{i}']) for i in (0, 1)); whole = volume(o); o.native_sculpt_boolean_res = 100; bpy.ops.ed.undo_push(message='start'); part = {}
+    for k in ('SUBTRACT', 'UNION', 'INTERSECT', 'SLICE', 'INSET'):
+        n = set(bpy.data.objects.keys()); pick(A, o); assert op('boolean', op=k) == {'FINISHED'}; o.native_sculpt_booleans[0].depth = .1; bpy.ops.ed.undo_push(message='depth'); assert op('boolean_apply') == {'FINISHED'}, k; v = volume(o); valid(o.data); assert closed(o.data), k; part[k] = v
+        new = set(bpy.data.objects.keys()) - n; assert len(new) == (k == 'SLICE')
+        if new: x = bpy.data.objects[new.pop()]; assert closed(x.data) and abs(volume(x) + v - whole) < .03 and mod('boolean').is_sculpt(x)
+        for _ in range(3): op('undo'); settled()
+        assert cur() is None and abs(volume(o) - whole) < 1e-5 and set(bpy.data.objects.keys()) == n and not len(o.native_sculpt_booleans), k
+    assert part['INTERSECT'] < part['SUBTRACT'] < part['INSET'] < whole < part['UNION'] and abs(part['SUBTRACT'] + part['INTERSECT'] - whole) < .03; assert whole - part['INSET'] < .1 * np.pi * .4 ** 2 * 1.3, 'an even depth'
+    # Several at once, one left out.
+    pick(A, B, o); op('boolean', op='SUBTRACT'); assert len(o.native_sculpt_booleans) == 2; [b for b in o.native_sculpt_booleans if b.object == B.it][0].show = False
+    assert op('boolean_apply') == {'FINISHED'} and [b.object for b in o.native_sculpt_booleans] == [B.it] and cur() and cur().attached() and A.hide_get() and not B.hide_get(); assert abs(volume(type('M', (), {'data': mesh(o)})) - part['SUBTRACT']) < .01
+    activate(o); assert op('boolean_apply') == {'CANCELLED'}, 'all are off'; assert op('boolean_apply', index=0) == {'FINISHED'} and cur() is None; assert abs(volume(o) - (2 * part['SUBTRACT'] - whole)) < .03
+    # What cannot be done leaves everything as it was.
+    A.hide_set(False); A.location.x = 30; pick(A, o); op('boolean', op='INTERSECT'); q = pos(); assert op('boolean_apply') == {'CANCELLED'} and len(o.native_sculpt_booleans) == 1; close(pos(), q, 0); op('boolean_remove', index=0)
+    # As dense as the sculpt, when no resolution is set.
+    o.native_sculpt_boolean_res = 0; A.location = (0, 0, 1); n = len(o.data.polygons); pick(A, o); op('boolean', op='SUBTRACT'); op('boolean_apply'); assert .8 < len(o.data.polygons) / n < 1.25, (len(o.data.polygons), n)
+
+
+def test_boolean_preview():
+    """What the view shows before applying is what it shows afterwards, and follows every change."""
+    def scene():
+        c = cube_sphere(12, 'Cutter'); c.location = (.5, -.75, .35); c.scale = (-.45, .45, .45); q = Quaternion((.9, .2, .3, .1)).normalized()
+        bpy.ops.mesh.primitive_cube_add(size=.7, location=(-.45, -.8, -.2)); d = bpy.context.object; d.name = 'Box'; d.rotation_mode = 'QUATERNION'; d.rotation_quaternion = q
+        o = cube_sphere(24); o.scale = (1.2, 1.2, 1.2); return o
+    space = view3d()['space_data']; area = view3d()['area']; W = view3d()['region']
+    def look(name): bpy.context.view_layer.update(); settled(); redraw(3); a = pixels(name); k = a.shape[1] / view3d()['window'].width; m = int(60 * k); return a[int(W.y * k) + m:int((W.y + W.height) * k) - m, int(W.x * k) + m:int((W.x + W.width) * k) - m]
+    differ = lambda a, b: (np.abs(a - b).max(-1) > .12).mean()
+    space.overlay.show_overlays = False
+    try:
+        o = fresh(levels=2, obj=scene); S().leave(); A, B = (Ref(bpy.data.objects[n]) for n in ('Cutter', 'Box')); front_view(3.6, (.62, .6, .3, .35)); [x.hide_set(True) for x in (A, B)]; whole = look('preview_whole'); [x.hide_set(False) for x in (A, B)]; o.native_sculpt_boolean_res = 300; bpy.ops.ed.undo_push(message='start')
+        for k in ('UNION', 'SUBTRACT', 'INTERSECT', 'INSET', 'SLICE'):
+            pick(A, B, o); op('boolean', op=k)
+            for b in o.native_sculpt_booleans: b.depth = .12
+            if k == 'INTERSECT': o.native_sculpt_booleans[0].show = False
+            bpy.ops.ed.undo_push(message='set'); a = look(f'preview_{k}'); assert differ(a, whole) > .002, (k, differ(a, whole)); n = len(o.data.vertices); assert n == 11, 'nothing is worked out in the mesh'
+            if k == 'SLICE': op('undo'); op('undo'); settled(); break  # shows the part to come off in another color
+            assert op('boolean_apply') == {'FINISHED'}
+            for x in (A, B): x.hide_set(True)
+            b = look(f'preview_{k}_applied'); assert differ(a, b) < .012, (k, differ(a, b)); op('undo'); settled(); assert differ(look('preview_again'), a) < .001, 'undo shows it again'; op('undo'); op('undo'); settled(); assert cur() is None
+        # One after the other: what is added first can be cut.
+        pick(A, o); op('boolean', op='UNION'); pick(B, o); op('boolean', op='SUBTRACT'); one = look('preview_order'); B.location = A.location; two = look('preview_moved'); assert differ(one, two) > .01; op('boolean_apply'); [x.hide_set(True) for x in (A, B)]; assert differ(look('preview_moved_applied'), two) < .012; op('undo'); settled()
+        # Another shape of a cutter: from a modifier, and in Edit Mode. Moving one works nothing out.
+        B.location = A.location; P = cur().preview; a = look('preview_a'); f = P.known[B.session_uid]; B.location.x += .1; bpy.context.view_layer.update(); settled(); assert P.known[B.session_uid] is f and not P.due(); B.location.x -= .1
+        m = B.it.modifiers.new('b', 'DISPLACE'); m.strength = -.25; bpy.context.view_layer.update(); assert P.due(); b = look('preview_modifier'); assert P.known[B.session_uid] is not f and differ(a, b) > .003
+        o.native_sculpt_booleans[1].show = False; c = look('preview_off'); assert differ(a, c) > .01; o.native_sculpt_booleans[1].show = True
+        # In Sculpt Mode the preview stays, and follows the sculpt after a pause.
+        activate(o); bpy.ops.object.mode_set(mode='SCULPT'); bpy.ops.ed.undo_push(message='Mode'); settled(); st().brush = 'DRAW'; seen = P.seen; assert differ(look('preview_sculpt'), whole) > .01; stroke('CLAY'); assert P.stale() and not P.due(); cur().last_edit -= 1; cur().moved -= 1; settled(); assert P.seen != seen and not P.stale(); S().leave()
+        # Many cutters, and one without any volume, which is left out.
+        for k in range(10): x = cube_sphere(3, f'C{k}'); x.scale = (.1, .1, .1); x.location = (np.cos(k) * .7, -.95, np.sin(k) * .7)
+        flat = bpy.data.meshes.new('Flat'); flat.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)]); flat = link(flat, 'Flat'); front_view(3.6); pick(o); settled(); assert cur(); one = look('preview_few'); pick(*[bpy.data.objects[f'C{k}'] for k in range(10)], flat, o); assert op('boolean', op='SUBTRACT') == {'FINISHED'}; two = look('preview_many'); assert differ(one, two) > .005 and cur().preview.shown and {c.n for _, c in cur().preview.shown} == {64}
+    finally: space.overlay.show_overlays = True
+    while len(o.native_sculpt_booleans): activate(o); op('boolean_remove', index=0)
+
+
+def test_boolean_cage():
+    """A dense cutter shows a coarse cage, light ones their wires, and the cut keeps all detail. The cage can be clicked."""
+    def scene(): c = cube_sphere(40, 'Cutter'); c.location = (1, 0, 0); c.scale = (.5, .5, .5); d = cube_sphere(4, 'Light'); d.location = (-1, 0, 0); d.scale = (.3, .3, .3); return cube_sphere(24)
+    o = fresh(levels=1, obj=scene); S().leave(); C, L = (Ref(bpy.data.objects[n]) for n in ('Cutter', 'Light')); front_view(5); pick(C, L, o); op('boolean', op='SUBTRACT'); settled(); redraw(3); P = cur().preview; k = P.known[C.session_uid]
+    assert C.display_type == 'BOUNDS' and L.display_type == 'WIRE' and k.dense and 100 < len(k.lines) / 2 < 1500 and P.known[L.session_uid].lines is None; assert len(k.field) == 128 and k.batch is not None
+    box = mod('preview').cage; g = np.stack(np.mgrid[:64, :64, :64], -1) - 31.4; b, no = box((np.abs(g).max(-1) - 25.3).astype(np.float32)); assert ((b - 31.4) * no).sum(1).min() > 0; assert np.abs(np.abs(b - 31.4).max(1) - 25.3).max() < .3 and np.linalg.norm(np.abs(b - 31.4) - 25.3, axis=1).min() < .5, 'sharp corners'; assert ((b > 31.4 + 25).any(0) & (b < 31.4 - 25).any(0)).all(), 'all six sides'; assert box(np.full((64,) * 3, 1, np.float32)) is None
+    r = np.linalg.norm(k.lines, axis=1); assert np.abs(r - 1).max() < .06, 'it lies on the cutter'; V = view3d(); shot('cage')
+    ui = UI(); w, h = V['region'].width, V['region'].height; at = lambda p: (lambda q: ((q.x / q.w + 1) / 2 * w, (q.y / q.w + 1) / 2 * h))(V['region_data'].perspective_matrix @ Vector((*p, 1)))
+    def click(p): ui.move(*p); yield; ui.key('LEFTMOUSE'); yield; yield; yield
+    yield from click(center()); assert bpy.context.active_object == o.it and o.select_get() and not C.select_get()
+    ends = k.lines.reshape(-1, 2, 3).mean(1) * .5 + [1, 0, 0]; p = at(ends[np.argmax(ends[:, 0] - np.abs(ends[:, 2]))]); yield from click(p); assert bpy.context.active_object == C.it and C.select_get() and not o.select_get(); redraw(2); shot('cage_selected')
+    assert k.way == 1; me = C.it.data; me.flip_normals(); bpy.context.view_layer.update(); settled(); assert P.known[C.session_uid].way == -1; me.flip_normals(); bpy.context.view_layer.update(); settled(); assert P.known[C.session_uid].way == 1
+    op('boolean', op='UNION'); assert not P.cages(); op('boolean', op='SUBTRACT'); assert len(P.cages()) == 1
+    # It follows what a modifier makes of the cutter.
+    m = L.it.modifiers.new('s', 'SUBSURF'); m.levels = 4; bpy.context.view_layer.update(); settled(); redraw(); assert L.display_type == 'BOUNDS' and len(P.cages()) == 2; L.it.modifiers.remove(m); bpy.context.view_layer.update(); settled(); assert L.display_type == 'WIRE'
+    n = len(mesh(o).polygons); activate(o); assert op('boolean_apply') == {'FINISHED'} and C.display_type == L.display_type == 'TEXTURED'; valid(o.data); assert closed(o.data) and len(o.data.polygons) > n / 2
+
+
+def test_boolean_modifiers_taken_over():
+    o = fresh(levels=1, obj=boolean_scene); S().leave(); c = bpy.data.objects['Cutter']; m = o.modifiers.new('b', 'BOOLEAN'); m.object = c; m.operation = 'DIFFERENCE'; m.show_viewport = False; pick(o); assert op('boolean_import') == {'FINISHED'}
+    assert not len(o.modifiers) and [(b.op, b.object, b.show) for b in o.native_sculpt_booleans] == [('SUBTRACT', c, False)] and cur(); op('boolean_remove', index=0)
+
+
+def test_boolean_object_tools():
+    """What Blender's tools do to the stand-in in Object Mode has to reach the sculpt, or be taken back."""
+    def begin():
+        o = fresh(levels=2, obj=boolean_scene); look(); stroke('CLAY'); S().leave(); pick(bpy.data.objects['Cutter'], o); assert op('boolean', op='SUBTRACT') == {'FINISHED'}; pick(o); bpy.ops.ed.undo_push(message='select'); settled(); return o
+    at = lambda o: np.c_[coords(o), np.ones(len(coords(o)))] @ np.array(o.matrix_world).T[:, :3]
+    o = begin(); p = at(o); bpy.ops.object.transform_apply(location=False, rotation=False, scale=True); bpy.ops.ed.undo_push(message='Apply Scale'); settled(); assert tuple(o.scale) == (1, 1, 1) and cur() and cur().attached(); close(at(o), p, 1e-5); assert abs(cur().eng.bounds()[3] - 2) < .1; op('undo'); settled(); assert tuple(o.scale) == (2, 2, 2); close(at(o), p, 1e-5); op('redo'); settled(); assert tuple(o.scale) == (1, 1, 1) and cur(); close(at(o), p, 1e-5)
+    o = begin(); p = at(o); bpy.context.scene.cursor.location = (1, 2, 3.002); bpy.ops.object.origin_set(type='ORIGIN_CURSOR'); bpy.ops.ed.undo_push(message='Origin'); settled(); assert abs(o.location.z - 3.002) < 1e-6; close(at(o), p, 1e-5); bpy.context.scene.cursor.location = (0, 0, 0)
+    for linked in (False, True):
+        o = begin(); p = coords(o); bpy.ops.object.duplicate(linked=linked); bpy.ops.ed.undo_push(message='Duplicate'); settled(8); x = bpy.context.active_object; assert x != o.it; close(coords(x), p, 0); close(coords(o), p, 0); assert sum(y.type == 'MESH' and y.data.native_sculpt.real is not None for y in bpy.data.objects) <= 1 + linked
+    o = begin(); p = coords(o); bpy.ops.object.delete(); bpy.ops.ed.undo_push(message='Delete'); settled(); assert cur() is None; op('undo'); settled(); assert cur() and cur().attached(); close(coords(o), p, 0)
+    o = begin(); p = coords(o); pick(bpy.data.objects['Cutter'], o)
+    with bpy.context.temp_override(**view3d()): bpy.ops.object.join()
+    bpy.ops.ed.undo_push(message='Join'); settled(); assert 'Cutter' in bpy.data.objects and cur() and len(o.data.vertices) == 11; close(coords(o), p, 0)
+    # Into Sculpt Mode and back, with an edit. The booleans wait.
+    o = begin(); s = cur(); bpy.ops.object.mode_set(mode='SCULPT'); bpy.ops.ed.undo_push(message='Mode'); settled(); assert cur() is s and s.sculpting; stroke('CLAY', dy=40); p = pos(); bpy.ops.object.mode_set(mode='OBJECT'); bpy.ops.ed.undo_push(message='Mode'); settled(); assert cur() is s and not s.sculpting and s.attached(); a = np.empty((len(mesh(o).vertices), 3), np.float32); s.eng.get_positions(a); close(coords(o), a, 0)
+    op('undo'); settled(); assert cur().sculpting; close(pos(), p, 0); op('redo'); settled(); assert not cur().sculpting; close(pos(), p, 0)
+    # Another sculpt takes the session, and gives it back.
+    c = Ref(bpy.data.objects['Cutter']); pick(c); bpy.ops.object.mode_set(mode='SCULPT'); bpy.ops.ed.undo_push(message='Mode'); settled(); assert cur().obj == c.it and o.data.native_sculpt.real is None and len(o.native_sculpt_booleans) == 1; S().leave(); pick(o); bpy.ops.ed.undo_push(message='select'); settled(); assert cur().obj == o.it and not cur().sculpting
+    # Saved with the booleans still waiting.
+    p = pos(); bpy.ops.wm.save_as_mainfile(filepath=BLEND); assert cur().attached(); bpy.ops.wm.open_mainfile(filepath=BLEND); o = Ref(bpy.data.objects[o.key]); assert o.data.native_sculpt.real is None and len(o.native_sculpt_booleans) == 1; settled(); assert cur() and not cur().sculpting; close(pos(), p, 1e-5); op('boolean_apply'); assert cur() is None
+
+
+def test_boolean_keys():
+    def scene():
+        for i, x in enumerate((1, -1)): c = cube_sphere(6, f'Cutter{i}'); c.location.x = x; c.scale = (.3, .3, .3)
+        return cube_sphere(12)
+    o = fresh(levels=2, obj=scene); S().leave(); A, B = (Ref(bpy.data.objects[f'Cutter{i}']) for i in (0, 1)); km = bpy.context.window_manager.keyconfigs.addon.keymaps['Object Mode']; ui = UI(); ui.move(*center()); yield
+    # Another add-on on the same keys, as Hard Ops: it goes on working on everything else.
+    other = [km.keymap_items.new('object.select_all', 'MINUS', 'PRESS', ctrl=True)]; other[0].properties.action = 'DESELECT'; mod('ops').keys(); yield; yield
+    def key(k, **m): ui.key(k, ctrl=True, **m); yield; yield; yield
+    pick(A, B); yield from key('MINUS'); assert not B.select_get() and cur() is None, 'no sculpt: the other add-on'
+    pick(A, o); yield from key('MINUS'); assert [b.op for b in o.native_sculpt_booleans] == ['SUBTRACT'] and cur()
+    for k, m, want in (('EQUAL', {}, 'UNION'), ('EIGHT', {}, 'INTERSECT'), ('SLASH', {}, 'SLICE'), ('SLASH', {'shift': True}, 'INSET')): yield from key(k, **m); assert [b.op for b in o.native_sculpt_booleans] == [want], k
+    # A click on the sculpt, which Blender cannot see, selects it. Beside it nothing changes for Blender.
+    front_view(6); redraw(); ui.move(*center()); yield; ui.key('LEFTMOUSE'); yield; yield; yield; assert o.select_get() and bpy.context.active_object == o.it and not A.select_get(); shot('boolean_selected'); ui.move(30, 30); yield; ui.key('LEFTMOUSE'); yield; yield; yield; assert not o.select_get()
+    # The keys follow those of Hard Ops.
+    other.append(km.keymap_items.new('hops.bool_union_hotkey', 'F7', 'PRESS', ctrl=True)); bpy.context.window_manager.keyconfigs.update(); mod('ops').keys(); yield; pick(A); yield from key('F7'); assert o.native_sculpt_booleans[0].op == 'UNION'
+    [km.keymap_items.remove(k) for k in other]; mod('ops').keys(); activate(o)
+    w = view3d()['window']; a = next(a for a in w.screen.areas if a.type == 'PROPERTIES'); a.spaces.active.context = 'MODIFIER'; redraw(2); shot('boolean_panel'); activate(A); redraw(2); shot('boolean_panel_cutter'); activate(o); op('boolean_remove', index=0)
+    assert not hasattr(bpy.types, 'NS_MT_boolean') and not any(k.idname == 'native_sculpt.boolean' for k in bpy.context.window_manager.keyconfigs.addon.keymaps['Sculpt'].keymap_items)
 
 
 def test_objects_and_strokes_undone_in_order():
@@ -1147,36 +1367,7 @@ def test_objects_and_strokes_undone_in_order():
     yield from z(); assert (pos() == a).all() and C().location.x == 5; yield from z(); assert (pos() == a).all() and C().location.x == 3; yield from z(); assert (pos() == p).all()
     for _ in range(3): yield from z(shift=True)
     assert (pos() == b).all() and C().location.x == 5
-    # A boolean and hiding its object are one step.
-    for hide in (False, True):
-        C().hide_set(False); st().cutter = C(); st().cutter_hide = hide; st().remesh_res = 40; C().location.x = 1; bpy.ops.ed.undo_push(message='place'); q = pos()
-        assert op('boolean', op='SUBTRACT') == {'FINISHED'} and C().hide_get() == hide
-        yield from z(); assert len(pos()) == len(q) and (pos() == q).all() and C().location.x == 1 and not C().hide_get()
-    st().cutter = None; S().end()
-
-
-def test_bool_tool_keys():
-    def scene():
-        for i, x in enumerate((1, -1)): c = cube_sphere(6, f'Cutter{i}'); c.location.x = x; c.scale = (.3 * (1 - 2 * i), .3, .3)  # the second one is mirrored
-        return cube_sphere(12)
-    # Keys of an add-on enabled after this one, as Bool Tool may be. Ours have to win during a session.
-    km = bpy.context.window_manager.keyconfigs.addon.keymaps['Sculpt']; other = [km.keymap_items.new('object.select_all', k, 'PRESS', ctrl=True, shift=True) for k in ('NUMPAD_MINUS', 'NUMPAD_ASTERIX')] + [km.keymap_items.new('object.select_all', 'NUMPAD_PLUS', 'PRESS', ctrl=True)]
-    fresh(levels=2, obj=scene); A, B = (Ref(bpy.data.objects[f'Cutter{i}']) for i in (0, 1)); e = cur().eng; ui = UI(); ui.move(*center()); yield; st().remesh_res = 60; st().cutter = None; p = pos()
-    def key(k, *objs, **m):
-        for c in objs: c.hide_set(False); bpy.context.view_layer.update(); c.select_set(True); assert c.select_get()
-        ui.key(k, ctrl=True, **m); yield; yield; yield
-    def near(c): return np.linalg.norm(pos() - [c.location.x, 0, 0], axis=1).min()
-    n = len(bpy.data.meshes); yield from key('NUMPAD_MINUS', A, B, shift=True); assert near(A) > .27 and near(B) > .27 and A.hide_get() and B.hide_get() and len(bpy.data.meshes) == n, (near(A), near(B))
-    q = pos(); r = np.linalg.norm(q, axis=1); assert r.min() < .8 and r.max() < 1.02, 'dents, no bumps'; yield from key('Z'); assert len(pos()) == len(p) and (pos() == p).all(), 'one undo step for both'
-    yield from key('NUMPAD_PLUS', A); assert pos()[:, 0].max() > 1.25 and pos()[:, 0].min() > -1.02, 'without Shift'; yield from key('Z'); assert len(pos()) == len(p)
-    yield from key('NUMPAD_ASTERIX', A, shift=True); assert np.linalg.norm(pos() - [1, 0, 0], axis=1).max() < .33; yield from key('Z')
-    k = e.info['undo']; yield from key('NUMPAD_ASTERIX', A, B, shift=True); assert e.info['undo'] == k and A.select_get(), 'one at a time'
-    # Nothing selected: Ctrl alone is for the mask, even with an object picked in the panel.
-    A.select_set(False); B.select_set(False); st().cutter = A.it; yield from ui.drag(line(), ctrl=True); m = e.mask_values().sum(); assert m > 0; ui.move(*center()); yield
-    yield from key('NUMPAD_PLUS'); assert e.info['levels'] == 3 and e.mask_values().sum() > m; m = e.mask_values().sum(); yield from key('NUMPAD_MINUS'); assert e.info['levels'] == 3 and e.mask_values().sum() < m
-    yield from key('NUMPAD_MINUS', shift=True); assert e.info['levels'] == 1 and near(A) > .27, 'the picked object'
-    A.hide_set(False); bpy.context.view_layer.update(); A.select_set(True); view3d()['space_data'].show_region_ui = True; redraw(); next(r for r in view3d()['area'].regions if r.type == 'UI').active_panel_category = 'Tool'; redraw(); shot('boolean_selected'); view3d()['space_data'].show_region_ui = False
-    yield from key('B', shift=True); redraw(); shot('boolean_menu'); ui.key('ESC'); yield; yield; st().cutter = None; S().end(); [km.keymap_items.remove(k) for k in other]
+    S().end()
 
 
 def test_mask_gestures():
@@ -1188,6 +1379,39 @@ def test_mask_gestures():
     op('mask', op='CLEAR'); st().mask_tool = 'LASSO'; x, y = center(); yield from ui.drag([(x + 60 * np.cos(t), y + 60 * np.sin(t)) for t in np.linspace(0, 6, 20)], ctrl=True); d = M(); assert 0 < d.sum() < len(d) / 2
     ui.key('EQUAL', ctrl=True); yield; yield; g = M(); assert g.sum() > d.sum(); ui.key('MINUS', ctrl=True); yield; yield; assert M().sum() < g.sum()
     yield from ui.drag(box(200, 200), ctrl=True, alt=True); assert M().sum() < d.sum(); st().mask_tool = 'BRUSH'; assert (pos() == p).all() and not cur().stroking
+
+
+def test_delete_visible_key():
+    """X with the BBrush shortcuts: isolate a polygroup, delete it, and the rest is there. One undo step."""
+    fresh(12, 3, keys='BBRUSH'); front_view(5); ui = UI(); e = cur().eng; x, y = center(); click = [(x + 60, y), (x + 60, y)]
+    def press(k, **m): ui.key(k, **m); yield; yield
+    st().mask_tool = 'RECT'; st().cut_tool = 'SELECT_RECT'; ui.move(x, y); yield
+    yield from ui.drag([(x + 10, 20), (x + 100, y), (2 * x - 20, 2 * y - 20)], ctrl=True); ui.move(x, y); yield; yield from press('W', ctrl=True); n = e.info['faces']
+    k = e.info['undo']; yield from press('X'); assert e.info['faces'] == n and e.info['undo'] == k, 'nothing is hidden'
+    yield from ui.drag(click, **HELD); a = e.info['hidden']; assert 0 < a < n; k = e.info['undo']
+    yield from press('X'); assert e.info['faces'] == n and e.info['hidden'] == a and e.info['undo'] == k, 'not with levels'
+    yield from ui.drag([(20, 20), (20, 20)], **HELD); op('single_level'); n = e.info['faces']; g = e.groups().copy(); p = pos().copy()
+    yield from ui.drag(click, **HELD); a = e.info['hidden']; assert 0 < a < n
+    yield from press('X'); left = e.groups(); assert e.info['faces'] == a and e.info['hidden'] == 0 and len(np.unique(left)) == 1 and (g == left[0]).sum() == a, 'the other polygroup is left'; shot('deleted_visible')
+    yield from press('Z', ctrl=True); follow_up(); assert e.info['faces'] == n and e.info['hidden'] == a, 'one step, isolated as before'; close(pos(), p)
+    yield from press('Z', ctrl=True, shift=True); follow_up(); assert e.info['faces'] == a and e.info['hidden'] == 0
+    o = Ref(cur().obj); S().end(); valid(mesh(o)); assert len(mesh(o).polygons) == a; st().mask_tool = 'BRUSH'
+
+
+def test_carve_delete_carve():
+    """Cut a piece off, delete it with X, and cut on without a remesh. What Blender gets fits after undo too."""
+    fresh(24, 0, keys='BBRUSH'); front_view(); ui = UI(); st().carve = True; st().carve_mode = 'CUT'; st().remesh_res = 120; op('remesh'); redraw(2); e = cur().eng; o = Ref(cur().obj); w, h = sculpt_view(e, cur().obj); x, y = w / 2, h / 2
+    def fits(): cur().flush(); me = mesh(o); assert closed(me) and len(me.vertices) == e.info['verts']; valid(me); p = coords(o); q = p[[tuple(k.vertices) for k in me.polygons]]; assert np.linalg.norm(q - np.roll(q, 1, 1), axis=2).max() < .2, 'not scrambled'
+    def cut(at):
+        sculpt_view(e, cur().obj); a = lambda b: e.stroke_begin('DRAW', size=6, invert=True, carve=3) or [e.stroke_sample(at, b * i / 40) for i in range(41)]; a(h); text = cur().stroke_end(); cur().touched(); redraw(); return text
+    right = x
+    while e.raycast(right, y) is not None: right += 2
+    r = right - x
+    try:
+        fits(); assert cut(x + .4 * r) == ''; fits(); n = e.info['faces']; ui.move(x + .7 * r, y); yield; yield; yield from ui.drag([(x + .7 * r, y)] * 2, **HELD); a = e.info['hidden']; assert n / 2 < a < n; fits(); u = e.info['stack']
+        ui.key('X'); yield; yield; assert e.info['faces'] == a and not e.info['hidden']; fits(); redraw(2); shot('piece_deleted'); assert cut(x) == '', 'no remesh needed'; fits()
+        op('undo'); follow_up(); op('undo'); follow_up(); assert e.info['faces'] == n and e.info['hidden'] == a and e.info['stack'] == u; fits(); op('redo'); follow_up(); assert e.info['faces'] == a; fits(); op('redo'); follow_up(); fits()
+    finally: st().carve = False; st().carve_mode = 'DIG'
 
 
 def test_polygroup_controls():

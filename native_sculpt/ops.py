@@ -113,6 +113,21 @@ class NS_OT_discard(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def reversed_by(b, brush, invert):
+    """Whether a stroke of the engine's brush is inverted, with the direction set for Blender's one."""
+    return invert != B.reverse(b) if B.kind(b) == brush else invert
+
+
+def cuts_through(context, what, invert):
+    """Will a stroke cut straight through? That needs no surface under the pointer. As strokeBegin() in the engine."""
+    st, b = context.scene.native_sculpt, B.active(context)
+    if not st.carve or st.carve_mode != 'CUT' or b is None:
+        return False
+    brush = held.kind(context, what)
+    return reversed_by(b, brush, invert) if brush in {'DRAW', 'CLAY', 'BUILDUP', 'INFLATE', 'LAYER'} else (
+        brush == 'CREASE' and not reversed_by(b, brush, invert))
+
+
 class NS_OT_stroke(bpy.types.Operator):
     bl_idname = 'native_sculpt.stroke'
     bl_label = 'NativeSculpt Stroke'
@@ -165,7 +180,7 @@ class NS_OT_stroke(bpy.types.Operator):
             if what == 'MASK' and (hit is None or st.mask_tool != 'BRUSH'):
                 bpy.ops.native_sculpt.gesture('INVOKE_DEFAULT', mask=True)
                 return {'FINISHED'}
-            if hit is None and not bbrush():
+            if hit is None and not bbrush() and not cuts_through(context, what, invert):
                 return bpy.ops.view3d.rotate('INVOKE_DEFAULT') and {'FINISHED'}
         if bbrush():
             held.lend(context, what)
@@ -187,35 +202,38 @@ class NS_OT_stroke(bpy.types.Operator):
         held.stroke(what)
         if not bbrush():
             B.lend(context, brush)
-        if hit is not None:
+        if hit is not None or cuts_through(context, what, invert):
             self.begin(context, event, hit)
         context.window_manager.modal_handler_add(self)
         rg.tag_redraw()
         return {'RUNNING_MODAL'}
 
     def begin(self, context, event, hit):
-        """The pointer is on the sculpt. As in Blender, a stroke may start beside it."""
+        """The pointer is on the sculpt. As in Blender, a stroke may start beside it. hit: None when it cuts from there on."""
         s, st = session.current, context.scene.native_sculpt
         what, brush, invert = self.args
         b = B.active(context)
         own = bbrush()  # everything as set for Blender's brush of the held keys
-        size = held.size(context, what) or B.radius(context, b if own else B.chosen(context), self.eng, hit[:3], s.obj.matrix_world.median_scale)
+        if hit is not None:
+            at = hit[:3]
+            s.last_hit = s.obj.matrix_world @ Vector(at.tolist())
+        else:  # a size in scene units is as large as it was on the sculpt
+            at = s.obj.matrix_world.inverted_safe() @ s.last_hit if s.last_hit else sum(map(Vector, s.obj.bound_box), Vector()) / 8
+            at = np.array(at, np.float32)
+        size = held.size(context, what) or B.radius(context, b if own else B.chosen(context), self.eng, at, s.obj.matrix_world.median_scale)
         strength = {'MASK': 1.0, 'SHIFT': st.smooth_strength}.get(what) if not own else None
         if strength is None:
             strength = B.strength(context, b)
         if B.kind(b) == brush:
             falloff, spacing = B.falloff(b), max(0.01, b.spacing / 100)
-            invert = invert != B.reverse(b)
         else:  # Blender did not find the brush of the held key
             falloff, spacing = 'SMOOTH', 0.1
-        if brush == 'SMOOTH':
-            invert = False
+        invert = brush != 'SMOOTH' and reversed_by(b, brush, invert)
         self.lazy = event.mouse_region_x, event.mouse_region_y
         if brush not in {'MOVE', 'HOOK'} and b.use_smooth_stroke:  # those have to stay under the pointer
             self.length = b.smooth_stroke_radius
         s.use_alpha(B.image(b) or st.alpha)
         self.eng.turn_alpha(b.texture_slot.angle)
-        s.last_hit = s.obj.matrix_world @ Vector(hit[:3].tolist())
         pen = event.is_tablet
         self.eng.stroke_begin(brush, size, strength, invert, B.symmetry(s.obj.data), falloff, spacing,
                               float(pen and b.use_pressure_size), float(pen and b.use_pressure_strength),
@@ -908,6 +926,7 @@ def own_keys(km):
 
 def bbrush_keys(km):
     own_keys(km)
+    _key(km, 'native_sculpt.hide', 'X', {'op': 'DELETE_VISIBLE'})  # Blender's swaps the colors of the brush
     _key(km, 'native_sculpt.group', 'W', {'op': 'NEW'}, ctrl=True)
     for a, b, shrink in (('EQUAL', 'NUMPAD_PLUS', False), ('MINUS', 'NUMPAD_MINUS', True)):
         _key(km, 'native_sculpt.grow', a, {'shrink': shrink}, ctrl=True)
@@ -945,6 +964,8 @@ def keys():
     _key(km, 'native_sculpt.switch', 'Q', alt=True)
     _key(km, 'native_sculpt.frame', 'NUMPAD_PERIOD')
     held_keys(kc)
+    from . import boolean  # which imports this module
+    boolean.keys(kc)
     if bbrush():
         bbrush_keys(km)
         return
@@ -979,10 +1000,6 @@ def keys():
     for a, b, op in (('EQUAL', 'NUMPAD_PLUS', 'GROW'), ('MINUS', 'NUMPAD_MINUS', 'SHRINK')):
         _key(km, 'native_sculpt.mask', a, {'op': op}, ctrl=True)
         _key(km, 'native_sculpt.mask', b, {'op': op}, ctrl=True)
-    for k, op in (('NUMPAD_PLUS', 'UNION'), ('NUMPAD_MINUS', 'SUBTRACT'), ('NUMPAD_ASTERIX', 'INTERSECT')):
-        for shift in (False, True):
-            _key(km, 'native_sculpt.boolean', k, {'op': op, 'selected': not shift}, ctrl=True, shift=shift)
-    _key(km, 'native_sculpt.boolean_menu', 'B', ctrl=True, shift=True)
     for k, op in (('A', 'SHOW'), ('I', 'INVERT')):
         _key(km, 'native_sculpt.hide', k, {'op': op}, ctrl=True, shift=True)
     size_keys(km)
