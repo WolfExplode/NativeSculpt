@@ -453,3 +453,17 @@ now happens in the first draw, which takes about 0.1 s longer: up to 12 ms, 0.4-
 `tests/bench_work.py` makes 15 strokes, each followed at once by turning the view. Three runs at 41M: strokes up to 11 ms; turning
 up to 13, 14 and 28 ms. Other runs were slower while other programs worked: one at 41M had 35 stroke frames over 20 ms, up to
 443 ms, and one at 100M had 8. An earlier 100M run on a quiet PC had none.
+
+### After an undo, with a boolean waiting (2026-12-27)
+
+Blender reports every object as changed after an undo, so the preview made all cutters again, and the distances to the whole
+sculpt. Now a cutter is only made again when its mesh differs, the sculpt is only looked at around what changed, and both wait
+for a pause of 0.4 s, as after a stroke. `tests/bench_undo.py`, 10M sculpt, cutter with 4.4M points, longest stall after each undo or redo:
+
+```
+before        1468 - 1908 ms
+after           61 -   84 ms
+```
+
+The rest is the lattice (28-36 ms, of which 17 at any density), comparing the cutter (11 ms), its textures and the redraw. Without a
+boolean nothing of ours runs after an undo. What is left then are the redraws of Blender's viewport anti-aliasing, 8 by default.

@@ -13,7 +13,7 @@ from mathutils import Matrix
 
 from . import meshio
 from .draw import MOST_CUTS
-from .engine import EngineError
+from .engine import EngineError, hash_bytes
 
 SCULPT = 192      # points along each side of the lattice of the sculpt
 CUTTER = 128      # and of a cutter,
@@ -132,10 +132,26 @@ def facing(d, mesh, at, step):
     return 1.0 if (d[tuple(out.T)] >= d[tuple(back.T)]).mean() >= 0.5 else -1.0
 
 
+def content(me):
+    """Tells whether a mesh is the same as before, in 3 ms for 4 million points, where a new Cutter takes 600."""
+    starts = meshio.face_starts(me)
+    if starts is None:
+        a = meshio.face_offsets(me)
+        starts = a.ctypes.data
+    key = [len(me.vertices), len(me.loops), len(me.polygons), hash_bytes(meshio.positions(me), len(me.vertices) * 12),
+           hash_bytes(meshio.corner_verts(me), len(me.loops) * 4), hash_bytes(starts, len(me.polygons) * 4)]
+    if len(me.polygons) <= DENSE:  # shows which edges are sharp
+        no = np.empty(len(me.loops) * 3, np.float32)
+        me.corner_normals.foreach_get('vector', no)
+        key.append(hash_bytes(no.ctypes.data, no.nbytes))
+    return tuple(key)
+
+
 class Cutter:
     """The mesh of a cutter as its modifiers show it."""
 
-    def __init__(self, me, n):
+    def __init__(self, me, n, key):
+        self.key = key  # see content
         eng = meshio.create_engine(me)
         try:
             self.field, at, step = eng.field(n)
@@ -175,6 +191,7 @@ class Preview:
         self.s = s
         self.known = {}       # session_uid of the object: Cutter, or None when it has no volume
         self.dirty = set()    # those that changed since
+        self.maybe = set()    # or may have, by an undo
         self.field = None     # of the sculpt: distances, matrix
         self.seen = None      # what it was made from
         self.free()
@@ -187,6 +204,7 @@ class Preview:
             if c:
                 c.cage = None
             if c and c.batch:
+                c.key = None  # has to be made again
                 self.dirty.update(k for k, x in self.known.items() if x is c)
 
     def entries(self):
@@ -201,11 +219,14 @@ class Preview:
         if not L:
             return False
         n = CUTTER if len(L) <= MANY else SMALLER
+        wait = s.sculpting and (time.monotonic() - s.last_edit <= PAUSE or s.moving())
         for b in L:
             c = self.known.get(b.object.session_uid, False)
             if c is False or b.object.session_uid in self.dirty or c and c.n != n:
                 return True
-        return self.stale() and (self.field is None or not s.sculpting or time.monotonic() - s.last_edit > PAUSE and not s.moving())
+        if self.stale() and self.field is None:
+            return True
+        return not wait and (self.stale() or any(b.object.session_uid in self.maybe for b in L))
 
     def stale(self):
         i = self.s.eng.info
@@ -216,14 +237,15 @@ class Preview:
         s, L = self.s, self.entries()
         if s.stroking or not self.due():
             return False
-        n = CUTTER if len(L) <= MANY else SMALLER
+        n, changed = CUTTER if len(L) <= MANY else SMALLER, False
         for b in L:
             o, uid = b.object, b.object.session_uid
             old = self.known.get(uid, False)
-            if old is False or uid in self.dirty or old and old.n != n:
-                self.known[uid] = self.look(o, n, old or None)
+            if old is False or uid in self.dirty or uid in self.maybe or old and old.n != n:
+                c = self.known[uid] = self.look(o, n, old or None)
                 self.dirty.discard(uid)
-                c = self.known[uid]
+                self.maybe.discard(uid)
+                changed = changed or c is not old
                 show = 'BOUNDS' if c and c.dense else 'WIRE'
                 if c and o.display_type != show and o.display_type in {'WIRE', 'BOUNDS'}:
                     o.display_type = show
@@ -231,6 +253,7 @@ class Preview:
         for uid in [u for u in self.known if u not in used]:
             del self.known[uid]
             self.dirty.discard(uid)
+            self.maybe.discard(uid)
         if self.stale():
             i = s.eng.info
             self.seen, self.sculpt = (i['state'], i['level'], i['verts']), None
@@ -240,7 +263,8 @@ class Preview:
             except (EngineError, MemoryError) as e:
                 print('NativeSculpt: no preview:', e)
                 self.field = None
-        return True
+            changed = True
+        return changed
 
     def look(self, o, n, old):
         ev = o.evaluated_get(bpy.context.evaluated_depsgraph_get())
@@ -248,7 +272,8 @@ class Preview:
             me = ev.to_mesh()
             if me is None or not me.polygons:  # Blender leaves out the modifiers of hidden objects
                 return old
-            return Cutter(me, n)
+            key = content(me)
+            return old if old and old.n == n and old.key == key else Cutter(me, n, key)
         except (EngineError, MemoryError, RuntimeError) as e:
             print(f'NativeSculpt: no preview of {o.name}:', e)
             return None

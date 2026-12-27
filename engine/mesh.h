@@ -105,6 +105,7 @@ struct Level {
   std::vector<uint8_t> regroup;  // groups with a changed chunk
   std::vector<uint8_t> draw;    // needs normals + upload
   std::vector<uint8_t> up;      // vertices changed since the last upload to OpenGL
+  std::vector<uint8_t> refield; // and since the last distanceField()
   std::vector<uint8_t> dirtyD;  // D no longer matches P
   float edgeLen = 0;
   bool closed = false;
@@ -383,6 +384,7 @@ struct Level {
     topo.assign(n, 0);
     draw.assign(n, 1);
     up.assign(n, 1);
+    refield.assign(n, 1);
     std::atomic<bool> open{false};
     pblocks(nv, 65536, [&](int64_t a, int64_t b) {
       for (int64_t v = a; v < b; v++) if (rim((int)v)) { open = true; return; }

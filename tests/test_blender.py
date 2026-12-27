@@ -1285,6 +1285,9 @@ def test_boolean_preview():
         B.location = A.location; P = cur().preview; a = look('preview_a'); f = P.known[B.session_uid]; B.location.x += .1; bpy.context.view_layer.update(); settled(); assert P.known[B.session_uid] is f and not P.due(); B.location.x -= .1
         m = B.it.modifiers.new('b', 'DISPLACE'); m.strength = -.25; bpy.context.view_layer.update(); assert P.due(); b = look('preview_modifier'); assert P.known[B.session_uid] is not f and differ(a, b) > .003
         o.native_sculpt_booleans[1].show = False; c = look('preview_off'); assert differ(a, c) > .01; o.native_sculpt_booleans[1].show = True
+        # Undoing something else keeps the cutters as they are, undoing a change of one does not.
+        bpy.ops.ed.undo_push(message='a'); settled(); k = P.known[B.session_uid]; o.location.z += .1; bpy.context.view_layer.update(); bpy.ops.ed.undo_push(message='b'); op('undo'); settled(); assert cur().preview is P and P.known[B.session_uid] is k and not P.maybe and not P.dirty
+        q = look('preview_kept'); B.it.modifiers['b'].strength = .1; bpy.context.view_layer.update(); bpy.ops.ed.undo_push(message='c'); assert differ(look('preview_other'), q) > .003 and P.known[B.session_uid] is not k; op('undo'); settled(); assert P.known[B.session_uid].key == k.key and differ(look('preview_back'), q) < .001
         # In Sculpt Mode the preview stays, and follows the sculpt after a pause.
         activate(o); bpy.ops.object.mode_set(mode='SCULPT'); bpy.ops.ed.undo_push(message='Mode'); settled(); st().brush = 'DRAW'; seen = P.seen; assert differ(look('preview_sculpt'), whole) > .01; stroke('CLAY'); assert P.stale() and not P.due(); cur().last_edit -= 1; cur().moved -= 1; settled(); assert P.seen != seen and not P.stale(); S().leave()
         # Many cutters, and one without any volume, which is left out.

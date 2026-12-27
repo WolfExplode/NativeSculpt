@@ -31,6 +31,7 @@ asleep = []             # ended sessions that undo can come back to, oldest firs
 KEEP = 4e9              # bytes of memory they may always use together. More while that leaves as much free
 hold = False            # an undo step was reached where Sculpt Mode had no session yet: wait for the first stroke
 _draw_handle = None
+_undone = False         # Blender's next report of changes follows an undo
 _syncing = False
 _wanted = ''            # a render waits for park(): ASKED, WORKING
 
@@ -322,6 +323,7 @@ class Session:
             if n != i['levels']:
                 self.renderer.drop_level(min(n, i['levels']))
         self.pushed = tag
+        self.last_edit = time.monotonic()
         self.flushed = -1  # the mesh is as old as the step
         self.morph_version = -1
 
@@ -1117,12 +1119,15 @@ def soon():
 @persistent
 def on_change(scene, graph):
     """A cutter got another shape, maybe while something is dragged: do not wait for tick()."""
-    s = current
+    global _undone
+    s, undone, _undone = current, _undone, False
     if s is None or not s.preview.known:
         return
     changed = {u.id.original.session_uid for u in graph.updates if u.is_updated_geometry and isinstance(u.id, bpy.types.Object)}
     changed &= s.preview.known.keys()
-    if changed:
+    if undone:  # it names every object then
+        s.preview.maybe |= changed
+    elif changed:
         s.preview.dirty |= changed
         if not bpy.app.timers.is_registered(soon):
             bpy.app.timers.register(soon, first_interval=0)
@@ -1262,7 +1267,8 @@ def again(step):
 
 def follow(step):
     """Blender undid or redid something: bring the session to the state of that step."""
-    global current, hold
+    global current, hold, _undone
+    _undone = True
     from . import tools
     s = current
     held = [o for o in bpy.data.objects if o.type == 'MESH' and o.data.native_sculpt.real]
@@ -1291,7 +1297,7 @@ def follow(step):
             x.sculpting = o.mode == 'SCULPT'
             (tools.show if x.sculpting else tools.hide)()
             x.objects = 0
-            x.preview.dirty.update(x.preview.known)  # Blender does not tell what the step changed
+            x.preview.maybe.update(x.preview.known)  # Blender does not tell what the step changed
             # Reached the moment between leaving the mode and the end of the session, or a mere writing back.
             # Or one that tick() would change right away: another object needs the session, or a tool changed the stand-in.
             if o.mode != 'SCULPT' and (not holds(o) or rival(x) or x.drift() is not None) or before != tag and before.rpartition(':')[0] == tag.rpartition(':')[0]:

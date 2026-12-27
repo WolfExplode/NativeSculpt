@@ -1426,7 +1426,7 @@ struct Patcher : Remesher {
       B.box.push_back({k.lo, k.hi});
       if (g >= (int)B.group.size()) { B.group.push_back({k.lo, k.hi}); B.regroup.push_back(1); }
       B.regroup[g] = 1;
-      for (auto *x : {&B.moved, &B.draw, &B.up, &B.dirtyD, &B.topo}) x->push_back(1);
+      for (auto *x : {&B.moved, &B.draw, &B.up, &B.refield, &B.dirtyD, &B.topo}) x->push_back(1);
       B.since.push_back(0);
     }
     if (!B.hist.empty()) B.hist.resize(B.ch.size());

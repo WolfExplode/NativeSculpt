@@ -222,6 +222,18 @@ struct Dab {
 
 #include "swath.h"
 
+// What the last distanceField() found, so that the next one only looks where something moved.
+struct Field {
+  std::weak_ptr<Level> lv;
+  int n = 0;
+  V3 o{};
+  float h = 0;
+  bool flip = false;
+  Buf<int8_t> step;
+  Buf<uint64_t> best;
+  std::vector<Box> box;  // of the chunks then
+};
+
 struct Session;
 static int carvePatch(Session &s, const Swath *cut = nullptr);  // as patch()
 
@@ -237,6 +249,7 @@ struct Session : Stack {
   bool rigid = false;           // it moves whole parts
   std::unique_ptr<Session> shadow;  // a packed copy, only while it is stored
   uint64_t shadowOf = 0;
+  Field field;
 
   // stroke state
   bool active = false;
@@ -2358,7 +2371,7 @@ struct Session : Stack {
     for (int c = 0; c < (int)B.ch.size(); c++)
       if (B.draw[c]) { cs.push_back(c); if (B.draw[c] == 1) stale.push_back(c); }
     refresh(stale);
-    for (size_t i = 0; i < cs.size(); i++) { if (out) out[i] = cs[i]; B.draw[cs[i]] = 0; B.up[cs[i]] = 1; }
+    for (size_t i = 0; i < cs.size(); i++) { if (out) out[i] = cs[i]; B.draw[cs[i]] = 0; B.up[cs[i]] = B.refield[cs[i]] = 1; }
     return (int)cs.size();
   }
   void refresh(const std::vector<int> &cs) {

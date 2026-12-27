@@ -5,6 +5,7 @@
 
 // n: points along each side of the cube-shaped lattice. box: lowest and highest corner of the mesh. out: n * n * n
 // distances in lattice steps. at: place of the first point, and the length of a step.
+// After the first time only the surroundings of chunks that changed are done again, on the same lattice while the mesh fits.
 // From: Remesher, which lists the triangles, closes holes and turns parts that are inside out.
 static void distanceField(Session &s, int n, const float *box, float *out, float *at) {
   static const CellTable T;
@@ -15,20 +16,72 @@ static void distanceField(Session &s, int n, const float *box, float *out, float
   if (n < 8 || n > 512) throw std::runtime_error("bad argument");
   float side = std::max(box[3] - box[0], std::max(box[4] - box[1], box[5] - box[2]));
   if (!(side > 0) || !std::isfinite(side)) throw std::runtime_error("the object has no size");
-  const float h = side / (n - 6), inv = 1 / h;
-  // Off the middle by odd amounts, so that rays rarely meet an edge that runs along an axis.
-  const V3 o{(box[0] + box[3]) / 2 - h * (n - 1) / 2 + h * 0.0137f, (box[1] + box[4]) / 2 - h * (n - 1) / 2 + h * 0.0071f, (box[2] + box[5]) / 2 - h * (n - 1) / 2};
+  const int nc = (int)B.ch.size();
+  Field &F = s.field;
+  // It grew out of the last lattice: leave more room this time, as it may well go on.
+  const bool again = F.n == n && F.lv.lock() == s.lv[s.cur];
+  float h = side / (n - 6);
+  std::vector<int> fresh;  // chunks that changed
+  for (int c = 0; c < nc; c++) if (B.refield[c] || B.draw[c]) fresh.push_back(c);
+  bool fits = again && h > F.h * 0.8f;
+  for (int k = 0; k < 3 && fits; k++) fits = box[k] > (&F.o.x)[k] + F.h && box[k + 3] < (&F.o.x)[k] + F.h * (n - 2);
+  const bool part = fits && B.quads && B.closed && fresh.size() * 3 < (size_t)nc;
+  V3 o = F.o;
+  if (fits) h = F.h;
+  else {
+    if (again && B.closed && n >= 64) h = side / (n - n / 12);
+    // Off the middle by odd amounts, so that rays rarely meet an edge that runs along an axis.
+    o = {(box[0] + box[3]) / 2 - h * (n - 1) / 2 + h * 0.0137f, (box[1] + box[4]) / 2 - h * (n - 1) / 2 + h * 0.0071f, (box[2] + box[5]) / 2 - h * (n - 1) / 2};
+  }
+  if (!part) F = Field();
+  F.n = 0;  // until it is done
+  const float inv = 1 / h;
   at[0] = o.x; at[1] = o.y; at[2] = o.z; at[3] = h;
   c.h = h;
   c.touch = side * 1e-5f;
   c.listTris();
   if (!B.closed) c.closeHoles();
-  if (c.nt && !B.dyn && B.nf < 4000000) c.turnParts();
+  if (!part && c.nt && !B.dyn && B.nf < 4000000) c.turnParts();
   const int nt = c.tris();
   auto grid = [&](V3 p) { return (p - o) * inv; };
+  pfor((int)fresh.size(), 1, [&](int i) { if (B.draw[fresh[i]] == 1) B.chunkBounds(fresh[i]); });
+
+  // What to do again, in blocks of 8 lattice points a side: those near the surface, and whole columns for the rays.
+  const int m = (n + 7) / 8;
+  std::vector<uint8_t> cube((size_t)m * m * m, !part), column((size_t)m * m, !part);
+  auto blocks = [&](const Box &b, auto &&f) {  // of the lattice points that a chunk can reach
+    if (!(b.lo.x <= b.hi.x)) return;  // empty
+    V3 p = grid(b.lo), q = grid(b.hi);
+    int lo[3], hi[3];
+    for (int k = 0; k < 3; k++) {
+      lo[k] = std::clamp((int)std::floor((&p.x)[k] - 2), 0, n - 1) / 8;
+      hi[k] = std::clamp((int)std::ceil((&q.x)[k] + 2), 0, n - 1) / 8;
+    }
+    for (int z = lo[2]; z <= hi[2]; z++) for (int y = lo[1]; y <= hi[1]; y++) for (int x = lo[0]; x <= hi[0]; x++)
+      f(((size_t)z * m + y) * m + x, (size_t)y * m + x);
+  };
+  using Pieces = std::vector<std::pair<int64_t, int64_t>>;  // triangles
+  Pieces around, below;  // for the distances, for the rays
+  if (part) {
+    auto mark = [&](size_t i, size_t j) { cube[i] = column[j] = 1; };
+    for (int i : fresh) {
+      blocks(B.box[i], mark);
+      if (i < (int)F.box.size()) blocks(F.box[i], mark);
+    }
+    for (int i = 0; i < nc; i++) {
+      bool a = false, b = false;
+      blocks(B.box[i], [&](size_t x, size_t y) { a |= cube[x] != 0; b |= column[y] != 0; });
+      const std::pair<int64_t, int64_t> p{(int64_t)B.ch[i].f0 * 2, (int64_t)B.ch[i].f1 * 2};
+      if (a) around.push_back(p);
+      if (b) below.push_back(p);
+    }
+  } else {
+    for (int64_t t = 0; t < nt; t += 8192) around.push_back({t, std::min<int64_t>(nt, t + 8192)});
+    below = around;
+  }
   auto each = [&](auto &&f) {
-    pblocks(nt, 8192, [&](int64_t a, int64_t b) {
-      for (int64_t t = a; t < b; t++) {
+    pfor((int)around.size(), 1, [&](int i) {
+      for (int64_t t = around[i].first; t < around[i].second; t++) {
         if (B.loose && t < c.nt && B.dead(c.faceOf((int)t))) continue;
         int v[3];
         c.corners((int)t, v);
@@ -39,12 +92,16 @@ static void distanceField(Session &s, int n, const float *box, float *out, float
 
   // Inside: rays along z count how often they pass in and out.
   const size_t row = (size_t)n * n, all = row * n;
-  Buf<int8_t> step;
-  step.zalloc(all);
+  Buf<int8_t> &step = F.step;
+  if (part) pfor(n, 1, [&](int z) {
+    for (int y = 0; y < n; y++) for (int x = 0; x < n; x += 8)
+      if (column[(size_t)(y / 8) * m + x / 8]) std::memset(step.p + (size_t)z * row + (size_t)y * n + x, 0, std::min(8, n - x));
+  });
+  else step.zalloc(all);
   std::atomic<double> vol{0};
-  pblocks(nt, 8192, [&](int64_t a0, int64_t b0) {
+  pfor((int)below.size(), 1, [&](int i) {
     double sum = 0;
-    for (int64_t t = a0; t < b0; t++) {
+    for (int64_t t = below[i].first; t < below[i].second; t++) {
       if (B.loose && t < c.nt && B.dead(c.faceOf((int)t))) continue;
       int v[3];
       c.corners((int)t, v);
@@ -67,6 +124,7 @@ static void distanceField(Session &s, int n, const float *box, float *out, float
       };
       for (int y = y0; y <= y1; y++)
         for (int x = x0; x <= x1; x++) {
+          if (!column[(size_t)(y / 8) * m + x / 8]) continue;
           int64_t i, j, k;
           if (!on(bx, by, cx, cy, x * ONE, y * ONE, i) || !on(cx, cy, ax, ay, x * ONE, y * ONE, j) || !on(ax, ay, bx, by, x * ONE, y * ONE, k)) continue;
           double z = ((double)i * a.z + (double)j * b.z + (double)k * d.z) / (double)A;
@@ -76,12 +134,17 @@ static void distanceField(Session &s, int n, const float *box, float *out, float
     }
     vol.fetch_add(sum);
   });
-  const bool flip = vol < 0;
+  if (!part) F.flip = vol < 0;
+  const bool flip = F.flip;
 
   // Near the surface: the nearest triangle. High half: distance to it squared, low half: distance to the surface there.
-  Buf<uint64_t> best;
-  best.alloc(all);
-  pblocks((int64_t)all, 1 << 18, [&](int64_t a, int64_t b) { std::fill(best.p + a, best.p + b, ~0ull); });
+  Buf<uint64_t> &best = F.best;
+  if (part) pfor(n, 1, [&](int z) {
+    for (int y = 0; y < n; y++) for (int x = 0; x < n; x += 8)
+      if (cube[((size_t)(z / 8) * m + y / 8) * m + x / 8]) std::fill_n(best.p + (size_t)z * row + (size_t)y * n + x, std::min(8, n - x), ~0ull);
+  });
+  else best.alloc(all);
+  if (!part) pblocks((int64_t)all, 1 << 18, [&](int64_t a, int64_t b) { std::fill(best.p + a, best.p + b, ~0ull); });
   auto bits = [](float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; };
   each([&](int t, V3 a, V3 b, V3 d) {
     V3 ab = b - a, ac = d - a, N = cross(ab, ac);
@@ -172,4 +235,9 @@ static void distanceField(Session &s, int n, const float *box, float *out, float
         out[i] = in[x] > 0 ? -d : d;
       }
   });
+  if (!B.quads || !B.closed || !c.turned.empty()) { F = Field(); return; }  // that takes all of it each time
+  F.lv = s.lv[s.cur];
+  F.n = n; F.o = o; F.h = h;
+  F.box = B.box;
+  std::fill(B.refield.begin(), B.refield.end(), 0);
 }

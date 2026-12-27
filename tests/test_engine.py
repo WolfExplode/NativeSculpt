@@ -1529,6 +1529,43 @@ def test_field():
     assert fails(e.field, 4)
 
 
+def test_field_in_part():
+    """After an edit only its surroundings are worked out again, with the same result as all of it."""
+    def whole(e): e.field(64); return e.field(96)  # another size forgets the last one
+    def same(a, b): assert np.array_equal(a[1], b[1]) and a[2] == b[2], 'lattice'; assert np.array_equal(a[0], b[0]), (np.abs(a[0] - b[0]).max(), (a[0] != b[0]).sum())
+    at = ((390, 390), (420, 400))  # where the sphere does not reach furthest, so the lattice stays
+    for kind in ('levels', 'dynamesh', 'coarse'):
+        e = fresh(2 if kind == 'coarse' else 5); e.refresh()
+        if kind == 'dynamesh': assert e.remesh(220) == 1; e.refresh()
+        first = whole(e); same(e.field(96), first); steps = [first]
+        for k, brush in enumerate(('INFLATE', 'CLAY', 'SMOOTH', 'INFLATE')):
+            stroke(e, brush, at, size=25 + 10 * k, strength=1)
+            if k % 2: e.refresh()  # it was drawn in between, or not
+            if kind == 'dynamesh' and k: assert e.remesh(220) == 2
+            a = e.field(96); assert not np.array_equal(a[0], steps[-1][0]) or brush == 'SMOOTH' or kind == 'coarse'
+            same(a, whole(e)); steps.append(a)
+        n = 0
+        while e.undo():
+            n += 1; a = e.field(96)
+            if kind != 'dynamesh' and n <= 4: same(a, steps[4 - n])
+            if n % 3 == 0: same(a, whole(e))
+            if n == 6 or kind != 'dynamesh' and n == 4: break
+        while e.redo(): pass
+        same(e.field(96), steps[-1])
+    # Out of the lattice and back: it gets a larger one, which then stays.
+    e = fresh(5); e.refresh(); first = whole(e); p = snap(e)
+    for _ in range(12): stroke(e, 'INFLATE', ((300, 300), (310, 300)), size=60, strength=1)
+    a = e.field(96); r = np.abs(e.positions()).max(); assert r > 1.07, r
+    assert a[2] > first[2]
+    for _ in range(12): assert e.undo()
+    b = e.field(96); assert np.array_equal(snap(e), p) and np.array_equal(a[1], b[1]); z, y, x = np.mgrid[:96, :96, :96]; want = np.linalg.norm(np.stack([x, y, z], -1) * b[2] + b[1], axis=-1) - np.linalg.norm(p, axis=1).mean()
+    assert np.abs(b[0] * b[2] - want).max() < 1.25 * b[2]
+    for _ in range(12): assert e.redo()
+    same(e.field(96), a)
+    # Another level, and one that changes with it
+    e = fresh(4); e.refresh(); e.field(96); e.set_level(3); view(e); e.field(96); stroke(e, 'INFLATE', at, strength=1); e.set_level(4); same(e.field(96), whole(e))
+
+
 def test_boolean_volumes(): boolean_volumes(.8, .9)
 def test_boolean_volumes_large_tool(): boolean_volumes(1.5, 1.5)
 def test_boolean_volumes_small_tool(): boolean_volumes(.5, 1.2)

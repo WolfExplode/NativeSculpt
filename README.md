@@ -350,6 +350,8 @@ mesh then stops at that level, while the full sculpt is stored in the .blend fil
 - `sh scripts/blender.sh tests/bench_navigate.py --gpu-backend vulkan -- levels=6`: times turning, moving and zooming the view
 - `sh scripts/blender.sh tests/bench_work.py -- n=82 levels=5`: lists slow frames while sculpting and turning at 41M vertices, and
   how long the regular write to the real mesh takes
+- `sh scripts/blender.sh tests/bench_undo.py -- levels=5 boolean cutter=860`: lists what holds Blender up after Ctrl+Z, here with a
+  dense boolean waiting
 - `python tests/bench_tools.py 64 6`: times masking and polygroups at 100M vertices
 - `sh scripts/verify_release.sh`: clean build, package, install in an empty profile, run everything
 
